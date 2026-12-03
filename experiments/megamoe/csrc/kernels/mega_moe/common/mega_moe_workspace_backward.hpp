@@ -5,6 +5,7 @@
 #pragma once
 #include "mega_moe_bf16_layout.hpp"
 #include "mega_moe_bf16_wave_plan.hpp"
+#include "mega_moe_backward_restore.hpp"
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGA_MOE_WORKSPACE_HD __host_aicore__
 #else
@@ -18,11 +19,11 @@ struct BackwardWorkspaceLayout {
     uint64_t dzOffset, hpOffset, dpOffset, dispatchReadyOffset, aivReadyOffset, hDoneOffset;
     uint64_t dhpReadyOffset, dzReadyOffset, dxReadyOffset, doReleasedOffset;
     uint64_t controlOffset, totalBytes;
-    uint64_t stagedReadyOffset, wideDpOffset;
+    uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
-                                                            uint32_t vectorCores)
+                                                            uint32_t vectorCores, uint32_t restoreReplicas = 0U)
         : doOffset(0),
           recomputeGateOffset(0),
           recomputeUpOffset(0),
@@ -40,6 +41,7 @@ struct BackwardWorkspaceLayout {
           totalBytes(0),
           stagedReadyOffset(0),
           wideDpOffset(0),
+          restoreReadyOffset(0),
           gmDataGrad(UseGmForBackwardDataGrad(savedMode)),
           recompute(savedMode == kSaveNone)
     {
@@ -78,11 +80,17 @@ struct BackwardWorkspaceLayout {
             stagedReadyOffset = AlignUp(totalBytes, 64);
             totalBytes = stagedReadyOffset + ((r + 127U) / 128U + e) * 64;
         }
+        if (restoreReplicas > 0U && vectorCores >= 2U) {
+            restoreReadyOffset = AlignUp(totalBytes, 64);
+            totalBytes = restoreReadyOffset +
+                         MegaMoeBackwardRestore::ReadyBufferBytes(restoreReplicas, static_cast<uint32_t>(h),
+                                                                  static_cast<uint32_t>(n), vectorCores / 2U);
+        }
     }
     template <typename Tiling>
     MEGA_MOE_WORKSPACE_HD explicit BackwardWorkspaceLayout(const Tiling& t, uint32_t splitExperts, uint32_t vectorCores)
         : BackwardWorkspaceLayout(t.expertPerRank, t.maxOutputSize, t.k, t.n, splitExperts, t.savedGateUpMode,
-                                  vectorCores)
+                                  vectorCores, t.restoreReplicasInKernel)
     {
     }
 };

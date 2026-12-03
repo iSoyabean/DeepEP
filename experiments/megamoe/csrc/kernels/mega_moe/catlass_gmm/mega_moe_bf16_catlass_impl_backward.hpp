@@ -32,6 +32,7 @@
 
 #include "kernel_operator.h"
 #include "../common/mega_moe_gradient_tiles.hpp"
+#include "../common/mega_moe_backward_restore.hpp"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
@@ -116,6 +117,8 @@ struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bf
     using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
                                                         RowMajor, void>;
     using TensorL0C = typename Base::TensorL0C;
+    template <class TensorB>
+    using CopyGmToL1B = MegaMoeBackwardRestore::ReadyOperandCopy<TensorB, Base>;
 
     template <class TensorC>
     struct CopyL0CToDst {
@@ -146,6 +149,8 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
     using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
                                                         RowMajor, void>;
     using TensorL0C = typename Base::TensorL0C;
+    template <class TensorB>
+    using CopyGmToL1B = MegaMoeBackwardRestore::ReadyOperandCopy<TensorB, Base>;
 
     template <class TensorC>
     using CopyL0CToDst = Catlass::Gemm::Tile::CopyL0CToGmTla<ArchTag, TensorL0C, TensorC,
@@ -226,8 +231,10 @@ __aicore__ inline void GroupMatmulRecompute(BackwardGroupMatmulParam<RowMajor, W
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(k, n);
     auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, outputN);
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{}), gmmAddrInfo, 0U, &acquireCache);
     auto tensorGate = tla::MakeTensor(gateGlobal, layoutC, Catlass::Arch::PositionGM{});
     auto tensorUp = tla::MakeTensor(upGlobal, layoutC, Catlass::Arch::PositionGM{});
 
@@ -253,8 +260,9 @@ __aicore__ inline void GroupMatmulRecompute(BackwardGroupMatmulParam<RowMajor, W
             auto tensorBlockA =
                 tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
             for (uint32_t weightBlock = 0; weightBlock < SWIGLU_N_HALF; ++weightBlock) {
-                auto tensorBlockB = tla::GetTile(tensorB, tla::MakeCoord(kLoc, nLoc + weightBlock * outputN),
-                                                 tla::MakeShape(actualShape.k(), actualShape.n()));
+                auto tensorBlockB = MegaMoeBackwardRestore::GetTile(
+                    tensorB, tla::MakeCoord(kLoc, nLoc + weightBlock * outputN),
+                    tla::MakeShape(actualShape.k(), actualShape.n()));
                 auto& tensorC = weightBlock == 0 ? tensorGate : tensorUp;
                 auto tensorBlockC =
                     tla::GetTile(tensorC, tla::MakeCoord(mLoc, nLoc), tla::MakeShape(actualShape.m(), actualShape.n()));
@@ -284,8 +292,11 @@ __aicore__ inline void GMM2GradStagedWave(
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.aGlobal));
     b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.bGlobal));
     c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHp));
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, RowMajor>(m, k), Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{}), addr, 1U,
+        &acquireCache);
     auto tensorC = tla::MakeTensor(c, tla::MakeLayout<bfloat16_t, RowMajor>(m, n), Catlass::Arch::PositionGM{});
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
     epilogue.SetTimer(addr.timer);
@@ -314,7 +325,8 @@ __aicore__ inline void GMM2GradStagedWave(
                     MegaMoeTrainTimerTileScope tile(addr.timer, MegaMoeTrainTimer::AIC_BW_DHP, expert, row, col,
                                                     shape.m(), shape.n(), shape.k(), L1_TILE_M, L1_TILE_N, 3U);
                     auto tileA = tla::GetTile(tensorA, tla::MakeCoord(row, 0U), tla::MakeShape(shape.m(), shape.k()));
-                    auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
+                    auto tileB =
+                        MegaMoeBackwardRestore::GetTile(tensorB, tla::MakeCoord(0U, col), tla::MakeShape(shape.k(), shape.n()));
                     auto tileC = tla::GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
                     params.blockMmad(tileA, tileB, tileC, shape);
                 }
@@ -405,8 +417,11 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gmmAddrInfo.aGlobal));
     b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gmmAddrInfo.bGlobal));
     c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHpBase));
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, RowMajor>(m, k), Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{}), gmmAddrInfo, 1U,
+        &acquireCache);
     auto tensorC = tla::MakeTensor(c, tla::MakeLayout<bfloat16_t, RowMajor>(m, n), Catlass::Arch::PositionGM{});
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
@@ -455,7 +470,8 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
 
         if constexpr (g_coreType == AscendC::AIC) {
             auto tileA = tla::GetTile(tensorA, tla::MakeCoord(row, depth), tla::MakeShape(shape.m(), shape.k()));
-            auto tileB = tla::GetTile(tensorB, tla::MakeCoord(depth, col), tla::MakeShape(shape.k(), shape.n()));
+            auto tileB =
+                MegaMoeBackwardRestore::GetTile(tensorB, tla::MakeCoord(depth, col), tla::MakeShape(shape.k(), shape.n()));
             auto tileC = tla::GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
             gmm2Params.blockMmad(tileA, tileB, tileC, shape);
         } else if (gmm2Params.subBlockIdx == (nextTargetAiv & 1U)) {
@@ -507,8 +523,10 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(k, n);
     auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(2 * L1_TILE_M, L1_TILE_N);
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{}), gmmAddrInfo, 1U, &acquireCache);
     auto tensorUbDual = tla::MakeTensor(gmm2Params.l0cOutUbFirst, layoutC, Catlass::Arch::PositionUB{});
 
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
@@ -557,8 +575,8 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
             }
             auto tensorBlockA =
                 tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
-            auto tensorBlockB =
-                tla::GetTile(tensorB, tla::MakeCoord(kLoc, nLoc), tla::MakeShape(actualShape.k(), actualShape.n()));
+            auto tensorBlockB = MegaMoeBackwardRestore::GetTile(
+                tensorB, tla::MakeCoord(kLoc, nLoc), tla::MakeShape(actualShape.k(), actualShape.n()));
             auto tensorBlockUb = tla::GetTile(tensorUbDual, tla::MakeCoord(targetAiv * L1_TILE_M, 0),
                                               tla::MakeShape(actualShape.m(), actualShape.n()));
             gmm2Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockUb, actualShape);
@@ -616,8 +634,11 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.aGlobal));
     b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.bGlobal));
     c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dxBase));
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, RowMajor>(m, k), Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{}), addr, 0U,
+        &acquireCache);
     auto tensorC = tla::MakeTensor(c, tla::MakeLayout<bfloat16_t, RowMajor>(m, n), Catlass::Arch::PositionGM{});
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
@@ -635,7 +656,8 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
 
         if constexpr (g_coreType == AscendC::AIC) {
             auto tileA = tla::GetTile(tensorA, tla::MakeCoord(row, depth), tla::MakeShape(shape.m(), shape.k()));
-            auto tileB = tla::GetTile(tensorB, tla::MakeCoord(depth, col), tla::MakeShape(shape.k(), shape.n()));
+            auto tileB =
+                MegaMoeBackwardRestore::GetTile(tensorB, tla::MakeCoord(depth, col), tla::MakeShape(shape.k(), shape.n()));
             auto tileC = tla::GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
             mm.blockMmad(tileA, tileB, tileC, shape);
         } else if (mm.subBlockIdx == 0) {
@@ -689,8 +711,10 @@ __aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, Weight
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(k, n);
     auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(L1_TILE_M, L1_TILE_N);
+    MegaMoeBackwardRestore::PanelAcquireCache acquireCache;
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
+    auto tensorB = MegaMoeBackwardRestore::WithOperandReady<WeightLayout>(
+        tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{}), gmmAddrInfo, 0U, &acquireCache);
     auto tensorUbFirst = tla::MakeTensor(gmm1Params.l0cOutUbFirst, layoutC, Catlass::Arch::PositionUB{});
     auto tensorUbSecond = tla::MakeTensor(gmm1Params.l0cOutUbSecond, layoutC, Catlass::Arch::PositionUB{});
 
@@ -724,8 +748,8 @@ __aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, Weight
             }
             auto tensorBlockA =
                 tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
-            auto tensorBlockB =
-                tla::GetTile(tensorB, tla::MakeCoord(kLoc, nLoc), tla::MakeShape(actualShape.k(), actualShape.n()));
+            auto tensorBlockB = MegaMoeBackwardRestore::GetTile(
+                tensorB, tla::MakeCoord(kLoc, nLoc), tla::MakeShape(actualShape.k(), actualShape.n()));
             auto tensorBlockUb =
                 tla::GetTile(tensorUb, tla::MakeCoord(0, 0), tla::MakeShape(actualShape.m(), actualShape.n()));
             gmm1Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockUb, actualShape);

@@ -1,0 +1,318 @@
+// Copyright (c) 2026, DeepEP contributors.
+// In-kernel AIV1 backward replica weight prefetch and AIC panel readiness.
+#pragma once
+
+#include <cstdint>
+#include <type_traits>
+#include "mega_moe_balance_layout.hpp"
+
+#if defined(__NPU_DEVICE__)
+#include "kernel_operator.h"
+#include "catlass/arch/arch.hpp"
+#include "catlass/gemm/tile/tile_copy.hpp"
+#include "catlass/layout/layout.hpp"
+#include "tla/tensor.hpp"
+#endif
+
+namespace MegaMoeBackwardRestore {
+
+constexpr uint32_t kPanelRows = 256U;
+constexpr uint32_t kCopyElements = MegaMoeBalance::kCopyElements;  // 4096 BF16 = 8 KiB
+constexpr uint32_t kCopyUbOffset = 224U * 1024U;                   // [224 KiB, 240 KiB)
+constexpr uint32_t kLineInts = MegaMoeBalance::kReadyLineInts;     // 16 int32 = 64 B
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+#define MEGAMOE_BWD_RESTORE_HD __host_aicore__
+#else
+#define MEGAMOE_BWD_RESTORE_HD
+#endif
+
+MEGAMOE_BWD_RESTORE_HD constexpr uint32_t PanelCount(uint32_t rows)
+{
+    return (rows + kPanelRows - 1U) / kPanelRows;
+}
+
+MEGAMOE_BWD_RESTORE_HD constexpr uint64_t ReadyBufferBytes(uint32_t replicas, uint32_t hidden, uint32_t n,
+                                                           uint32_t aicWorkers)
+{
+    if (replicas == 0U || aicWorkers == 0U) return 0ULL;
+    const uint64_t panels = static_cast<uint64_t>(PanelCount(n)) + static_cast<uint64_t>(PanelCount(hidden));
+    return static_cast<uint64_t>(replicas) * panels * static_cast<uint64_t>(aicWorkers) * kLineInts * sizeof(int32_t);
+}
+
+#if defined(__NPU_DEVICE__)
+
+// Two high-UB 8 KiB ping-pong slots at [224 KiB, 240 KiB). Uses EVENT_ID4/5
+// exclusively during P0-B on AIV1 and drains completely before P1 SwiGLUGrad.
+struct CopyPingPong {
+    AscendC::LocalTensor<bfloat16_t> b0;
+    AscendC::LocalTensor<bfloat16_t> b1;
+    bool pending[2] = {false, false};
+    uint32_t next = 0U;
+
+    __aicore__ inline CopyPingPong()
+        : b0(AscendC::TPosition::VECCALC, kCopyUbOffset, kCopyElements),
+          b1(AscendC::TPosition::VECCALC, kCopyUbOffset + kCopyElements * sizeof(bfloat16_t), kCopyElements)
+    {
+        static_assert(kCopyUbOffset + 2U * kCopyElements * sizeof(bfloat16_t) <= 248U * 1024U,
+                      "backward restore copy UB exceeds 248 KiB budget");
+    }
+
+    __aicore__ inline static AscendC::TEventID Event(uint32_t slot) { return slot ? EVENT_ID5 : EVENT_ID4; }
+
+    __aicore__ inline void Push(GM_ADDR src, GM_ADDR dst, uint32_t count)
+    {
+        const uint32_t s = next;
+        next ^= 1U;
+        const auto ev = Event(s);
+        if (pending[s]) AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+        auto& buf = s ? b1 : b0;
+        AscendC::GlobalTensor<bfloat16_t> from, to;
+        from.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(src));
+        to.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dst));
+        from.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        to.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(bfloat16_t)), 0U, 0U, 0U};
+        AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+        AscendC::DataCopyPad(buf, from, cp, pad);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+        AscendC::DataCopyPad(to, buf, cp);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+        pending[s] = true;
+    }
+
+    __aicore__ inline void Drain()
+    {
+        for (uint32_t s = 0U; s < 2U; ++s) {
+            if (pending[s]) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Event(s));
+                pending[s] = false;
+            }
+        }
+    }
+};
+
+__aicore__ inline __gm__ int32_t* PanelFlag(GM_ADDR ready, uint32_t replicaSlot, uint32_t projection, uint32_t panel,
+                                            uint32_t w1Panels, uint32_t w2Panels, uint32_t worker, uint32_t workers)
+{
+    const uint64_t panelIdx =
+        static_cast<uint64_t>(replicaSlot) * (w1Panels + w2Panels) + (projection ? w1Panels : 0U) + panel;
+    return reinterpret_cast<__gm__ int32_t*>(ready) + (panelIdx * workers + worker) * kLineInts;
+}
+
+__aicore__ inline void WaitPanel(GM_ADDR ready, uint32_t replicaSlot, uint32_t projection, uint32_t panel,
+                                 uint32_t w1Panels, uint32_t w2Panels)
+{
+    if constexpr (g_coreType == AscendC::AIC) {
+        const uint32_t panels = projection ? w2Panels : w1Panels;
+        if (ready == nullptr || panel >= panels) return;
+        const uint32_t workers = AscendC::GetBlockNum();
+        for (uint32_t worker = 0U; worker < workers; ++worker) {
+            auto* flag = PanelFlag(ready, replicaSlot, projection, panel, w1Panels, w2Panels, worker, workers);
+            while (AscendC::ReadGmByPassDCache(flag) != 1) {
+            }
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
+    }
+}
+
+// Runs on AIV1 (subBlockIdx == 1) during P0-B in parallel with AIV0's dO Dispatch.
+// Restores replica W2 then W1 for saved modes (W1 then W2 for save=none).
+// Every worker publishes every panel flag (including empty slots / zero-task
+// workers) so AIC consumers never deadlock.
+__aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t balanceOffset, GM_ADDR physicalMap,
+                                       uint32_t rankId, uint32_t worldSize, uint32_t home, uint32_t replicas,
+                                       uint32_t hidden, uint32_t ffn, GM_ADDR dstW1, GM_ADDR dstW2,
+                                       uint32_t replicaWeightOffset, GM_ADDR readyBase, bool w1First)
+{
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (AscendC::GetSubBlockIdx() != 1 || readyBase == nullptr || physicalMap == nullptr || replicas == 0U) return;
+        const uint32_t worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+        const uint32_t workers = AscendC::GetBlockNum();
+        const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas);
+        const uint32_t w1Panels = PanelCount(2U * ffn);
+        const uint32_t w2Panels = PanelCount(hidden);
+        const uint32_t slots = home + replicas;
+        auto* map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
+
+        CopyPingPong copy;
+        for (uint32_t stage = 0U; stage < 2U; ++stage) {
+            const uint32_t projection = w1First ? stage : (1U - stage);
+            const uint32_t panels = projection ? w2Panels : w1Panels;
+            const uint64_t width = projection ? hidden : (2ULL * ffn);
+            const uint64_t rowWidth = projection ? ffn : hidden;
+            const uint64_t plane = width * rowWidth;
+            const uint64_t srcWeightOffset = projection ? layout.weight2Offset : layout.weight1Offset;
+            GM_ADDR dstBase = projection ? dstW2 : dstW1;
+
+            for (uint32_t slot = 0U; slot < replicas; ++slot) {
+                const uint32_t physSlot = home + slot;
+                const int32_t logical = AscendC::ReadGmByPassDCache(map + static_cast<uint64_t>(rankId) * slots + physSlot);
+                const bool active = logical >= 0;
+                const uint32_t owner = active ? static_cast<uint32_t>(logical) / home : 0U;
+                const uint32_t expert = active ? static_cast<uint32_t>(logical) % home : 0U;
+                GM_ADDR peerMirror = active ? (peerWindows[owner] + balanceOffset + srcWeightOffset) : nullptr;
+                const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
+
+                for (uint32_t panel = 0U; panel < panels; ++panel) {
+                    if (active) {
+                        const uint64_t firstRow = static_cast<uint64_t>(panel) * kPanelRows;
+                        const uint64_t rows = (width - firstRow < kPanelRows) ? (width - firstRow) : kPanelRows;
+                        const uint64_t elements = rows * rowWidth;
+                        const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
+                        for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
+                            const uint64_t begin = chunk * kCopyElements;
+                            const uint32_t count = static_cast<uint32_t>(
+                                (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
+                            const uint64_t offset = firstRow * rowWidth + begin;
+                            const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
+                            const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
+                            copy.Push(peerMirror + srcBytes, dstBase + dstBytes, count);
+                        }
+                    }
+                    copy.Drain();
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::WriteGmByPassDCache(
+                        PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
+                }
+            }
+        }
+    }
+}
+
+// Per-AIC 64-bit panel acquire cache so repeated K/M tiles do not re-poll GM flags.
+struct PanelAcquireCache {
+    GM_ADDR ready = nullptr;
+    uint64_t acquired = 0ULL;
+    int32_t slot = -1;
+    uint32_t projection = 0U;
+    uint32_t w1Panels = 0U;
+    uint32_t w2Panels = 0U;
+
+    __aicore__ inline bool AlreadyAcquired(GM_ADDR flags, int32_t s, uint32_t p, uint32_t w1, uint32_t w2,
+                                           uint32_t panel)
+    {
+        if (ready != flags || slot != s || projection != p || w1Panels != w1 || w2Panels != w2) {
+            ready = flags;
+            slot = s;
+            projection = p;
+            w1Panels = w1;
+            w2Panels = w2;
+            acquired = 0ULL;
+        }
+        return panel < 64U && ((acquired & (1ULL << panel)) != 0ULL);
+    }
+
+    __aicore__ inline void RecordAcquire(uint32_t panel)
+    {
+        if (panel < 64U) acquired |= (1ULL << panel);
+    }
+};
+
+struct OperandReady {
+    GM_ADDR flags = nullptr;
+    int32_t replicaSlot = -1;
+    uint32_t projection = 0U;
+    uint32_t w1Panels = 0U;
+    uint32_t w2Panels = 0U;
+    uint32_t rowAxis = 0U;
+    PanelAcquireCache* cache = nullptr;
+};
+
+template <class Tensor>
+struct ReadyOperand : Tensor {
+    OperandReady ready;
+    __aicore__ inline ReadyOperand(const Tensor& tensor, const OperandReady& context) : Tensor(tensor), ready(context) {}
+};
+
+template <class Tensor, class Coord, class Shape>
+__aicore__ inline auto GetTile(const ReadyOperand<Tensor>& tensor, const Coord& coord, const Shape& shape)
+{
+    auto tile = tla::GetTile(static_cast<const Tensor&>(tensor), coord, shape);
+    return ReadyOperand<decltype(tile)>(tile, tensor.ready);
+}
+
+template <class Tensor>
+struct OperandBase {
+    using Type = Tensor;
+};
+
+template <class Tensor>
+struct OperandBase<ReadyOperand<Tensor>> {
+    using Type = Tensor;
+};
+
+// Wraps CATLASS CopyGmToL1B so every GM->L1 B fetch (including MmadPingpong
+// next-K prefetches) waits for the exact 256-row weight panels it touches.
+template <class TensorB, class BaseTileCopy>
+struct ReadyOperandCopy {
+    int32_t previousFirst = -1;
+    int32_t previousLast = -1;
+
+    template <class Dst, class Src>
+    __aicore__ inline void operator()(const Dst& dst, const Src& src)
+    {
+        using Copy = typename BaseTileCopy::template CopyGmToL1B<Src>;
+        Copy copy;
+        copy(dst, src);
+    }
+
+    template <class Dst, class Src>
+    __aicore__ inline void operator()(const Dst& dst, const ReadyOperand<Src>& src)
+    {
+        const auto& r = src.ready;
+        if (r.flags != nullptr && r.replicaSlot >= 0) {
+            const uint32_t begin = r.rowAxis ? static_cast<uint32_t>(tla::get<1>(src.coord()))
+                                             : static_cast<uint32_t>(tla::get<0>(src.coord()));
+            const uint32_t rows = r.rowAxis ? static_cast<uint32_t>(tla::get<1>(src.originShape()))
+                                            : static_cast<uint32_t>(tla::get<0>(src.originShape()));
+            if (rows > 0U) {
+                const uint32_t first = begin / kPanelRows;
+                const uint32_t last = (begin + rows - 1U) / kPanelRows;
+                if (static_cast<int32_t>(first) != previousFirst || static_cast<int32_t>(last) != previousLast) {
+                    for (uint32_t panel = first; panel <= last; ++panel) {
+                        if (r.cache != nullptr &&
+                            r.cache->AlreadyAcquired(r.flags, r.replicaSlot, r.projection, r.w1Panels, r.w2Panels, panel)) {
+                            continue;
+                        }
+                        WaitPanel(r.flags, static_cast<uint32_t>(r.replicaSlot), r.projection, panel, r.w1Panels,
+                                  r.w2Panels);
+                        if (r.cache != nullptr) r.cache->RecordAcquire(panel);
+                    }
+                    previousFirst = static_cast<int32_t>(first);
+                    previousLast = static_cast<int32_t>(last);
+                }
+            }
+        }
+        using Copy = typename BaseTileCopy::template CopyGmToL1B<Src>;
+        Copy copy;
+        copy(dst, static_cast<const Src&>(src));
+    }
+};
+
+template <class Layout, class Tensor, class AddrInfo>
+__aicore__ inline auto WithOperandReady(const Tensor& tensor, const AddrInfo& addr, uint32_t projection,
+                                        PanelAcquireCache* cache = nullptr)
+{
+    OperandReady r;
+    if (addr.restoreReady != nullptr && addr.restoreReplicaSlot >= 0) {
+        r.flags = addr.restoreReady;
+        r.replicaSlot = addr.restoreReplicaSlot;
+        r.projection = projection;
+        r.w1Panels = addr.restoreW1Panels;
+        r.w2Panels = addr.restoreW2Panels;
+        r.rowAxis = std::is_same_v<Layout, Catlass::layout::ColumnMajor> ? 1U : 0U;
+        r.cache = cache;
+    }
+    return ReadyOperand<Tensor>(tensor, r);
+}
+
+#endif  // __NPU_DEVICE__
+
+}  // namespace MegaMoeBackwardRestore
+
+#undef MEGAMOE_BWD_RESTORE_HD

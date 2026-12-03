@@ -100,7 +100,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("physical_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("home_experts") = 0,
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("compact_replica_weights") = false)
+             py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false)
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

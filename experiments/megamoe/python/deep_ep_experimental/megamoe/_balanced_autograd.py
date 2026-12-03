@@ -127,15 +127,25 @@ class BalancedBF16Function(torch.autograd.Function):
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
             has_replicas = call.has_replicas if call.online_plan is None else not call.online_plan.is_identity
+            tile_return = has_replicas and call.gradient_return == "tile"
+            in_kernel_restore = (
+                tile_return
+                and owner.physical_slots > owner.home_experts
+                and bool(getattr(owner, "in_kernel_backward_restore", False))
+            )
             compact = call.direct_home and owner.physical_slots > owner.home_experts
             execution_w1, execution_w2 = owner._get_shared_execution_weights(_w1, _w2, compact=compact)
             if owner.physical_slots > owner.home_experts:
-                if has_replicas:
+                if in_kernel_restore:
+                    if not compact:
+                        execution_w1[:owner.home_experts].copy_(_w1)
+                        execution_w2[:owner.home_experts].copy_(_w2)
+                    owner._balance.publish_weights(_w1, _w2, physical_map)
+                elif has_replicas:
                     owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
                 elif not compact:
                     execution_w1[:owner.home_experts].copy_(_w1)
                     execution_w2[:owner.home_experts].copy_(_w2)
-            tile_return = has_replicas and call.gradient_return == "tile"
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             shared_grads = ()
             options = {}
@@ -147,6 +157,8 @@ class BalancedBF16Function(torch.autograd.Function):
             if compact:
                 options["home_weights"] = [_w1, _w2]
                 options["compact_replica_weights"] = True
+            if in_kernel_restore:
+                options["restore_replicas_in_kernel"] = True
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,

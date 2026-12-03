@@ -50,7 +50,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
                                   c10::optional<torch::Tensor> physicalMap, int64_t balanceOffset, int64_t homeExperts,
                                   const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay,
-                                  const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights)
+                                  const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights,
+                                  bool restoreReplicasInKernel)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -102,6 +103,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     "invalid tile gradient return window");
     } else {
         TORCH_CHECK(balanceOffset == 0 && homeExperts == 0, "missing tile gradient physical map");
+        TORCH_CHECK(!restoreReplicasInKernel, "restore_replicas_in_kernel requires physical_map and balance_offset");
+    }
+    if (restoreReplicasInKernel) {
+        TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
+                    "restore_replicas_in_kernel requires canonical weights and replica capacity");
+        tiling.restoreReplicasInKernel = static_cast<uint32_t>(expertPerRank - homeExperts);
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);

@@ -770,6 +770,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     const uint64_t weightSlot = home ? expertIdx : (expertIdx - params_.tilingData->replicaWeightOffset);
     GM_ADDR weight1 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[0]) : params_.bGmAddr;
     GM_ADDR weight2 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[1]) : params_.b2GmAddr;
+    if (params_.tilingData->restoreReplicasInKernel != 0U && bwWs_.ptrRestoreReady != nullptr &&
+        gradients_.map != nullptr && expertIdx >= gradients_.home) {
+        gmmAddrInfo.restoreReady = bwWs_.ptrRestoreReady;
+        gmmAddrInfo.restoreReplicaSlot = static_cast<int32_t>(expertIdx - gradients_.home);
+        gmmAddrInfo.restoreW1Panels = MegaMoeBackwardRestore::PanelCount(n_);
+        gmmAddrInfo.restoreW2Panels = MegaMoeBackwardRestore::PanelCount(k_);
+    } else {
+        gmmAddrInfo.restoreReady = nullptr;
+        gmmAddrInfo.restoreReplicaSlot = -1;
+    }
     if (phase == BW_PHASE_RECOMPUTE) {
         gmmAddrInfo.aGlobal = params_.workspaceInfo.ptrA + base * k_ * bf16;
         gmmAddrInfo.bGlobal = weight1 + weightSlot * n_ * k_ * bf16;
@@ -1687,6 +1697,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 ++nonemptyOrdinal;
                 cumMRows_ += Get<M_VALUE>(problemShape_);
             }
+        } else if (params_.tilingData->restoreReplicasInKernel != 0U && bwWs_.ptrRestoreReady != nullptr &&
+                   gradients_.map != nullptr) {
+            // AIV1 runs in parallel with AIV0's dO Dispatch, pulling replica
+            // W2/W1 panels from peer SHMEM home mirrors into the shared
+            // weight_buffer before draining and entering P1 SwiGLUGrad.
+            MegaMoeBackwardRestore::RestoreReplicas(
+                gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
+                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone);
         }
     }
 

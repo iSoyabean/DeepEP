@@ -112,6 +112,7 @@ class BalancedBF16Buffer:
         save_dispatched_x: bool = True,
         fuse_shared_and_redispatch: bool = False,
         gradient_return: str = "tile",
+        in_kernel_backward_restore: bool = True,
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
@@ -145,6 +146,8 @@ class BalancedBF16Buffer:
                 raise TypeError("save_dispatched_x must be bool")
             if type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("fuse_shared_and_redispatch must be bool")
+            if type(in_kernel_backward_restore) is not bool:
+                raise TypeError("in_kernel_backward_restore must be bool")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -164,7 +167,7 @@ class BalancedBF16Buffer:
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
-            fuse_shared_and_redispatch,
+            fuse_shared_and_redispatch, in_kernel_backward_restore,
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -199,6 +202,7 @@ class BalancedBF16Buffer:
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
         self.gradient_return = gradient_return
+        self.in_kernel_backward_restore = in_kernel_backward_restore
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder = None
         self.last_counts = None
