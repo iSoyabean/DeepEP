@@ -18,6 +18,7 @@
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_cc.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
+#include "host/data_plane/shmem_host_rma.h"
 #include <limits>
 
 namespace deepep {
@@ -37,12 +38,87 @@ bool Session::busy()
     return !deepep_has_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED;
 }
 
+uint64_t VmmBuffer::granularity()
+{
+    int32_t device = -1;
+    check(aclrtGetDevice(&device), "aclrtGetDevice");
+    aclrtPhysicalMemProp property{};
+    property.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    property.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    property.memAttr = ACL_HBM_MEM_HUGE;
+    property.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    property.location.id = device;
+    size_t gran = 0;
+    check(aclrtMemGetAllocationGranularity(&property, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &gran),
+          "aclrtMemGetAllocationGranularity(ACL_HBM_MEM_HUGE)");
+    return static_cast<uint64_t>(gran);
+}
+
+VmmBuffer::VmmBuffer(uint64_t bytes)
+{
+    if (bytes == 0) throw std::invalid_argument("VmmBuffer requires positive byte size");
+    check(aclrtGetCurrentContext(&context_), "aclrtGetCurrentContext");
+    if (context_ == nullptr) {
+        throw std::runtime_error("Initialize the framework NPU context before allocating a VmmBuffer");
+    }
+    int32_t device = -1;
+    check(aclrtGetDevice(&device), "aclrtGetDevice");
+    aclrtPhysicalMemProp property{};
+    property.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    property.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    property.memAttr = ACL_HBM_MEM_HUGE;
+    property.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    property.location.id = device;
+    size_t gran = 0;
+    check(aclrtMemGetAllocationGranularity(&property, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &gran),
+          "aclrtMemGetAllocationGranularity(ACL_HBM_MEM_HUGE)");
+    if (gran == 0 || (bytes % gran) != 0) {
+        throw std::invalid_argument("VmmBuffer size must be a positive multiple of CANN VMM granularity");
+    }
+    bytes_ = bytes;
+    try {
+        check(aclrtMallocPhysical(&handle_, bytes_, &property, 0), "aclrtMallocPhysical(HUGE)");
+        check(aclrtReserveMemAddress(&source_, bytes_, 0, nullptr, 0), "aclrtReserveMemAddress");
+        check(aclrtMapMem(source_, bytes_, 0, handle_, 0), "aclrtMapMem");
+        mapped_ = true;
+        aclrtMemAccessDesc access{};
+        access.flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+        access.location = property.location;
+        check(aclrtMemSetAccess(source_, bytes_, &access, 1), "aclrtMemSetAccess");
+        closed_ = false;
+    } catch (...) {
+        close();
+        throw;
+    }
+}
+
+void VmmBuffer::close()
+{
+    if (mapped_) {
+        check(aclrtUnmapMem(source_), "aclrtUnmapMem");
+        mapped_ = false;
+    }
+    if (source_ != nullptr) {
+        check(aclrtReleaseMemAddress(source_), "aclrtReleaseMemAddress");
+        source_ = nullptr;
+    }
+    if (handle_ != nullptr) {
+        check(aclrtFreePhysical(handle_), "aclrtFreePhysical");
+        handle_ = nullptr;
+    }
+    bytes_ = 0;
+    closed_ = true;
+}
+
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train,
+                 const std::vector<ExternalBufferDesc>& external_buffers)
 {
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("Training requires a dedicated MTE Session");
+    if (!external_buffers.empty() && !megamoe_train)
+        throw std::invalid_argument("External VMM buffers are supported only for MegaMoE training Sessions");
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");
@@ -157,6 +233,40 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             workspace_ = aclshmemx_get_buffer_ptr(huge_page_source_);
             if (reinterpret_cast<uintptr_t>(workspace_) % 512U != 0)
                 throw std::runtime_error("SHMEM returned an unaligned 1 GiB workspace");
+        } else if (!external_buffers.empty()) {
+            allocate_vmm_workspace(allocation_bytes);
+            const size_t total = 1 + external_buffers.size();
+            std::vector<aclshmemx_buffer_optional_attr_t> optionals(total);
+            std::vector<aclshmemx_buffer_desc_t> descriptors(total);
+            optionals[0].mem_handle = huge_page_handle_;
+            descriptors[0].addr = huge_page_source_;
+            descriptors[0].size = huge_page_bytes_;
+            descriptors[0].optional_attr = &optionals[0];
+            for (size_t i = 0; i < external_buffers.size(); ++i) {
+                const auto& ext = external_buffers[i];
+                if (ext.address == 0 || ext.bytes == 0 || ext.handle == 0) {
+                    throw std::invalid_argument("Invalid external VMM buffer descriptor");
+                }
+                optionals[1 + i].mem_handle = reinterpret_cast<aclrtDrvMemHandle>(ext.handle);
+                descriptors[1 + i].addr = reinterpret_cast<void*>(ext.address);
+                descriptors[1 + i].size = ext.bytes;
+                descriptors[1 + i].optional_attr = &optionals[1 + i];
+            }
+            attr.local_mem_size = 0;
+            check(aclshmemx_init_attr_with_buffers(mode, &attr, descriptors.data(), static_cast<uint32_t>(total)),
+                  "aclshmemx_init_attr_with_buffers(external)");
+            runtime_started = true;
+            external_registered_ = true;
+            workspace_ = aclshmemx_get_buffer_ptr(huge_page_source_);
+            if (reinterpret_cast<uintptr_t>(workspace_) % 512U != 0)
+                throw std::runtime_error("SHMEM returned an unaligned VMM workspace");
+            external_sym_ptrs_.resize(external_buffers.size(), nullptr);
+            for (size_t i = 0; i < external_buffers.size(); ++i) {
+                external_sym_ptrs_[i] = aclshmemx_get_buffer_ptr(reinterpret_cast<void*>(external_buffers[i].address));
+                if (external_sym_ptrs_[i] == nullptr) {
+                    throw std::runtime_error("aclshmemx_get_buffer_ptr failed for external VMM buffer");
+                }
+            }
         } else {
             check(aclshmemx_init_attr(mode, &attr), "aclshmemx_init_attr");
             runtime_started = true;
@@ -175,7 +285,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         closed_ = false;
     } catch (...) {
         const auto original_error = std::current_exception();
-        if (runtime_started && !use_1g_huge_pages_ && workspace_ != nullptr) {
+        if (runtime_started && !use_1g_huge_pages_ && !external_registered_ && workspace_ != nullptr) {
             aclshmem_free(workspace_);
             workspace_ = nullptr;
         }
@@ -210,6 +320,33 @@ void Session::allocate_huge_workspace(uint64_t bytes)
     if (granularity != page_bytes) throw std::runtime_error("ACL_HBM_MEM_HUGE1G requires 1 GiB allocation granularity");
     huge_page_bytes_ = ((bytes + page_bytes - 1) / page_bytes) * page_bytes;
     check(aclrtMallocPhysical(&huge_page_handle_, huge_page_bytes_, &property, 0), "aclrtMallocPhysical(HUGE1G)");
+    check(aclrtReserveMemAddress(&huge_page_source_, huge_page_bytes_, 0, nullptr, 0), "aclrtReserveMemAddress");
+    check(aclrtMapMem(huge_page_source_, huge_page_bytes_, 0, huge_page_handle_, 0), "aclrtMapMem");
+    huge_page_mapped_ = true;
+    aclrtMemAccessDesc access{};
+    access.flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+    access.location = property.location;
+    check(aclrtMemSetAccess(huge_page_source_, huge_page_bytes_, &access, 1), "aclrtMemSetAccess");
+}
+
+void Session::allocate_vmm_workspace(uint64_t bytes)
+{
+    int32_t device = -1;
+    check(aclrtGetDevice(&device), "aclrtGetDevice");
+    aclrtPhysicalMemProp property{};
+    property.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    property.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    property.memAttr = ACL_HBM_MEM_HUGE;
+    property.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    property.location.id = device;
+    size_t granularity = 0;
+    check(aclrtMemGetAllocationGranularity(&property, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity),
+          "aclrtMemGetAllocationGranularity(ACL_HBM_MEM_HUGE)");
+    const uint64_t gran = static_cast<uint64_t>(granularity);
+    if (gran == 0 || bytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - (gran - 1))
+        throw std::overflow_error("VMM workspace size overflows during alignment");
+    huge_page_bytes_ = ((bytes + gran - 1) / gran) * gran;
+    check(aclrtMallocPhysical(&huge_page_handle_, huge_page_bytes_, &property, 0), "aclrtMallocPhysical(HUGE)");
     check(aclrtReserveMemAddress(&huge_page_source_, huge_page_bytes_, 0, nullptr, 0), "aclrtReserveMemAddress");
     check(aclrtMapMem(huge_page_source_, huge_page_bytes_, 0, huge_page_handle_, 0), "aclrtMapMem");
     huge_page_mapped_ = true;
@@ -356,6 +493,25 @@ uintptr_t Session::workspace_address() const
     return reinterpret_cast<uintptr_t>(workspace_);
 }
 
+std::vector<uintptr_t> Session::external_peer_addresses(size_t index) const
+{
+    InstanceLock guard(instance_mutex());
+    check_context();
+    if (index >= external_sym_ptrs_.size()) {
+        throw std::out_of_range("External VMM buffer index out of range");
+    }
+    select_instance(instance_id_);
+    std::vector<uintptr_t> peers(static_cast<size_t>(world_), 0);
+    for (int peer = 0; peer < world_; ++peer) {
+        void* remote = aclshmem_ptr(external_sym_ptrs_[index], peer);
+        if (remote == nullptr) {
+            throw std::runtime_error("aclshmem_ptr returned null for external VMM buffer");
+        }
+        peers[static_cast<size_t>(peer)] = reinterpret_cast<uintptr_t>(remote);
+    }
+    return peers;
+}
+
 void Session::barrier()
 {
     InstanceLock guard(instance_mutex());
@@ -373,10 +529,11 @@ void Session::close()
     check_context();
     select_instance(instance_id_);
     deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
-    if (workspace_ != nullptr && !use_1g_huge_pages_) {
+    if (workspace_ != nullptr && !use_1g_huge_pages_ && !external_registered_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;
     }
+    external_sym_ptrs_.clear();
     // On failure retain the reservation and never claim successful cleanup.
     const int status = aclshmemx_finalize(instance_id_);
     if (status != 0) {

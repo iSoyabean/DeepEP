@@ -18,7 +18,7 @@ constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
-constexpr uint32_t kForwardDescriptorWords = 9;
+constexpr uint32_t kForwardDescriptorWords = 10;
 constexpr uint32_t kCopyElements = 4096;
 
 MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
@@ -63,7 +63,7 @@ struct WindowLayout {
     uint64_t totalBytes;
 
     MEGAMOE_BALANCE_HD constexpr WindowLayout(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home,
-                                             uint32_t replicas)
+                                             uint32_t replicas, bool zeroCopyWeights = false)
         : counterOffset(Align(uint64_t(world) * 64)),
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
           activeOffset(epochOffset + (replicas ? 64 : 0)),
@@ -74,8 +74,8 @@ struct WindowLayout {
           listStride(world > kMoonEpWorld ? Align(uint64_t(world) * replicas * sizeof(uint32_t), 64) : 0),
           controlBytes(workerListsOffset + Align(kMaxVectorCores * listStride)),
           weight1Offset(controlBytes),
-          weight2Offset(weight1Offset + Align(uint64_t(home) * 2 * ffn * hidden * 2)),
-          grad1Offset(weight2Offset + Align(uint64_t(home) * hidden * ffn * 2)),
+          weight2Offset(weight1Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * 2 * ffn * hidden * 2))),
+          grad1Offset(weight2Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * hidden * ffn * 2))),
           grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * 2)),
           weight1Elements(uint64_t(2) * ffn * hidden),
           weight2Elements(uint64_t(hidden) * ffn),
@@ -84,7 +84,7 @@ struct WindowLayout {
     }
 };
 
-// Forward descriptor is an int64[9] tensor so the Python/C++/device ABI does
+// Forward descriptor is an int64[10] tensor so the Python/C++/device ABI does
 // not depend on packed struct alignment. ready uses [2, physical, aic, 16]
 // int32 words; the first word in each 64-byte producer line is its ready bit.
 enum ForwardDescriptorWord : uint32_t {
@@ -97,6 +97,7 @@ enum ForwardDescriptorWord : uint32_t {
     kPhysicalExperts = 6,
     kAicWorkers = 7,
     kInboxReadyOffset = 8,  // Nonzero for in-kernel owner pushes.
+    kPeerHomeWeights = 9,   // Optional [2, kMaxWorld] uint64 device table for zero-copy VMM home weights.
 };
 
 struct KernelConfig {

@@ -84,6 +84,7 @@ class Runtime:
         combine_only=False,
         use_1g_huge_pages=False,
         debug_collectives=False,
+        external_buffers=(),
     ):
         global _OWNERS
         native = require_native("Runtime.__init__")
@@ -142,7 +143,8 @@ class Runtime:
             if factory is None:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
             if self._megamoe_train:
-                factory = partial(factory, bf16=True)
+                ext_list = [tuple(int(x) for x in entry) for entry in external_buffers]
+                factory = partial(factory, bf16=True, external_buffers=ext_list) if ext_list else partial(factory, bf16=True)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 

@@ -125,17 +125,19 @@ __aicore__ inline void WaitPanel(GM_ADDR ready, uint32_t replicaSlot, uint32_t p
 __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t balanceOffset, GM_ADDR physicalMap,
                                        uint32_t rankId, uint32_t worldSize, uint32_t home, uint32_t replicas,
                                        uint32_t hidden, uint32_t ffn, GM_ADDR dstW1, GM_ADDR dstW2,
-                                       uint32_t replicaWeightOffset, GM_ADDR readyBase, bool w1First)
+                                       uint32_t replicaWeightOffset, GM_ADDR readyBase, bool w1First,
+                                       GM_ADDR peerHomeWeights = nullptr)
 {
     if constexpr (g_coreType == AscendC::AIV) {
         if (AscendC::GetSubBlockIdx() != 1 || readyBase == nullptr || physicalMap == nullptr || replicas == 0U) return;
         const uint32_t worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
         const uint32_t workers = AscendC::GetBlockNum();
-        const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas);
+        const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas, peerHomeWeights != nullptr);
         const uint32_t w1Panels = PanelCount(2U * ffn);
         const uint32_t w2Panels = PanelCount(hidden);
         const uint32_t slots = home + replicas;
         auto* map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
+        auto* peerWeights = reinterpret_cast<__gm__ uint64_t*>(peerHomeWeights);
 
         CopyPingPong copy;
         for (uint32_t stage = 0U; stage < 2U; ++stage) {
@@ -153,7 +155,13 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                 const bool active = logical >= 0;
                 const uint32_t owner = active ? static_cast<uint32_t>(logical) / home : 0U;
                 const uint32_t expert = active ? static_cast<uint32_t>(logical) % home : 0U;
-                GM_ADDR peerMirror = active ? (peerWindows[owner] + balanceOffset + srcWeightOffset) : nullptr;
+                GM_ADDR peerMirror = nullptr;
+                if (active) {
+                    peerMirror = (peerWeights != nullptr)
+                                     ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                           peerWeights + static_cast<uint64_t>(projection) * MegaMoeBalance::kMaxWorld + owner))
+                                     : (peerWindows[owner] + balanceOffset + srcWeightOffset);
+                }
                 const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
 
                 for (uint32_t panel = 0U; panel < panels; ++panel) {

@@ -103,7 +103,8 @@ public:
                             int64_t balance_offset = 0, int64_t home_experts = 0,
                             const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
                             bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
-                            bool compact_replica_weights = false, bool restore_replicas_in_kernel = false);
+                            bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
+                            c10::optional<torch::Tensor> peer_home_weights = c10::nullopt);
 
 private:
     struct WeightLayout {

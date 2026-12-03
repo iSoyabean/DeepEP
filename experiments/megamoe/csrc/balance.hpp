@@ -11,7 +11,7 @@
 namespace deepep::megamoe::bf16 {
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots);
+                            int64_t replica_slots, bool zero_copy_weights = false);
 
 // One instance borrows the appended part of one SymmBuffer. Callers serialize
 // it with that buffer's existing stream/lock and invoke collectives in the
@@ -19,7 +19,8 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 class BalancePlan {
 public:
     BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world, torch::Tensor like,
-                int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
+                int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots,
+                bool zero_copy_weights = false);
 
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
     void enable_rank_planner();
@@ -30,7 +31,8 @@ public:
     void publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map);
     void restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2, torch::Tensor physical_to_logical,
                                  torch::Tensor output1, torch::Tensor output2);
-    torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights);
+    torch::Tensor make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights,
+                                          c10::optional<torch::Tensor> peer_home_weights = c10::nullopt);
     std::tuple<torch::Tensor, torch::Tensor> reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
                                                            torch::Tensor physical_to_logical);
     void close();

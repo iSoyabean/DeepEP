@@ -38,14 +38,22 @@ PYBIND11_MODULE(_C, module)
     });
     module.attr("max_balance_ep_ranks") = MegaMoeBalance::kMaxWorld;
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
+    module.def("vmm_bf16_tensor",
+               [](uintptr_t address, const std::vector<int64_t>& shape, const torch::Tensor& like) {
+                   TORCH_CHECK(address != 0, "vmm_bf16_tensor requires a non-null device address");
+                   return torch::from_blob(reinterpret_cast<void*>(address), shape,
+                                           like.options().dtype(torch::kBFloat16));
+               },
+               py::arg("address"), py::arg("shape"), py::arg("like"));
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
-               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
+               py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"),
+               py::arg("zero_copy_weights") = false);
     using deepep::megamoe::bf16::BalancePlan;
     py::class_<BalancePlan>(module, "BalancePlan")
-        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t>(),
+        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t, bool>(),
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
-             py::arg("replica_slots"))
+             py::arg("replica_slots"), py::arg("zero_copy_weights") = false)
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
         .def("rank_control", &BalancePlan::rank_control)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
@@ -57,7 +65,7 @@ PYBIND11_MODULE(_C, module)
         .def("restore_replica_weights", &BalancePlan::restore_replica_weights, py::arg("weight1"), py::arg("weight2"),
              py::arg("physical_to_logical"), py::arg("output1"), py::arg("output2"))
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor, py::arg("physical_to_logical"),
-             py::arg("ready"), py::arg("stream_weights") = false)
+             py::arg("ready"), py::arg("stream_weights") = false, py::arg("peer_home_weights") = c10::nullopt)
         .def("reduce_gradients", &BalancePlan::reduce_gradients, py::arg("grad1"), py::arg("grad2"),
              py::arg("physical_to_logical"))
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
@@ -100,7 +108,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("physical_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("home_experts") = 0,
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false)
+             py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false,
+             py::arg("peer_home_weights") = c10::nullopt)
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

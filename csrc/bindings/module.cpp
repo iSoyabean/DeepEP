@@ -70,15 +70,33 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("sparse_qp_enabled", &deepep::Session::sparse_qp_enabled)
         .def_property_readonly("peer_table", &deepep::Session::peer_table);
 #ifdef DEEPEP_BUILD_MEGAMOE
+    py::class_<deepep::VmmBuffer>(module, "VmmBuffer")
+        .def(py::init<uint64_t>(), py::arg("bytes"), py::call_guard<py::gil_scoped_release>())
+        .def("close", &deepep::VmmBuffer::close, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("closed", &deepep::VmmBuffer::closed)
+        .def_property_readonly("address", &deepep::VmmBuffer::address)
+        .def_property_readonly("handle", &deepep::VmmBuffer::handle)
+        .def_property_readonly("size", &deepep::VmmBuffer::size);
+    module.def("vmm_granularity", &deepep::VmmBuffer::granularity, py::call_guard<py::gil_scoped_release>());
     module.def(
         "create_megamoe_runtime",
-        [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16) {
+        [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16,
+           const std::vector<std::tuple<uintptr_t, uint64_t, uintptr_t>>& external_buffers) {
+            std::vector<deepep::ExternalBufferDesc> descs;
+            descs.reserve(external_buffers.size());
+            for (const auto& entry : external_buffers) {
+                descs.push_back({std::get<0>(entry), std::get<1>(entry), std::get<2>(entry)});
+            }
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
-                                                     false, std::vector<uint8_t>{}, bf16);
+                                                     false, std::vector<uint8_t>{}, bf16, descs);
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
-        py::arg("bf16") = false, py::call_guard<py::gil_scoped_release>());
+        py::arg("bf16") = false,
+        py::arg("external_buffers") = std::vector<std::tuple<uintptr_t, uint64_t, uintptr_t>>{},
+        py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
+    module.def("megamoe_external_peer_addresses", &deepep::Session::external_peer_addresses, py::arg("session"),
+               py::arg("index"), py::call_guard<py::gil_scoped_release>());
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
     module.def("create_udma_runtime", &deepep::Session::create_udma, py::arg("rank"), py::arg("size"),

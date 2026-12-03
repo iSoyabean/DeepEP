@@ -9,7 +9,7 @@ from ._rank_plan import RANK_PLANNERS
 
 
 @torch.no_grad()
-def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False):
+def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None):
     slots, home = owner.physical_slots, owner.home_experts
     ready = descriptor = None
     if slots == home:
@@ -21,7 +21,11 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
             execution_w2[:home].copy_(w2)
     if has_replicas:
         ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
-        if direct_home and owner.fuse_shared_and_redispatch:
+        if peer_home_weights is not None:
+            descriptor = owner._balance.make_forward_descriptor(
+                physical_map, ready, stream_weights=False, peer_home_weights=peer_home_weights
+            )
+        elif direct_home and owner.fuse_shared_and_redispatch:
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready, stream_weights=True)
         else:
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
@@ -35,12 +39,15 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     if execution is None:
         error = None
         try:
-            execution = prepare_execution(owner, call.has_replicas, physical_map, w1, w2, direct_home=call.direct_home)
+            execution = prepare_execution(
+                owner, call.has_replicas, physical_map, w1, w2,
+                direct_home=call.direct_home, peer_home_weights=call.peer_home_weights,
+            )
         except Exception as failure:
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
-    if call.has_replicas and not (call.direct_home and shared_weights):
+    if call.has_replicas and call.peer_home_weights is None and not (call.direct_home and shared_weights):
         if call.execution is None:
             owner._balance.publish_weights(w1, w2)
         else:
@@ -140,7 +147,8 @@ class BalancedBF16Function(torch.autograd.Function):
                     if not compact:
                         execution_w1[:owner.home_experts].copy_(_w1)
                         execution_w2[:owner.home_experts].copy_(_w2)
-                    owner._balance.publish_weights(_w1, _w2, physical_map)
+                    if call.peer_home_weights is None:
+                        owner._balance.publish_weights(_w1, _w2, physical_map)
                 elif has_replicas:
                     owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
                 elif not compact:
@@ -159,6 +167,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["compact_replica_weights"] = True
             if in_kernel_restore:
                 options["restore_replicas_in_kernel"] = True
+            if call.peer_home_weights is not None:
+                options["peer_home_weights"] = call.peer_home_weights
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,

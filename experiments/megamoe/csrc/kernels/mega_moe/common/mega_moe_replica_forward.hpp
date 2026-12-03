@@ -91,6 +91,7 @@ struct Descriptor {
     uint64_t inboxReadyOffset = 0, baseOffset = 0, weightOffset[2] = {0, 0};
     __gm__ int32_t* map = nullptr;
     __gm__ int32_t* ready = nullptr;
+    __gm__ uint64_t* peerHomeWeights = nullptr;
     uint32_t home = 0, physical = 0, workers = 0;
 
     __aicore__ inline explicit Descriptor(GM_ADDR address)
@@ -103,6 +104,7 @@ struct Descriptor {
         weightOffset[1] = words[MegaMoeBalance::kWeight2Offset];
         map = reinterpret_cast<__gm__ int32_t*>(words[MegaMoeBalance::kPhysicalMap]);
         ready = reinterpret_cast<__gm__ int32_t*>(words[MegaMoeBalance::kReady]);
+        peerHomeWeights = reinterpret_cast<__gm__ uint64_t*>(words[MegaMoeBalance::kPeerHomeWeights]);
         home = static_cast<uint32_t>(words[MegaMoeBalance::kHomeExperts]);
         physical = static_cast<uint32_t>(words[MegaMoeBalance::kPhysicalExperts]);
         workers = static_cast<uint32_t>(words[MegaMoeBalance::kAicWorkers]);
@@ -270,9 +272,13 @@ public:
             const uint32_t source = static_cast<uint32_t>(logical) / descriptor_.home;
             const uint32_t expert = static_cast<uint32_t>(logical) % descriptor_.home;
             AscendC::GlobalTensor<bfloat16_t> input, output;
-            input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
-                peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]) +
-                uint64_t(pushed ? slot - descriptor_.home : expert) * elements + cursor_.Offset());
+            GM_ADDR sourceBase =
+                (!pushed && descriptor_.peerHomeWeights != nullptr)
+                    ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                          descriptor_.peerHomeWeights + static_cast<uint64_t>(matrix) * MegaMoeBalance::kMaxWorld + source))
+                    : (peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]);
+            input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sourceBase) +
+                                  uint64_t(pushed ? slot - descriptor_.home : expert) * elements + cursor_.Offset());
             output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(matrix == 0U ? weight1 : weight2) +
                                    uint64_t(slot - replicaWeightOffset) * elements + cursor_.Offset());
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);

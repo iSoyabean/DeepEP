@@ -102,6 +102,7 @@ class SymmBuffer:
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
         _extra_symmetric_bytes: int = 0,
+        _external_buffers=(),
     ):
         import torch
         import torch.distributed as dist
@@ -220,7 +221,14 @@ class SymmBuffer:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
-        self._runtime = _MegaRuntime(group, capacity, timeout, bf16=bf16, debug_collectives=debug_collectives)
+        self._runtime = _MegaRuntime(
+            group,
+            capacity,
+            timeout,
+            bf16=bf16,
+            debug_collectives=debug_collectives,
+            external_buffers=_external_buffers,
+        )
         if bf16:
             self._runtime.barrier()
 

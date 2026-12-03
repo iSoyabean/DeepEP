@@ -36,6 +36,39 @@ class _BalancedCall:
     gradient_return: str = "tile"
     direct_home: bool = False
     online_plan: object = None
+    peer_home_weights: object = None
+
+
+def vmm_granularity() -> int:
+    """Return CANN VMM minimum allocation granularity in bytes."""
+    return int(require_native("VMM zero-copy weights").vmm_granularity())
+
+
+def allocate_vmm_weight(shape, device):
+    """Allocate a CANN VMM physical block and wrap it as a zero-copy BF16 NPU tensor.
+
+    Returns ``(vmm_buffer, tensor)``. Callers must keep ``vmm_buffer`` alive
+    until AFTER ``BalancedBF16Buffer.destroy()`` (SHMEM finalize) and then call
+    ``vmm_buffer.close()``.
+    """
+    import torch
+
+    native = require_native("VMM zero-copy weights")
+    ext = api._extension()
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    nbytes = numel * 2  # BF16
+    gran = int(native.vmm_granularity())
+    if nbytes == 0 or nbytes % gran != 0:
+        raise ValueError(
+            f"VMM zero-copy BF16 weight shape {tuple(shape)} ({nbytes} bytes) must be a multiple of "
+            f"CANN VMM granularity ({gran} bytes)"
+        )
+    vmm_buf = native.VmmBuffer(nbytes)
+    like = torch.empty((0,), dtype=torch.bfloat16, device=device)
+    tensor = ext.vmm_bf16_tensor(vmm_buf.address, [int(d) for d in shape], like)
+    return vmm_buf, tensor
 
 
 def _gather(group, value, stage):
@@ -113,6 +146,8 @@ class BalancedBF16Buffer:
         fuse_shared_and_redispatch: bool = False,
         gradient_return: str = "tile",
         in_kernel_backward_restore: bool = True,
+        zero_copy_home_weights: bool = False,
+        external_vmm_buffers=(),
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
@@ -148,6 +183,12 @@ class BalancedBF16Buffer:
                 raise TypeError("fuse_shared_and_redispatch must be bool")
             if type(in_kernel_backward_restore) is not bool:
                 raise TypeError("in_kernel_backward_restore must be bool")
+            if type(zero_copy_home_weights) is not bool:
+                raise TypeError("zero_copy_home_weights must be bool")
+            if zero_copy_home_weights and not external_vmm_buffers:
+                raise ValueError("zero_copy_home_weights=True requires non-empty external_vmm_buffers")
+            if external_vmm_buffers and not zero_copy_home_weights:
+                raise ValueError("external_vmm_buffers requires zero_copy_home_weights=True")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -167,7 +208,7 @@ class BalancedBF16Buffer:
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
-            fuse_shared_and_redispatch, in_kernel_backward_restore,
+            fuse_shared_and_redispatch, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -182,14 +223,20 @@ class BalancedBF16Buffer:
             collective_check(group, "large-EP balance capability", error)
         home = num_experts // world
         physical = home + replica_slots
-        extra = ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
+        extra = (
+            ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots, True)
+            if zero_copy_home_weights
+            else ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
+        )
         if planner in RANK_PLANNERS:
             extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
+        ext_descs = tuple((buf.address, buf.size, buf.handle) for buf in external_vmm_buffers)
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
             max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
             save_dispatched_x=save_dispatched_x and not fuse_shared_and_redispatch, _extra_symmetric_bytes=int(extra),
+            _external_buffers=ext_descs,
         )
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
@@ -203,6 +250,7 @@ class BalancedBF16Buffer:
         self.planner = planner
         self.gradient_return = gradient_return
         self.in_kernel_backward_restore = in_kernel_backward_restore
+        self.zero_copy_home_weights = zero_copy_home_weights
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder = None
         self.last_counts = None
@@ -213,10 +261,11 @@ class BalancedBF16Buffer:
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
         try:
-            self._balance = ext.BalancePlan(
+            plan_args = (
                 address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
                 hidden, intermediate_hidden, home, replica_slots,
             )
+            self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
                 self._balance.enable_rank_planner()
                 if fuse_shared_and_redispatch and self.forward_schedule == 1:
@@ -347,6 +396,21 @@ class BalancedBF16Buffer:
         b.prepare(bs)
         return self
 
+    def build_peer_home_weights(self, w1_index: int, w2_index: int):
+        """Build a read-only [2, kMaxWorld] int64 device table of peer SHMEM addresses for one layer."""
+        import torch
+
+        if not self.zero_copy_home_weights:
+            raise RuntimeError("build_peer_home_weights requires zero_copy_home_weights=True")
+        native = require_native("VMM zero-copy weights")
+        max_world = int(getattr(api._extension(), "max_balance_ep_ranks", 8))
+        table = torch.zeros((2, max_world), dtype=torch.int64)
+        for row, index in ((0, w1_index), (1, w2_index)):
+            peers = native.megamoe_external_peer_addresses(self._buffer._runtime.native, int(index))
+            for peer, addr in enumerate(peers):
+                table[row, peer] = int(addr)
+        return table.to(device=self._buffer._device)
+
     def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
         """Return the single reusable replica/execution weight buffer shared across layers."""
         import torch
@@ -382,7 +446,7 @@ class BalancedBF16Buffer:
 
 def balanced_bf16_mega_moe(
     y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None,
-    shared_l1_weights=None, shared_l2_weights=None,
+    shared_l1_weights=None, shared_l2_weights=None, peer_home_weights=None,
 ):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
@@ -475,7 +539,10 @@ def balanced_bf16_mega_moe(
                 physical_ids, physical_map, _ = outputs
                 b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
                 native = prepare_plan(b, bs, limit, save_type)
-                execution = prepare_execution(owner, True, physical_map, l1_weights, l2_weights, direct_home=direct_home)
+                execution = prepare_execution(
+                    owner, True, physical_map, l1_weights, l2_weights,
+                    direct_home=direct_home, peer_home_weights=peer_home_weights,
+                )
             except Exception as failure:
                 error = str(failure)
         if online_rank and error is None:
@@ -493,7 +560,8 @@ def balanced_bf16_mega_moe(
             if not has_replicas:
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
-                                 owner.gradient_return, direct_home, placement if defer_status else None)
+                                 owner.gradient_return, direct_home, placement if defer_status else None,
+                                 peer_home_weights)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)
@@ -506,7 +574,7 @@ def balanced_bf16_mega_moe(
                 b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
                 native = prepare_plan(b, bs, limit, save_type)
                 call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity,
-                                     gradient_return=owner.gradient_return)
+                                     gradient_return=owner.gradient_return, peer_home_weights=peer_home_weights)
             except Exception as failure:
                 error = str(failure)
             collective_check(owner.group, "balanced preparation", error)

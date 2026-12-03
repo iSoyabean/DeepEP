@@ -54,23 +54,24 @@ uint8_t* Ptr(const torch::Tensor& tensor)
 }  // namespace
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots)
+                            int64_t replica_slots, bool zero_copy_weights)
 {
     CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
-    const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots);
+    const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots,
+                                              zero_copy_weights);
     TORCH_CHECK(layout.totalBytes <= uint64_t(std::numeric_limits<int64_t>::max()), "balance window overflow");
     return static_cast<int64_t>(layout.totalBytes);
 }
 
 BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world,
                           torch::Tensor like, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                          int64_t replica_slots)
+                          int64_t replica_slots, bool zero_copy_weights)
     : address_(address), capacity_bytes_(bytes),
       platform_(GetPlatformInfo()),
       config_{static_cast<uint64_t>(base_offset), static_cast<uint32_t>(rank), static_cast<uint32_t>(world),
               static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate),
               static_cast<uint32_t>(home_experts), static_cast<uint32_t>(replica_slots)},
-      layout_(world, hidden, intermediate, home_experts, replica_slots)
+      layout_(world, hidden, intermediate, home_experts, replica_slots, zero_copy_weights)
 {
     CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
     CheckTensor(like, 2, "balance reference input");
@@ -262,7 +263,8 @@ void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor w
     }
 }
 
-torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights)
+torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready,
+                                                   bool stream_weights, c10::optional<torch::Tensor> peer_home_weights)
 {
     CheckAlive();
     TORCH_CHECK(!stream_weights || rank_enabled_, "streamed weight publication requires an online planner");
@@ -272,12 +274,27 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
                     ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
                     ready.size(3) == MegaMoeBalance::kReadyLineInts,
                 "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
+    int64_t peerWeightsPtr = 0;
+    if (peer_home_weights.has_value()) {
+        CheckTensor(*peer_home_weights, 2, "peer_home_weights");
+        TORCH_CHECK(peer_home_weights->device() == context_.device() &&
+                        peer_home_weights->scalar_type() == torch::kInt64 && peer_home_weights->size(0) == 2 &&
+                        peer_home_weights->size(1) == static_cast<int64_t>(MegaMoeBalance::kMaxWorld),
+                    "peer_home_weights must be int64 [2, kMaxWorld] on the plan device");
+        peerWeightsPtr = reinterpret_cast<int64_t>(peer_home_weights->data_ptr());
+        Record(*peer_home_weights);
+    }
     const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
-        static_cast<int64_t>(config_.baseOffset), static_cast<int64_t>(stream_weights ? layout_.grad1Offset : layout_.weight1Offset),
-        static_cast<int64_t>(stream_weights ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
-        reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
-        static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
-        static_cast<int64_t>(stream_weights ? layout_.inboxReadyOffset : 0)};
+        static_cast<int64_t>(config_.baseOffset),
+        static_cast<int64_t>(stream_weights ? layout_.grad1Offset : layout_.weight1Offset),
+        static_cast<int64_t>(stream_weights ? layout_.grad2Offset : layout_.weight2Offset),
+        reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
+        reinterpret_cast<int64_t>(ready.data_ptr()),
+        static_cast<int64_t>(config_.home),
+        static_cast<int64_t>(config_.home + config_.replicas),
+        static_cast<int64_t>(platform_.aic),
+        static_cast<int64_t>(stream_weights ? layout_.inboxReadyOffset : 0),
+        peerWeightsPtr};
     auto descriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, context_.options().dtype(torch::kInt64));
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(descriptor.data_ptr(), sizeof(words), words.data(), sizeof(words),
                                        ACL_MEMCPY_HOST_TO_DEVICE));

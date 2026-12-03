@@ -88,7 +88,8 @@ public:
                                 MegaMoeBf16TilingData* tilingData);
     __aicore__ inline void SetGradientMap(GM_ADDR map, uint64_t offset, uint32_t home)
     {
-        gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2);
+        gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
+                        params_.tilingData->peerHomeWeights != 0ULL);
         prioritizeReplicas_ = params_.tilingData->replaySourceX && gradients_.map &&
                               MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
@@ -1706,7 +1707,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
                 gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
                 params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
-                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone);
+                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
+                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights));
         }
     }
 
