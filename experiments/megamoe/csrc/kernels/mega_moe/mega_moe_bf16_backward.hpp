@@ -767,17 +767,18 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     const int64_t base = rowBase < 0 ? cumMRows_ : rowBase;
     const uint64_t bf16 = sizeof(bfloat16_t);
     const bool home = expertIdx < params_.tilingData->homeCount;
+    const uint64_t weightSlot = home ? expertIdx : (expertIdx - params_.tilingData->replicaWeightOffset);
     GM_ADDR weight1 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[0]) : params_.bGmAddr;
     GM_ADDR weight2 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[1]) : params_.b2GmAddr;
     if (phase == BW_PHASE_RECOMPUTE) {
         gmmAddrInfo.aGlobal = params_.workspaceInfo.ptrA + base * k_ * bf16;
-        gmmAddrInfo.bGlobal = weight1 + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
+        gmmAddrInfo.bGlobal = weight1 + weightSlot * n_ * k_ * bf16;
     } else if (phase == BW_PHASE_GMM2GRAD) {
         gmmAddrInfo.aGlobal = bwWs_.ptrDO + base * k_ * bf16;
-        gmmAddrInfo.bGlobal = weight2 + static_cast<uint64_t>(expertIdx) * k_ * (n_ / 2) * bf16;
+        gmmAddrInfo.bGlobal = weight2 + weightSlot * k_ * (n_ / 2) * bf16;
     } else if (phase == BW_PHASE_GMM1GRAD) {
         gmmAddrInfo.aGlobal = bwWs_.ptrGradZ + base * n_ * bf16;
-        gmmAddrInfo.bGlobal = weight1 + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
+        gmmAddrInfo.bGlobal = weight1 + weightSlot * n_ * k_ * bf16;
     } else if (phase == BW_PHASE_DW1) {
         GM_ADDR x = params_.workspaceInfo.ptrA;
         if (params_.tilingData->transW) {

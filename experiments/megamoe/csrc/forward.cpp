@@ -190,10 +190,14 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
                                 c10::optional<torch::Tensor> replicaDescriptor,
                                 const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
-                                c10::optional<torch::Tensor> plannerStatus)
+                                c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
+    if (compactReplicaWeights) {
+        TORCH_CHECK(homeWeights.size() == 2, "compact_replica_weights requires two home_weights tensors");
+        CheckTensor(homeWeights[0], 3, "home weight");
+    }
     const torch::Tensor timer =
         captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, replicaDescriptor.has_value())
                      : torch::Tensor();
@@ -223,7 +227,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t m = x.size(0);
     const int64_t k = x.size(1);
     const int64_t topk = topkIds.size(1);
-    const int64_t expertPerRank = weight1.size(0);
+    const int64_t expertPerRank = compactReplicaWeights ? (homeWeights[0].size(0) + weight1.size(0)) : weight1.size(0);
     const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
     const int64_t n = weightLayout.n;
     auto tiling =
@@ -243,7 +247,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         at::assert_no_overlap(out, *replicaDescriptor);
     }
 
-    BindHomeWeights(tiling, homeWeights, weight1, weight2);
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);

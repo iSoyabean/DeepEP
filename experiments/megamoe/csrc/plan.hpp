@@ -92,7 +92,8 @@ public:
                           const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true,
                           c10::optional<torch::Tensor> replica_descriptor = c10::nullopt,
                           const std::vector<torch::Tensor>& shared = {}, const std::vector<torch::Tensor>& home_weights = {},
-                          c10::optional<torch::Tensor> planner_status = c10::nullopt);
+                          c10::optional<torch::Tensor> planner_status = c10::nullopt,
+                          bool compact_replica_weights = false);
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
@@ -101,7 +102,8 @@ public:
                             c10::optional<torch::Tensor> physical_map = c10::nullopt,
                             int64_t balance_offset = 0, int64_t home_experts = 0,
                             const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
-                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {});
+                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
+                            bool compact_replica_weights = false);
 
 private:
     struct WeightLayout {

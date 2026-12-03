@@ -1249,7 +1249,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 dispatch = NextWaveRange(dispatch.end);
                 if (params_.tilingData->shared.w1) {
                     push.Step(bf16WinRankAddr);
-                    replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
+                    replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                       params_.tilingData->replicaWeightOffset);
                 }
             }
             bool preferCombine = true;
@@ -1259,7 +1260,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // Progress weight transfers even when Dispatch is blocked by
                 // an X ring slot whose consumer is waiting for these weights.
                 // One bounded copy never waits on an AIC or another worker.
-                if (replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {
+                if (replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                       params_.tilingData->replicaWeightOffset)) {
                     progressed = true;
                     // GMM2 has one completion credit per AIC/AIV1 pair; do not
                     // hold it throughout a sequence of replica copies.
@@ -1320,7 +1322,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             // Drain here before binding any epilogue UB or waiting on that cross-core credit.
             if (params_.tilingData->forwardSchedule == 0U) {
                 PipeBarrier<PIPE_ALL>();
-                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr)) {}
+                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                        params_.tilingData->replicaWeightOffset)) {}
             }
             GateUpCompletion::InitConsumer();
             Epilogue epilogue;
@@ -1354,7 +1357,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // consume each W2 stripe while the remaining stripes are still being copied.
                 PipeBarrier<PIPE_ALL>();
                 if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
-                while (downWeights.Pending()) downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr);
+                while (downWeights.Pending())
+                    downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                     params_.tilingData->replicaWeightOffset);
             }
             const auto& shared = params_.tilingData->shared;
             if (shared.w1) {

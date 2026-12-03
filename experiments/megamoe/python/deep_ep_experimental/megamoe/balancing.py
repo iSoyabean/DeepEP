@@ -205,6 +205,7 @@ class BalancedBF16Buffer:
         self.last_plan = None
         self._sequence = 0
         self._planner_stream = None
+        self._shared_exec_weights = None
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
         try:
@@ -342,12 +343,37 @@ class BalancedBF16Buffer:
         b.prepare(bs)
         return self
 
+    def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
+        """Return the single reusable replica/execution weight buffer shared across layers."""
+        import torch
+
+        if self.physical_slots == self.home_experts:
+            return w1, w2
+        rows = self.replica_slots if compact else self.physical_slots
+        shape1 = (rows, *w1.shape[1:])
+        shape2 = (rows, *w2.shape[1:])
+        cached = getattr(self, "_shared_exec_weights", None)
+        if (
+            cached is None
+            or tuple(cached[0].shape) != shape1
+            or tuple(cached[1].shape) != shape2
+            or cached[0].dtype != w1.dtype
+            or cached[0].device != w1.device
+        ):
+            cached = (
+                torch.empty(shape1, dtype=w1.dtype, device=w1.device),
+                torch.empty(shape2, dtype=w2.dtype, device=w2.device),
+            )
+            self._shared_exec_weights = cached
+        return cached
+
     def destroy(self):
         """Collective; call after all saved forward contexts have completed."""
         self._buffer.destroy()
         self._balance.close()
         self.x = self.topk_idx = self.topk_weights = None
         self.last_plan = self.last_counts = self.dispatch_rebuilder = None
+        self._shared_exec_weights = None
 
 
 def balanced_bf16_mega_moe(

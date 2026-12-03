@@ -175,6 +175,27 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
                    layout.weight2Elements, cfg, lane, workers);
             // No rank can reuse its replica scratch until every owner is done reading it.
             barrier();
+        } else if (mapping && output1 && output2) {
+            // Pull this rank's active replica slots from peer home mirrors into
+            // the shared reusable replica weight buffer [replicas, ...].
+            auto* map = reinterpret_cast<__gm__ int32_t*>(mapping);
+            const uint32_t slots = cfg.home + cfg.replicas;
+            for (uint32_t slot = 0; slot < cfg.replicas; ++slot) {
+                const int32_t logical = ReadGmByPassDCache(map + cfg.rank * slots + cfg.home + slot);
+                if (logical < 0) continue;
+                const uint32_t owner = static_cast<uint32_t>(logical) / cfg.home;
+                const uint32_t expert = static_cast<uint32_t>(logical) % cfg.home;
+                const uint64_t srcW1 = uint64_t(expert) * layout.weight1Elements * 2;
+                const uint64_t srcW2 = uint64_t(expert) * layout.weight2Elements * 2;
+                const uint64_t dstW1 = uint64_t(slot) * layout.weight1Elements * 2;
+                const uint64_t dstW2 = uint64_t(slot) * layout.weight2Elements * 2;
+                Copy(scratch, regions[owner] + layout.weight1Offset + srcW1, output1 + dstW1,
+                     layout.weight1Elements, lane, workers);
+                Copy(scratch, regions[owner] + layout.weight2Offset + srcW2, output2 + dstW2,
+                     layout.weight2Elements, lane, workers);
+            }
+            // No rank can overwrite its SHMEM home mirror until all peers finish pulling.
+            barrier();
         }
         PipeBarrier<PIPE_ALL>();
         pipe.Destroy();

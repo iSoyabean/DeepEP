@@ -235,7 +235,8 @@ public:
         return descriptor_.ready != nullptr && cursor_.Pending();
     }
 
-    __aicore__ inline bool Step(GM_ADDR const* peerWindows, GM_ADDR weight1, GM_ADDR weight2)
+    __aicore__ inline bool Step(GM_ADDR const* peerWindows, GM_ADDR weight1, GM_ADDR weight2,
+                                uint32_t replicaWeightOffset = 0U)
     {
         if (!Pending()) return false;
         const uint32_t matrix = cursor_.matrix;
@@ -273,7 +274,7 @@ public:
                 peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]) +
                 uint64_t(pushed ? slot - descriptor_.home : expert) * elements + cursor_.Offset());
             output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(matrix == 0U ? weight1 : weight2) +
-                                   uint64_t(slot) * elements + cursor_.Offset());
+                                   uint64_t(slot - replicaWeightOffset) * elements + cursor_.Offset());
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             AscendC::LocalTensor<bfloat16_t> scratch{

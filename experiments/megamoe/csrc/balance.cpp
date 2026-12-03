@@ -236,6 +236,32 @@ void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, 
     Record(context_);
 }
 
+void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2,
+                                          torch::Tensor physical_to_logical, torch::Tensor output1,
+                                          torch::Tensor output2)
+{
+    CheckAlive();
+    CheckWeights(weight1, weight2, config_.home);
+    CheckMap(physical_to_logical);
+    TORCH_CHECK(config_.replicas > 0, "restore_replica_weights requires replica_slots > 0");
+    const bool compact = output1.size(0) == config_.replicas;
+    CheckWeights(output1, output2, compact ? config_.replicas : config_.home + config_.replicas);
+    torch::Tensor replicaOut1 = output1;
+    torch::Tensor replicaOut2 = output2;
+    if (!compact) {
+        output1.narrow(0, 0, config_.home).copy_(weight1);
+        output2.narrow(0, 0, config_.home).copy_(weight2);
+        replicaOut1 = output1.narrow(0, config_.home, config_.replicas);
+        replicaOut2 = output2.narrow(0, config_.home, config_.replicas);
+    }
+    const auto stream = c10_npu::getCurrentNPUStream();
+    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
+                               Ptr(physical_to_logical), Ptr(replicaOut1), Ptr(replicaOut2), &config_, false);
+    for (const auto* tensor : {&weight1, &weight2, &physical_to_logical, &output1, &output2, &context_}) {
+        Record(*tensor);
+    }
+}
+
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool stream_weights)
 {
     CheckAlive();

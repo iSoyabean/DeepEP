@@ -15,8 +15,7 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
     if slots == home:
         execution_w1, execution_w2 = w1, w2
     else:
-        execution_w1 = torch.empty((slots, *w1.shape[1:]), dtype=w1.dtype, device=w1.device)
-        execution_w2 = torch.empty((slots, *w2.shape[1:]), dtype=w2.dtype, device=w2.device)
+        execution_w1, execution_w2 = owner._get_shared_execution_weights(w1, w2, compact=direct_home)
         if not direct_home:
             execution_w1[:home].copy_(w1)
             execution_w2[:home].copy_(w2)
@@ -36,7 +35,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     if execution is None:
         error = None
         try:
-            execution = prepare_execution(owner, call.has_replicas, physical_map, w1, w2)
+            execution = prepare_execution(owner, call.has_replicas, physical_map, w1, w2, direct_home=call.direct_home)
         except Exception as failure:
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
@@ -51,7 +50,10 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
         shared = [x, *shared_weights, gate_up]
     options = {}
-    if call.direct_home:
+    if call.direct_home and owner.physical_slots > owner.home_experts:
+        options["home_weights"] = [w1, w2]
+        options["compact_replica_weights"] = True
+    elif call.direct_home:
         options["home_weights"] = [w1, w2]
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
@@ -72,13 +74,13 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     for tensor in (physical_ids, physical_map, ready, descriptor, execution_w1, execution_w2, w1, w2):
         if tensor is not None:
             tensor.record_stream(caller)
-    return result, execution_w1, execution_w2, shared
+    return result, shared
 
 
 class BalancedBF16Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, *shared_weights):
-        result, execution_w1, execution_w2, shared = forward_call(
+        result, shared = forward_call(
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         ctx.owner, ctx.native, ctx.call = owner, native, call
@@ -86,8 +88,10 @@ class BalancedBF16Function(torch.autograd.Function):
         ctx.rebuild = None if owner._buffer.save_dispatched_x else owner.dispatch_rebuilder
         # Home tensors also retain autograd's version checking: an optimizer
         # update between this forward and its backward must not go unnoticed.
+        # Reusable replica weight buffers are NOT retained across invocations;
+        # backward restores active replicas into owner._shared_exec_weights.
         ctx.save_for_backward(
-            p, w1, w2, execution_w1, execution_w2, result.counts,
+            p, w1, w2, result.counts,
             result.saved_state, result.dispatch_output, physical_map, physical_ids if ctx.rebuild is not None else None,
             *shared,
         )
@@ -103,7 +107,7 @@ class BalancedBF16Function(torch.autograd.Function):
             error = None
             try:
                 b._runtime.ensure_alive()
-                p, _w1, _w2, execution_w1, execution_w2, counts, saved, dispatch, physical_map, ids, *shared = ctx.saved_tensors
+                p, _w1, _w2, counts, saved, dispatch, physical_map, ids, *shared = ctx.saved_tensors
                 if dy.dtype != torch.bfloat16 or dy.device != b._device or tuple(dy.shape) != (p.shape[0], owner.hidden):
                     raise ValueError("balanced backward requires BF16 dY matching the forward output")
                 caller = b._runtime.use_bf16_caller_stream()
@@ -123,6 +127,14 @@ class BalancedBF16Function(torch.autograd.Function):
             if ctx.rebuild is not None:
                 dispatch = ctx.rebuild(ids)
             has_replicas = call.has_replicas if call.online_plan is None else not call.online_plan.is_identity
+            compact = call.direct_home and owner.physical_slots > owner.home_experts
+            execution_w1, execution_w2 = owner._get_shared_execution_weights(_w1, _w2, compact=compact)
+            if owner.physical_slots > owner.home_experts:
+                if has_replicas:
+                    owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
+                elif not compact:
+                    execution_w1[:owner.home_experts].copy_(_w1)
+                    execution_w2[:owner.home_experts].copy_(_w2)
             tile_return = has_replicas and call.gradient_return == "tile"
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             shared_grads = ()
@@ -132,8 +144,9 @@ class BalancedBF16Function(torch.autograd.Function):
                 shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
                 dispatch = source_x
                 options = dict(shared=[*shared, *shared_grads], source_replay=True)
-            if call.direct_home:
+            if compact:
                 options["home_weights"] = [_w1, _w2]
+                options["compact_replica_weights"] = True
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
@@ -146,5 +159,6 @@ class BalancedBF16Function(torch.autograd.Function):
                 dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]
-            physical_map.record_stream(caller)
+            for tensor in (physical_map, execution_w1, execution_w2):
+                tensor.record_stream(caller)
         return None, None, None, None, None, result.dx, result.dtopk_weights, dw1, dw2, None, *shared_grads

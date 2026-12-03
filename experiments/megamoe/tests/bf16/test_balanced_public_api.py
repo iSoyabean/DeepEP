@@ -98,8 +98,20 @@ def owner(monkeypatch):
             value.mapping = mapping
             return value
 
-        def publish_weights(self, w1, w2):
+        def publish_weights(self, w1, w2, mapping=None):
             events.append("publish")
+
+        def restore_replica_weights(self, w1, w2, mapping, dst1, dst2):
+            events.append("restore")
+            compact = dst1.shape[0] == 1
+            if not compact:
+                dst1[:2].copy_(w1)
+                dst2[:2].copy_(w2)
+            for slot, expert in enumerate(mapping[0]):
+                if slot >= 2:
+                    dst_slot = slot - 2 if compact else slot
+                    dst1[dst_slot].fill_(int(expert) + 10 if expert >= 0 else 0)
+                    dst2[dst_slot].fill_(int(expert) + 20 if expert >= 0 else 0)
 
         def reduce_gradients(self, dw1, dw2, mapping):
             assert len(dw1) == len(dw2) == 3
@@ -140,6 +152,7 @@ def owner(monkeypatch):
     result.fuse_shared_and_redispatch = False
     result.planner, result.dispatch_rebuilder = "tile", None
     result.last_plan, result._sequence = None, 0
+    result._shared_exec_weights = None
     return result, events, snapshots, plans
 
 
