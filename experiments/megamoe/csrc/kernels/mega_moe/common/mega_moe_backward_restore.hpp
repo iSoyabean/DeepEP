@@ -12,6 +12,7 @@
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/layout/layout.hpp"
 #include "tla/tensor.hpp"
+#include "timer/ascend_timer_device.hpp"
 #endif
 
 namespace MegaMoeBackwardRestore {
@@ -102,11 +103,12 @@ __aicore__ inline __gm__ int32_t* PanelFlag(GM_ADDR ready, uint32_t replicaSlot,
 }
 
 __aicore__ inline void WaitPanel(GM_ADDR ready, uint32_t replicaSlot, uint32_t projection, uint32_t panel,
-                                 uint32_t w1Panels, uint32_t w2Panels)
+                                 uint32_t w1Panels, uint32_t w2Panels, MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AscendC::AIC) {
         const uint32_t panels = projection ? w2Panels : w1Panels;
         if (ready == nullptr || panel >= panels) return;
+        MegaMoeTrainTimerWaitScope timerWait(timer, MegaMoeTrainTimer::AIC_BW_REPLICA_WAIT);
         const uint32_t workers = AscendC::GetBlockNum();
         for (uint32_t worker = 0U; worker < workers; ++worker) {
             auto* flag = PanelFlag(ready, replicaSlot, projection, panel, w1Panels, w2Panels, worker, workers);
@@ -126,7 +128,7 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                                        uint32_t rankId, uint32_t worldSize, uint32_t home, uint32_t replicas,
                                        uint32_t hidden, uint32_t ffn, GM_ADDR dstW1, GM_ADDR dstW2,
                                        uint32_t replicaWeightOffset, GM_ADDR readyBase, bool w1First,
-                                       GM_ADDR peerHomeWeights = nullptr)
+                                       GM_ADDR peerHomeWeights = nullptr, MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AscendC::AIV) {
         if (AscendC::GetSubBlockIdx() != 1 || readyBase == nullptr || physicalMap == nullptr || replicas == 0U) return;
@@ -165,27 +167,35 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                 const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
 
                 for (uint32_t panel = 0U; panel < panels; ++panel) {
-                    if (active) {
-                        const uint64_t firstRow = static_cast<uint64_t>(panel) * kPanelRows;
-                        const uint64_t rows = (width - firstRow < kPanelRows) ? (width - firstRow) : kPanelRows;
-                        const uint64_t elements = rows * rowWidth;
-                        const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
-                        for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
-                            const uint64_t begin = chunk * kCopyElements;
-                            const uint32_t count = static_cast<uint32_t>(
-                                (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
-                            const uint64_t offset = firstRow * rowWidth + begin;
-                            const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
-                            const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
-                            copy.Push(peerMirror + srcBytes, dstBase + dstBytes, count);
+                    const uint64_t firstRow = static_cast<uint64_t>(panel) * kPanelRows;
+                    const uint64_t rows = (width - firstRow < kPanelRows) ? (width - firstRow) : kPanelRows;
+                    {
+                        MegaMoeTrainTimerPassiveScope timerScope(
+                            active ? timer : nullptr,
+                            projection ? MegaMoeTrainTimer::AIV_BW_REPLICA_W2_PREFETCH
+                                       : MegaMoeTrainTimer::AIV_BW_REPLICA_W1_PREFETCH,
+                            physSlot, static_cast<uint32_t>(firstRow), static_cast<uint32_t>(rows), panel, kPanelRows,
+                            static_cast<uint32_t>(rowWidth));
+                        if (active) {
+                            const uint64_t elements = rows * rowWidth;
+                            const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
+                            for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
+                                const uint64_t begin = chunk * kCopyElements;
+                                const uint32_t count = static_cast<uint32_t>(
+                                    (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
+                                const uint64_t offset = firstRow * rowWidth + begin;
+                                const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
+                                const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
+                                copy.Push(peerMirror + srcBytes, dstBase + dstBytes, count);
+                            }
                         }
+                        copy.Drain();
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::WriteGmByPassDCache(
+                            PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
                     }
-                    copy.Drain();
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    AscendC::WriteGmByPassDCache(
-                        PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
                 }
             }
         }
@@ -229,6 +239,7 @@ struct OperandReady {
     uint32_t w2Panels = 0U;
     uint32_t rowAxis = 0U;
     PanelAcquireCache* cache = nullptr;
+    MegaMoeTrainTimerDevice* timer = nullptr;
 };
 
 template <class Tensor>
@@ -288,7 +299,7 @@ struct ReadyOperandCopy {
                             continue;
                         }
                         WaitPanel(r.flags, static_cast<uint32_t>(r.replicaSlot), r.projection, panel, r.w1Panels,
-                                  r.w2Panels);
+                                  r.w2Panels, r.timer);
                         if (r.cache != nullptr) r.cache->RecordAcquire(panel);
                     }
                     previousFirst = static_cast<int32_t>(first);
@@ -315,6 +326,7 @@ __aicore__ inline auto WithOperandReady(const Tensor& tensor, const AddrInfo& ad
         r.w2Panels = addr.restoreW2Panels;
         r.rowAxis = std::is_same_v<Layout, Catlass::layout::ColumnMajor> ? 1U : 0U;
         r.cache = cache;
+        r.timer = addr.timer;
     }
     return ReadyOperand<Tensor>(tensor, r);
 }

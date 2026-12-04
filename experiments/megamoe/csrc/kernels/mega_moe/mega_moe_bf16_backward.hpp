@@ -1708,7 +1708,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
                 params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
                 savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
-                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights));
+                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_);
         }
     }
 
