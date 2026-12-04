@@ -65,7 +65,8 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         options["planner_status"] = call.online_plan.status_words
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
-        call.max_recv, call.limit, call.save_type, False, b.save_dispatched_x and not shared, descriptor,
+        call.max_recv, call.limit, call.save_type, False,
+        b.save_dispatched_x and not (shared and getattr(owner, "redispatch_x", True)), descriptor,
         *([shared] if shared else []), **options,
     )
     if call.online_plan is not None:
@@ -159,8 +160,10 @@ class BalancedBF16Function(torch.autograd.Function):
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
-                dispatch = source_x
-                options = dict(shared=[*shared, *shared_grads], source_replay=True)
+                use_replay = bool(getattr(owner, "redispatch_x", True))
+                if use_replay:
+                    dispatch = source_x
+                options = dict(shared=[*shared, *shared_grads], source_replay=use_replay)
             if compact:
                 options["home_weights"] = [_w1, _w2]
                 options["compact_replica_weights"] = True

@@ -90,14 +90,56 @@ public:
     {
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
                         params_.tilingData->peerHomeWeights != 0ULL);
-        prioritizeReplicas_ = params_.tilingData->replaySourceX && gradients_.map &&
-                              MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+        prioritizeReplicas_ = (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) &&
+                              gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
-    __aicore__ inline void Process(bool dyPublishedDuringShared, bool replicasPreRestored = false);
+    __aicore__ inline void Process(bool dyPublishedDuringShared, bool doDispatchedDuringShared = false,
+                                   bool w2PreRestored = false, bool w1PreRestored = false);
     __aicore__ inline void PublishReplay();
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
-    __aicore__ inline void RestoreReplicasDuringShared()
+    __aicore__ inline void PrepareAndPublishDyDuringShared()
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            InitStageLayout();
+            CrossRankSyncInWorldSize();
+            if (gradients_.map && aivCoreIdx_ == 0)
+                gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+            PrepareWaveChunks();
+            PublishDy();
+            SyncAll<true>();
+            CrossRankSyncInWorldSize();
+            RestoreTokenPerExpert();
+            SyncAll<true>();
+        }
+    }
+    __aicore__ inline void DispatchAllExpertsBackward()
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (subBlockIdx_ != 0) return;
+            cumMRows_ = 0;
+            preOffset_ = 0;
+            uint32_t nonemptyOrdinal = 0;
+            uint32_t precedingTiles = 0;
+            for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                uint32_t expertIdx;
+                if (!UpdateScheduledExpert(visit, expertIdx)) continue;
+                const int64_t expertRowBase = cumMRows_;
+                GM_ADDR dst = bwWs_.ptrDO + expertRowBase * k_ * sizeof(bfloat16_t);
+                if (UseStagedWave(nonemptyOrdinal)) {
+                    const auto plan = MakeWavePlan(expertIdx, Get<M_VALUE>(problemShape_), precedingTiles);
+                    DispatchStagedBackward(dst, expertIdx, plan);
+                    precedingTiles += plan.tiles;
+                } else {
+                    DispatchTokensBackward(dst, expertIdx);
+                }
+                ++nonemptyOrdinal;
+                cumMRows_ += Get<M_VALUE>(problemShape_);
+            }
+        }
+    }
+    __aicore__ inline void RestoreReplicasDuringShared(
+        MegaMoeBackwardRestore::RestoreStage stage = MegaMoeBackwardRestore::RestoreStage::kBoth)
     {
         if (params_.tilingData->restoreReplicasInKernel != 0U && gradients_.map != nullptr) {
             MegaMoeBackwardRestore::RestoreReplicas(
@@ -105,8 +147,18 @@ public:
                 gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
                 params_.b2GmAddr, params_.tilingData->replicaWeightOffset, nullptr,
                 savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
-                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
-                MegaMoeBackwardRestore::RestoreStage::kBoth, -1);
+                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_, stage, -1);
+        }
+    }
+    __aicore__ inline void DispatchAndRestoreDuringShared(bool restoreReplicas, bool isSaveNone)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (restoreReplicas) {
+                RestoreReplicasDuringShared(isSaveNone ? MegaMoeBackwardRestore::RestoreStage::kBoth
+                                                       : MegaMoeBackwardRestore::RestoreStage::kW2Only);
+                SyncAll<true>();
+            }
+            DispatchAllExpertsBackward();
         }
     }
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
@@ -196,7 +248,7 @@ private:
         staggeredReplicaSchedule_ = false;
         scheduledCount_ = 0;
         shimEnd_ = 0;
-        if (replicasPreRestored_ || params_.tilingData->restoreReplicasInKernel == 0U ||
+        if (w2PreRestored_ || params_.tilingData->restoreReplicasInKernel == 0U ||
             bwWs_.ptrRestoreReady == nullptr || gradients_.map == nullptr || expertPerRank_ > 64U) {
             return;
         }
@@ -375,7 +427,8 @@ private:
     int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
     bool prioritizeReplicas_ = false;
-    bool replicasPreRestored_ = false;
+    bool w2PreRestored_ = false;
+    bool w1PreRestored_ = false;
     bool staggeredReplicaSchedule_ = false;
     uint32_t scheduledCount_ = 0;
     uint32_t shimEnd_ = 0;
@@ -844,7 +897,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     const uint64_t weightSlot = home ? expertIdx : (expertIdx - params_.tilingData->replicaWeightOffset);
     GM_ADDR weight1 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[0]) : params_.bGmAddr;
     GM_ADDR weight2 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[1]) : params_.b2GmAddr;
-    if (!replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+    const bool phaseNeedsRestore = (phase == BW_PHASE_GMM2GRAD) ? !w2PreRestored_ : !w1PreRestored_;
+    if (phaseNeedsRestore && params_.tilingData->restoreReplicasInKernel != 0U &&
         bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr && expertIdx >= gradients_.home) {
         gmmAddrInfo.restoreReady = bwWs_.ptrRestoreReady;
         gmmAddrInfo.restoreReplicaSlot = static_cast<int32_t>(expertIdx - gradients_.home);
@@ -1716,9 +1770,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplayAndPublishDy
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared, bool replicasPreRestored)
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared,
+                                                                 bool doDispatchedDuringShared, bool w2PreRestored,
+                                                                 bool w1PreRestored)
 {
-    replicasPreRestored_ = replicasPreRestored;
+    w2PreRestored_ = w2PreRestored;
+    w1PreRestored_ = w1PreRestored;
     // P0 staging (gather slots / count-table restore / dispatch ring) is a
     // fixed static UB window above the P1/P2 tile region (StageUb), so P0
     // needs no TPipe and no ownership handover into P1.  P5/P6 allocate
@@ -1733,67 +1790,69 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
 
     // ---- P0-A: publish source-token dY and this microbatch's route table (all AIV) ----
     if constexpr (g_coreType == AscendC::AIV) {
-        if (gradients_.map && aivCoreIdx_ == 0)
-            gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
-        PrepareWaveChunks();
-        if (!dyPublishedDuringShared) {
-            PublishDy();
-            SyncAll<true>();
-        }
-
-        // The shared path keeps the mixed-core fence after local publish. The
-        // bulk peer pull starts only after that fence and this rank handshake.
-        CrossRankSyncInWorldSize();
-
-        RestoreTokenPerExpert();
-        SyncAll<true>();
-
-        if (subBlockIdx_ == 0) {
-            // AIV0s pull peers' raw route dY into packed dO for all experts.
-            // When staggeredReplicaSchedule_ is active, AIV0 dispatches Bucket 0
-            // (Home shim) first to ignite AIC/AIV1 immediately, then pulls replica
-            // W2 (or W1+W2 for save=none) with exclusive HCCS bandwidth before
-            // dispatching Bucket 1 (Replica/SharedHome) and Bucket 2 (Remaining Home).
-            const bool needP0Restore = !replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
-                                       bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr;
-            const auto p0Stage = (savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone)
-                                     ? MegaMoeBackwardRestore::RestoreStage::kBoth
-                                     : MegaMoeBackwardRestore::RestoreStage::kW2Only;
-            bool p0Restored = false;
-            auto runP0Restore = [&]() __aicore__ {
-                if (needP0Restore && !p0Restored) {
-                    MegaMoeBackwardRestore::RestoreReplicas(
-                        gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
-                        gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
-                        params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
-                        savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
-                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_, p0Stage, 0);
-                    p0Restored = true;
-                }
-            };
-            cumMRows_ = 0;
-            preOffset_ = 0;
-            uint32_t nonemptyOrdinal = 0;
-            uint32_t precedingTiles = 0;
-            for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
-                if (staggeredReplicaSchedule_ && visit == shimEnd_) {
-                    runP0Restore();
-                }
-                uint32_t expertIdx;
-                if (!UpdateScheduledExpert(visit, expertIdx)) continue;
-                const int64_t expertRowBase = cumMRows_;
-                GM_ADDR dst = bwWs_.ptrDO + expertRowBase * k_ * sizeof(bfloat16_t);
-                if (UseStagedWave(nonemptyOrdinal)) {
-                    const auto plan = MakeWavePlan(expertIdx, Get<M_VALUE>(problemShape_), precedingTiles);
-                    DispatchStagedBackward(dst, expertIdx, plan);
-                    precedingTiles += plan.tiles;
-                } else {
-                    DispatchTokensBackward(dst, expertIdx);
-                }
-                ++nonemptyOrdinal;
-                cumMRows_ += Get<M_VALUE>(problemShape_);
+        if (!doDispatchedDuringShared) {
+            if (gradients_.map && aivCoreIdx_ == 0)
+                gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+            PrepareWaveChunks();
+            if (!dyPublishedDuringShared) {
+                PublishDy();
+                SyncAll<true>();
             }
-            runP0Restore();
+
+            // The shared path keeps the mixed-core fence after local publish. The
+            // bulk peer pull starts only after that fence and this rank handshake.
+            CrossRankSyncInWorldSize();
+
+            RestoreTokenPerExpert();
+            SyncAll<true>();
+
+            if (subBlockIdx_ == 0) {
+                // AIV0s pull peers' raw route dY into packed dO for all experts.
+                // When staggeredReplicaSchedule_ is active, AIV0 dispatches Bucket 0
+                // (Home shim) first to ignite AIC/AIV1 immediately, then pulls replica
+                // W2 (or W1+W2 for save=none) with exclusive HCCS bandwidth before
+                // dispatching Bucket 1 (Replica/SharedHome) and Bucket 2 (Remaining Home).
+                const bool needP0Restore = !w2PreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+                                           bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr;
+                const auto p0Stage = (savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone)
+                                         ? MegaMoeBackwardRestore::RestoreStage::kBoth
+                                         : MegaMoeBackwardRestore::RestoreStage::kW2Only;
+                bool p0Restored = false;
+                auto runP0Restore = [&]() __aicore__ {
+                    if (needP0Restore && !p0Restored) {
+                        MegaMoeBackwardRestore::RestoreReplicas(
+                            gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                            gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                            params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
+                            savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
+                            reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_, p0Stage, 0);
+                        p0Restored = true;
+                    }
+                };
+                cumMRows_ = 0;
+                preOffset_ = 0;
+                uint32_t nonemptyOrdinal = 0;
+                uint32_t precedingTiles = 0;
+                for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                    if (staggeredReplicaSchedule_ && visit == shimEnd_) {
+                        runP0Restore();
+                    }
+                    uint32_t expertIdx;
+                    if (!UpdateScheduledExpert(visit, expertIdx)) continue;
+                    const int64_t expertRowBase = cumMRows_;
+                    GM_ADDR dst = bwWs_.ptrDO + expertRowBase * k_ * sizeof(bfloat16_t);
+                    if (UseStagedWave(nonemptyOrdinal)) {
+                        const auto plan = MakeWavePlan(expertIdx, Get<M_VALUE>(problemShape_), precedingTiles);
+                        DispatchStagedBackward(dst, expertIdx, plan);
+                        precedingTiles += plan.tiles;
+                    } else {
+                        DispatchTokensBackward(dst, expertIdx);
+                    }
+                    ++nonemptyOrdinal;
+                    cumMRows_ += Get<M_VALUE>(problemShape_);
+                }
+                runP0Restore();
+            }
         }
     }
 
@@ -1883,7 +1942,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         }
     } else {
         if constexpr (g_coreType == AscendC::AIV) {
-            if (subBlockIdx_ == 0 && !replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+            if (subBlockIdx_ == 0 && !w1PreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
                 bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr &&
                 savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
                 // Pull replica W1 on AIV0 during P2's idle Combine-wait window

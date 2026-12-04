@@ -144,6 +144,7 @@ class BalancedBF16Buffer:
         planner: str = "tile",
         save_dispatched_x: bool = True,
         fuse_shared_and_redispatch: bool = False,
+        redispatch_x: bool = True,
         gradient_return: str = "tile",
         in_kernel_backward_restore: bool = True,
         zero_copy_home_weights: bool = False,
@@ -181,6 +182,8 @@ class BalancedBF16Buffer:
                 raise TypeError("save_dispatched_x must be bool")
             if type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("fuse_shared_and_redispatch must be bool")
+            if type(redispatch_x) is not bool:
+                raise TypeError("redispatch_x must be bool")
             if type(in_kernel_backward_restore) is not bool:
                 raise TypeError("in_kernel_backward_restore must be bool")
             if type(zero_copy_home_weights) is not bool:
@@ -208,7 +211,7 @@ class BalancedBF16Buffer:
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
-            fuse_shared_and_redispatch, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
+            fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -235,7 +238,8 @@ class BalancedBF16Buffer:
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
             max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
-            save_dispatched_x=save_dispatched_x and not fuse_shared_and_redispatch, _extra_symmetric_bytes=int(extra),
+            save_dispatched_x=save_dispatched_x and not (fuse_shared_and_redispatch and redispatch_x),
+            _extra_symmetric_bytes=int(extra),
             _external_buffers=ext_descs,
         )
         b = self._buffer
@@ -252,6 +256,7 @@ class BalancedBF16Buffer:
         self.in_kernel_backward_restore = in_kernel_backward_restore
         self.zero_copy_home_weights = zero_copy_home_weights
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+        self.redispatch_x = redispatch_x
         self.dispatch_rebuilder = None
         self.last_counts = None
         self.last_plan = None
