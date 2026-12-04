@@ -220,6 +220,139 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
     }
 }
 
+// Fine-grained W2 panel stepper for AIV0: pulls a bounded number of 256-row W2
+// panels per call so AIV0 can alternate dO Dispatch with replica W2 prefetch
+// without starving AIC_BW_DHP.
+struct W2PanelStepper {
+    GM_ADDR const* peerWindows = nullptr;
+    uint64_t balanceOffset = 0ULL;
+    __gm__ int32_t* map = nullptr;
+    __gm__ uint64_t* peerWeights = nullptr;
+    GM_ADDR dstW2 = nullptr;
+    GM_ADDR readyBase = nullptr;
+    MegaMoeTrainTimerDevice* timer = nullptr;
+    uint32_t rankId = 0U;
+    uint32_t worldSize = 0U;
+    uint32_t home = 0U;
+    uint32_t replicas = 0U;
+    uint32_t slots = 0U;
+    uint32_t hidden = 0U;
+    uint32_t ffn = 0U;
+    uint32_t replicaWeightOffset = 0U;
+    uint32_t w1Panels = 0U;
+    uint32_t w2Panels = 0U;
+    uint32_t worker = 0U;
+    uint32_t workers = 1U;
+    uint64_t w2SrcOffset = 0ULL;
+    uint64_t plane = 0ULL;
+    uint32_t slot = 0U;
+    uint32_t panel = 0U;
+    bool enabled = false;
+
+    __aicore__ inline void Init(GM_ADDR const* windows, uint64_t balOffset, GM_ADDR physicalMap, uint32_t rank,
+                                uint32_t world, uint32_t homeCount, uint32_t replicaCount, uint32_t h, uint32_t f,
+                                GM_ADDR weight2, uint32_t repWeightOffset, GM_ADDR ready, GM_ADDR peerHomeWeights,
+                                MegaMoeTrainTimerDevice* capture)
+    {
+        enabled = false;
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (AscendC::GetSubBlockIdx() != 0U || replicaCount == 0U || physicalMap == nullptr || ready == nullptr) {
+                return;
+            }
+            peerWindows = windows;
+            balanceOffset = balOffset;
+            map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
+            peerWeights = reinterpret_cast<__gm__ uint64_t*>(peerHomeWeights);
+            dstW2 = weight2;
+            readyBase = ready;
+            timer = capture;
+            rankId = rank;
+            worldSize = world;
+            home = homeCount;
+            replicas = replicaCount;
+            slots = homeCount + replicaCount;
+            hidden = h;
+            ffn = f;
+            replicaWeightOffset = repWeightOffset;
+            w1Panels = PanelCount(2U * f);
+            w2Panels = PanelCount(h);
+            worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+            workers = AscendC::GetBlockNum();
+            const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas, peerHomeWeights != nullptr);
+            w2SrcOffset = layout.weight2Offset;
+            plane = static_cast<uint64_t>(hidden) * ffn;
+            slot = 0U;
+            panel = 0U;
+            enabled = true;
+        }
+    }
+
+    __aicore__ inline bool Pending() const { return enabled && slot < replicas; }
+
+    __aicore__ inline void StepPanels(uint32_t maxPanels)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (!Pending() || maxPanels == 0U) return;
+            CopyPingPong copy;
+            uint32_t done = 0U;
+            while (slot < replicas && done < maxPanels) {
+                const uint32_t physSlot = home + slot;
+                const int32_t logical = AscendC::ReadGmByPassDCache(map + static_cast<uint64_t>(rankId) * slots + physSlot);
+                const bool active = logical >= 0;
+                const uint32_t owner = active ? static_cast<uint32_t>(logical) / home : 0U;
+                const uint32_t expert = active ? static_cast<uint32_t>(logical) % home : 0U;
+                GM_ADDR peerMirror = nullptr;
+                if (active) {
+                    peerMirror = (peerWeights != nullptr)
+                                     ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                           peerWeights + MegaMoeBalance::kMaxWorld + owner))
+                                     : (peerWindows[owner] + balanceOffset + w2SrcOffset);
+                }
+                const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
+                while (panel < w2Panels && done < maxPanels) {
+                    const uint64_t firstRow = static_cast<uint64_t>(panel) * kPanelRows;
+                    const uint64_t rows = (hidden - firstRow < kPanelRows) ? (hidden - firstRow) : kPanelRows;
+                    {
+                        MegaMoeTrainTimerPassiveScope timerScope(
+                            active ? timer : nullptr, MegaMoeTrainTimer::AIV_BW_REPLICA_W2_PREFETCH, physSlot,
+                            static_cast<uint32_t>(firstRow), static_cast<uint32_t>(rows), panel, kPanelRows, ffn);
+                        if (active) {
+                            const uint64_t elements = rows * ffn;
+                            const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
+                            for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
+                                const uint64_t begin = chunk * kCopyElements;
+                                const uint32_t count = static_cast<uint32_t>(
+                                    (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
+                                const uint64_t offset = firstRow * ffn + begin;
+                                const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
+                                const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
+                                copy.Push(peerMirror + srcBytes, dstW2 + dstBytes, count);
+                            }
+                        }
+                        copy.Drain();
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::WriteGmByPassDCache(
+                            PanelFlag(readyBase, slot, 1U, panel, w1Panels, w2Panels, worker, workers), 1);
+                    }
+                    ++panel;
+                    if (active) ++done;
+                }
+                if (panel >= w2Panels) {
+                    panel = 0U;
+                    ++slot;
+                }
+            }
+        }
+    }
+
+    __aicore__ inline void Drain()
+    {
+        if (Pending()) StepPanels(replicas * w2Panels);
+    }
+};
+
 // Per-AIC 64-bit panel acquire cache so repeated K/M tiles do not re-poll GM flags.
 struct PanelAcquireCache {
     GM_ADDR ready = nullptr;

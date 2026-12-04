@@ -347,8 +347,8 @@ private:
         bool used[64] = {};
         uint32_t count = 0;
         int64_t shimRows = 0;
-        constexpr uint32_t kMaxShimExperts = 2U;
-        constexpr int64_t kShimMinRows = 4096;
+        constexpr uint32_t kMaxShimExperts = 3U;
+        constexpr int64_t kShimMinRows = 10240;
         // Bucket 0: 1-2 non-empty home experts (preferring non-SharedHome first) as a compute shim to hide W2 fetch.
         for (uint32_t pass = 0U; pass < 2U && count < kMaxShimExperts && shimRows < kShimMinRows; ++pass) {
             for (uint32_t e = 0U; e < gradients_.home && e < expertPerRank_; ++e) {
@@ -1960,18 +1960,27 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
 
             if (subBlockIdx_ == 0) {
                 // AIV0s pull peers' raw route dY into packed dO for all experts.
-                // When staggeredReplicaSchedule_ is active, AIV0 dispatches Bucket 0
-                // (Home shim) first to ignite AIC/AIV1 immediately, then pulls replica
-                // W2 (or W1+W2 for save=none) with exclusive HCCS bandwidth before
-                // dispatching Bucket 1 (Replica/SharedHome) and Bucket 2 (Remaining Home).
+                // For saved modes (bf16/mxfp8), interleave fine-grained 256-row W2
+                // panel fetches between Bucket 0 Home shim experts so dO Dispatch
+                // never stalls AIC_BW_DHP while replica W2 finishes right on time.
                 const bool needP0Restore = !w2PreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
                                            bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr;
+                const bool useInterleavedW2 = needP0Restore && staggeredReplicaSchedule_ &&
+                                              savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone;
+                MegaMoeBackwardRestore::W2PanelStepper w2Stepper;
+                if (useInterleavedW2) {
+                    w2Stepper.Init(gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_,
+                                   worldSize_, gradients_.home, params_.tilingData->restoreReplicasInKernel, k_,
+                                   n_ / 2U, params_.b2GmAddr, params_.tilingData->replicaWeightOffset,
+                                   bwWs_.ptrRestoreReady, reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights),
+                                   timer_);
+                }
                 const auto p0Stage = (savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone)
                                          ? MegaMoeBackwardRestore::RestoreStage::kBoth
                                          : MegaMoeBackwardRestore::RestoreStage::kW2Only;
                 bool p0Restored = false;
                 auto runP0Restore = [&]() __aicore__ {
-                    if (needP0Restore && !p0Restored) {
+                    if (needP0Restore && !p0Restored && !useInterleavedW2) {
                         MegaMoeBackwardRestore::RestoreReplicas(
                             gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
                             gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
@@ -1981,6 +1990,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                         p0Restored = true;
                     }
                 };
+                const uint32_t w2PanelsTotal = MegaMoeBackwardRestore::PanelCount(k_);
+                const uint32_t w2StepBudget = (shimEnd_ > 0U)
+                                                  ? ((w2PanelsTotal + shimEnd_) / (shimEnd_ + 1U))
+                                                  : w2PanelsTotal;
                 cumMRows_ = 0;
                 preOffset_ = 0;
                 uint32_t nonemptyOrdinal = 0;
@@ -2002,8 +2015,21 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     }
                     ++nonemptyOrdinal;
                     cumMRows_ += Get<M_VALUE>(problemShape_);
+                    if (useInterleavedW2 && w2Stepper.Pending()) {
+                        if (visit < shimEnd_) {
+                            w2Stepper.StepPanels(w2StepBudget);
+                        } else {
+                            // Finish remaining tail panels right after dispatching the first replica expert
+                            // (its early panels 0..20 are already ready so AIC runs without waiting).
+                            w2Stepper.Drain();
+                        }
+                    }
                 }
-                runP0Restore();
+                if (useInterleavedW2) {
+                    w2Stepper.Drain();
+                } else {
+                    runP0Restore();
+                }
             }
         }
     }
