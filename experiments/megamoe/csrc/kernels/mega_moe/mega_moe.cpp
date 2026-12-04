@@ -195,9 +195,14 @@ __mix__(1, 2) __global__ __aicore__
     const bool overlapNoReplayDuringShared = hasShared && tilingData.replaySourceX == 0ULL;
     const bool hasInKernelRestore = tilingData.restoreReplicasInKernel != 0U && physicalMap != nullptr;
     const bool isSaveNone = tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveNone;
-    const bool w2PreRestored = hasShared && hasInKernelRestore;
+    const bool useGmDataGrad = MegaMoeBF16Impl::UseGmForBackwardDataGrad(tilingData.savedGateUpMode);
+    const bool deferredSharedGrads = overlapNoReplayDuringShared && useGmDataGrad;
+    const bool decoupledBeforeProcess = overlapNoReplayDuringShared && !useGmDataGrad;
+    const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads;
     const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
-    if (overlapNoReplayDuringShared) {
+    if (deferredSharedGrads) {
+        MegaMoeSharedBF16::BackwardPipelinedEntry(tilingData.shared, op.SharedSyncAddr(), &timer);
+    } else if (decoupledBeforeProcess) {
         MegaMoeSharedBF16::BackwardDecoupled(
             tilingData.shared, op.SharedSyncAddr(), &timer,
             [&]() __aicore__ { op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone); });
@@ -221,8 +226,8 @@ __mix__(1, 2) __global__ __aicore__
         }
         MegaMoeSharedBF16::Fence();
     }
-    op.Process(publishDyDuringShared || overlapNoReplayDuringShared, overlapNoReplayDuringShared, w2PreRestored,
-               w1PreRestored);
+    op.Process(publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess, w2PreRestored, w1PreRestored,
+               deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

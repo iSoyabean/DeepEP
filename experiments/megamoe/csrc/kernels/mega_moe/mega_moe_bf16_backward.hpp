@@ -94,7 +94,8 @@ public:
                               gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
     __aicore__ inline void Process(bool dyPublishedDuringShared, bool doDispatchedDuringShared = false,
-                                   bool w2PreRestored = false, bool w1PreRestored = false);
+                                   bool w2PreRestored = false, bool w1PreRestored = false,
+                                   bool deferredSharedGrads = false);
     __aicore__ inline void PublishReplay();
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
@@ -1863,7 +1864,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplayAndPublishDy
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared,
                                                                  bool doDispatchedDuringShared, bool w2PreRestored,
-                                                                 bool w1PreRestored)
+                                                                 bool w1PreRestored, bool deferredSharedGrads)
 {
     w2PreRestored_ = w2PreRestored;
     w1PreRestored_ = w1PreRestored;
@@ -1877,25 +1878,85 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // same stream. The entry device synchronization makes that local
     // ordering visible to every peer without a Host stream synchronize or
     // aclshmem_barrier_all.
-    if (!dyPublishedDuringShared) CrossRankSyncInWorldSize();
+    if (!dyPublishedDuringShared && !deferredSharedGrads) CrossRankSyncInWorldSize();
 
     // ---- P0-A: publish source-token dY and this microbatch's route table (all AIV) ----
     if constexpr (g_coreType == AscendC::AIV) {
         if (!doDispatchedDuringShared) {
-            if (gradients_.map && aivCoreIdx_ == 0)
-                gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
-            PrepareWaveChunks();
-            if (!dyPublishedDuringShared) {
-                PublishDy();
+            if (deferredSharedGrads) {
+                if (subBlockIdx_ == 1) {
+                    // AIV1 just finished SharedSwiGLU -> GM and enters P1 directly.
+                    // Advance its peer sync counter to match AIV0's two Aiv0CrossRankSync calls.
+                    AdvanceAiv1SyncCounter(2);
+                } else {
+                    // AIV0 owns all P0 comm continuously from t=0:
+                    // Gather -> CrossRankSync -> RestoreTokenPerExpert -> Bucket 0 (Home Shim) Staged dO Dispatch
+                    // -> W2 Prefetch -> Bucket 1/2 dO Dispatch.
+                    Aiv0CrossRankSync(0U);
+                    if (gradients_.map && blockIdx_ == 0)
+                        gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+                    if (UseStagedWave(0)) {
+                        const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+                            reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
+                        uint32_t nonempty = 0;
+                        for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                            uint32_t expert;
+                            if (!SelectExpert(visit, expert)) continue;
+                            int64_t base;
+                            const int64_t rows = ExpertRows(expert, base);
+                            if (rows <= 0) continue;
+                            if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
+                                const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
+                                AtomicAdd(WaveChunkSlot(expert),
+                                          static_cast<int32_t>(plan.SelectChunkTiles(
+                                              prefix, worldSize_, expertPerRank_, expert,
+                                              params_.tilingData->dispatchRanksPerNode)));
+                            }
+                            ++nonempty;
+                        }
+                    }
+                    {
+                        MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
+                        auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+                        Bf16Route::PublishDispatchInput(
+                            params_.aGmAddr, params_.peermemInfo.sourceTokens, params_.workspaceInfo.expandedRowIdx,
+                            params_.peermemInfo.routeIndices, m_, k_, topK_, blockIdx_, blockNum_, scratch);
+                    }
+                    Aiv0Barrier(1U);
+                    Aiv0CrossRankSync(2U);
+                    {
+                        MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_RESTORE_TABLE);
+                        int32_t perRank = static_cast<int32_t>(perRankStridesInTokenPerExpert_);
+                        LocalTensor<int32_t> tmpBuffer =
+                            StageUb(perRank * sizeof(int32_t)).template ReinterpretCast<int32_t>();
+                        for (int32_t sourceRank = static_cast<int32_t>(blockIdx_);
+                             sourceRank < static_cast<int32_t>(worldSize_); sourceRank += static_cast<int32_t>(blockNum_)) {
+                            DataCopy(tmpBuffer, savedTokenPerExpert_[sourceRank * perRank], perRank);
+                            SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                            WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                            DataCopy(tokenPerExpertWin_[sourceRank * perRank], tmpBuffer, perRank);
+                            SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                        }
+                    }
+                    Aiv0Barrier(3U);
+                }
+            } else {
+                if (gradients_.map && aivCoreIdx_ == 0)
+                    gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+                PrepareWaveChunks();
+                if (!dyPublishedDuringShared) {
+                    PublishDy();
+                    SyncAll<true>();
+                }
+
+                // The shared path keeps the mixed-core fence after local publish. The
+                // bulk peer pull starts only after that fence and this rank handshake.
+                CrossRankSyncInWorldSize();
+
+                RestoreTokenPerExpert();
                 SyncAll<true>();
             }
-
-            // The shared path keeps the mixed-core fence after local publish. The
-            // bulk peer pull starts only after that fence and this rank handshake.
-            CrossRankSyncInWorldSize();
-
-            RestoreTokenPerExpert();
-            SyncAll<true>();
 
             if (subBlockIdx_ == 0) {
                 // AIV0s pull peers' raw route dY into packed dO for all experts.
@@ -2019,6 +2080,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         AtomicAdd((__gm__ int32_t*)bwFlagAiv1Ready_, int32_t(1));
         AtomicAdd((__gm__ int32_t*)bwFlagHDone_, int32_t(1));
     }
+    if constexpr (g_coreType == AscendC::AIC) {
+        if (deferredSharedGrads) {
+            // Compute shared dX right after P1 DHP (s.dz was written to GM by AIV1
+            // during early P1). This hides AIV1's SwiGLUGrad tail before P2 dW2 and
+            // guarantees shared dX is ready in GM long before P5 UnpermuteBackward.
+            MegaMoeSharedBF16::RunDeferredSharedDx(params_.tilingData->shared, bwWs_.ptrSharedSync, timer_);
+        }
+    }
 
     // ---- P2: packed dX GEMM + Combine (AIC + AIV0) ----
     // Saved modes wait for each expert's dzReady, compute dW2, and retire
@@ -2106,6 +2175,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             } else {
                 GMM2DWPhase<false>();
             }
+        }
+        if (deferredSharedGrads) {
+            MegaMoeSharedBF16::RunDeferredSharedWeightGrads(params_.tilingData->shared, timer_);
         }
     }
 

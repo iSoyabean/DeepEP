@@ -314,6 +314,81 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
     // Accumulate both projections before the final BF16 rounding; dZ and W1 retain Gate then Up order.
     Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
+
+__aicore__ inline void BackwardSharedDx(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+{
+    Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+}
+
+__aicore__ inline void BackwardSharedWeightGrads(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+{
+    Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+}
+
+__aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR sharedSync,
+                                              MegaMoeTrainTimerDevice* capture)
+{
+    // Zero-bubble shared backward entry (no global Fence):
+    // - AIC (32 cores) computes SharedInputs and immediately enters routed P1 DHP
+    //   without waiting for AIV1 SharedSwiGLU.
+    // - AIV1 (32 cores) waits only for AIC SharedInputs, computes SharedSwiGLU -> GM,
+    //   signals aiv1Done, and immediately enters routed P1 SwiGLUGrad.
+    // - AIV0 (32 cores) returns immediately at t=0 to run Gather -> Staged dO Dispatch -> W2 prefetch.
+    auto* aicDone = reinterpret_cast<__gm__ int32_t*>(sharedSync);
+    auto* aiv1Done = aicDone + MegaMoeImpl::INT_CACHELINE;
+    const int32_t target = static_cast<int32_t>(GetBlockNum());
+
+    if constexpr (g_coreType == AIC) {
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardInputs(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aicDone, int32_t(1));
+    } else if (GetSubBlockIdx() == 1) {
+        while (ReadGmByPassDCache(aicDone) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
+            Activation<true>(s, GetBlockIdx() / 2U, GetBlockNum());
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aiv1Done, int32_t(1));
+    }
+}
+
+__aicore__ inline void RunDeferredSharedDx(const SharedBF16Args& s, GM_ADDR sharedSync,
+                                           MegaMoeTrainTimerDevice* capture)
+{
+    if constexpr (g_coreType == AIC) {
+        auto* aiv1Done = reinterpret_cast<__gm__ int32_t*>(sharedSync) + MegaMoeImpl::INT_CACHELINE;
+        const int32_t target = static_cast<int32_t>(GetBlockNum());
+        while (ReadGmByPassDCache(aiv1Done) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardSharedDx(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+__aicore__ inline void RunDeferredSharedWeightGrads(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
+{
+    if constexpr (g_coreType == AIC) {
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardSharedWeightGrads(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+}
 template <class Publish, class Fetch>
 __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
 {
