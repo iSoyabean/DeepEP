@@ -1242,6 +1242,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
             MegaMoeReplicaForward::CopyService replicaCopies(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_);
+            MegaMoeReplicaForward::CopyService downWeights(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
             MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
                 k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
@@ -1249,19 +1251,25 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 dispatch = NextWaveRange(dispatch.end);
                 if (params_.tilingData->shared.w1) {
                     push.Step(bf16WinRankAddr);
-                    replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                       params_.tilingData->replicaWeightOffset);
+                    if (!replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                            params_.tilingData->replicaWeightOffset)) {
+                        downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                         params_.tilingData->replicaWeightOffset);
+                    }
                 }
             }
             bool preferCombine = true;
-            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending() || push.Pending()) {
+            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending() ||
+                   downWeights.Pending() || push.Pending()) {
                 bool progressed = PollDownCompletion();
                 if (push.Step(bf16WinRankAddr)) progressed = true;
                 // Progress weight transfers even when Dispatch is blocked by
                 // an X ring slot whose consumer is waiting for these weights.
                 // One bounded copy never waits on an AIC or another worker.
                 if (replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                       params_.tilingData->replicaWeightOffset)) {
+                                       params_.tilingData->replicaWeightOffset) ||
+                    downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                     params_.tilingData->replicaWeightOffset)) {
                     progressed = true;
                     // GMM2 has one completion credit per AIC/AIV1 pair; do not
                     // hold it throughout a sequence of replica copies.
@@ -1316,15 +1324,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
-            MegaMoeReplicaForward::CopyService downWeights(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
-            // In interleaved mode AIC can enter Down before this AIV receives the next Gate/Up tile.
-            // Drain here before binding any epilogue UB or waiting on that cross-core credit.
-            if (params_.tilingData->forwardSchedule == 0U) {
-                PipeBarrier<PIPE_ALL>();
-                while (downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                        params_.tilingData->replicaWeightOffset)) {}
-            }
+            // AIV0 is dedicated to SwiGLU compute (zero HCCS contention);
+            // AIV1 handles both W1 and W2 replica stripe copies fine-grained alongside Dispatch/Combine.
             GateUpCompletion::InitConsumer();
             Epilogue epilogue;
             if constexpr (SaveMode != MegaMoeBF16Impl::kSaveNone) {
@@ -1351,15 +1352,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 // All Hp tiles live in GM. GMM2 can now take ownership of the Dispatch slots.
                 SyncFunc<HardEvent::MTE3_S>();
                 AtomicAdd(stagedInputDone_, int32_t(1));
-            }
-            if (downWeights.Pending()) {
-                // Hp and saved rows are now in GM. Reuse the drained AIV0 UB. AIC may
-                // consume each W2 stripe while the remaining stripes are still being copied.
-                PipeBarrier<PIPE_ALL>();
-                if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
-                while (downWeights.Pending())
-                    downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                     params_.tilingData->replicaWeightOffset);
             }
             const auto& shared = params_.tilingData->shared;
             if (shared.w1) {
