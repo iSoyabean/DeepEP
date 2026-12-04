@@ -93,10 +93,22 @@ public:
         prioritizeReplicas_ = params_.tilingData->replaySourceX && gradients_.map &&
                               MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
-    __aicore__ inline void Process(bool dyPublishedDuringShared);
+    __aicore__ inline void Process(bool dyPublishedDuringShared, bool replicasPreRestored = false);
     __aicore__ inline void PublishReplay();
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
+    __aicore__ inline void RestoreReplicasDuringShared()
+    {
+        if (params_.tilingData->restoreReplicasInKernel != 0U && gradients_.map != nullptr) {
+            MegaMoeBackwardRestore::RestoreReplicas(
+                gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                params_.b2GmAddr, params_.tilingData->replicaWeightOffset, nullptr,
+                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
+                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
+                MegaMoeBackwardRestore::RestoreStage::kBoth, -1);
+        }
+    }
     __aicore__ inline void SetTimer(MegaMoeTrainTimerDevice* timer)
     {
         timer_ = timer;
@@ -177,15 +189,71 @@ private:
         return params_.tilingData->replaySourceX && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
 
+    // Build 3-bucket schedule (Home shim -> Replica/SharedHome -> Remaining Home)
+    // when in-kernel backward replica restore runs without a fused shared expert.
+    __aicore__ inline void InitStaggeredReplicaSchedule()
+    {
+        staggeredReplicaSchedule_ = false;
+        scheduledCount_ = 0;
+        shimEnd_ = 0;
+        if (replicasPreRestored_ || params_.tilingData->restoreReplicasInKernel == 0U ||
+            bwWs_.ptrRestoreReady == nullptr || gradients_.map == nullptr || expertPerRank_ > 64U) {
+            return;
+        }
+        bool used[64] = {};
+        uint32_t count = 0;
+        int64_t shimRows = 0;
+        constexpr uint32_t kMaxShimExperts = 2U;
+        constexpr int64_t kShimMinRows = 4096;
+        // Bucket 0: 1-2 non-empty home experts (preferring non-SharedHome first) as a compute shim to hide W2 fetch.
+        for (uint32_t pass = 0U; pass < 2U && count < kMaxShimExperts && shimRows < kShimMinRows; ++pass) {
+            for (uint32_t e = 0U; e < gradients_.home && e < expertPerRank_; ++e) {
+                if (used[e]) continue;
+                const bool sharedHome = gradients_.SharedHome(e);
+                if ((pass == 0U && sharedHome) || (pass == 1U && !sharedHome)) continue;
+                int64_t base = 0;
+                const int64_t rows = ExpertRows(e, base);
+                if (rows <= 0) continue;
+                scheduleOrder_[count++] = static_cast<uint8_t>(e);
+                used[e] = true;
+                shimRows += rows;
+                if (count >= kMaxShimExperts || shimRows >= kShimMinRows) break;
+            }
+        }
+        shimEnd_ = count;
+        // Bucket 1: replica + remaining SharedHome experts (prioritized for early P2 dW2/dW1 -> remote grad_reduce).
+        for (uint32_t e = 0U; e < expertPerRank_; ++e) {
+            if (used[e]) continue;
+            if (e >= gradients_.home || gradients_.SharedHome(e)) {
+                scheduleOrder_[count++] = static_cast<uint8_t>(e);
+                used[e] = true;
+            }
+        }
+        // Bucket 2: remaining home experts (hide owner remote grad_reduce in P2/P3).
+        for (uint32_t e = 0U; e < expertPerRank_; ++e) {
+            if (used[e]) continue;
+            scheduleOrder_[count++] = static_cast<uint8_t>(e);
+            used[e] = true;
+        }
+        scheduledCount_ = count;
+        staggeredReplicaSchedule_ = true;
+    }
+
     // Visit experts with remote gradient contributors first. The packed input,
     // scratch and peer-window rows are always addressed in physical slot order.
     __aicore__ inline uint32_t ExpertVisits() const
     {
+        if (staggeredReplicaSchedule_) return scheduledCount_;
         return prioritizeReplicas_ ? 2 * expertPerRank_ : expertPerRank_;
     }
 
     __aicore__ inline bool SelectExpert(uint32_t visit, uint32_t& expert) const
     {
+        if (staggeredReplicaSchedule_) {
+            if (visit >= scheduledCount_) return false;
+            expert = scheduleOrder_[visit];
+            return true;
+        }
         expert = visit < expertPerRank_ ? visit : visit - expertPerRank_;
         if (!prioritizeReplicas_) return true;
         const bool distributed = expert >= gradients_.home || gradients_.SharedHome(expert);
@@ -209,7 +277,7 @@ private:
     __aicore__ inline bool UpdateScheduledExpert(uint32_t visit, uint32_t& expert)
     {
         if (!SelectExpert(visit, expert)) return false;
-        if (!prioritizeReplicas_) return UpdateGroupParams(expert);
+        if (!prioritizeReplicas_ && !staggeredReplicaSchedule_) return UpdateGroupParams(expert);
         const int64_t rows = ExpertRows(expert, cumMRows_);
         Get<M_VALUE>(problemShape_) = rows;
         return rows > 0;
@@ -307,6 +375,11 @@ private:
     int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
     bool prioritizeReplicas_ = false;
+    bool replicasPreRestored_ = false;
+    bool staggeredReplicaSchedule_ = false;
+    uint32_t scheduledCount_ = 0;
+    uint32_t shimEnd_ = 0;
+    uint8_t scheduleOrder_[64] = {};
     GM_ADDR gradWeight1GmAddr_{nullptr};
     GM_ADDR gradWeight2GmAddr_{nullptr};
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
@@ -771,8 +844,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     const uint64_t weightSlot = home ? expertIdx : (expertIdx - params_.tilingData->replicaWeightOffset);
     GM_ADDR weight1 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[0]) : params_.bGmAddr;
     GM_ADDR weight2 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[1]) : params_.b2GmAddr;
-    if (params_.tilingData->restoreReplicasInKernel != 0U && bwWs_.ptrRestoreReady != nullptr &&
-        gradients_.map != nullptr && expertIdx >= gradients_.home) {
+    if (!replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+        bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr && expertIdx >= gradients_.home) {
         gmmAddrInfo.restoreReady = bwWs_.ptrRestoreReady;
         gmmAddrInfo.restoreReplicaSlot = static_cast<int32_t>(expertIdx - gradients_.home);
         gmmAddrInfo.restoreW1Panels = MegaMoeBackwardRestore::PanelCount(n_);
@@ -1643,13 +1716,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplayAndPublishDy
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared)
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishedDuringShared, bool replicasPreRestored)
 {
+    replicasPreRestored_ = replicasPreRestored;
     // P0 staging (gather slots / count-table restore / dispatch ring) is a
     // fixed static UB window above the P1/P2 tile region (StageUb), so P0
     // needs no TPipe and no ownership handover into P1.  P5/P6 allocate
     // their reduction buffers in local pipes.
     InitStageLayout();
+    InitStaggeredReplicaSchedule();
     // The Host-side token-table clear is ordered before this kernel on the
     // same stream. The entry device synchronization makes that local
     // ordering visible to every peer without a Host stream synchronize or
@@ -1675,15 +1750,35 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
 
         if (subBlockIdx_ == 0) {
             // AIV0s pull peers' raw route dY into packed dO for all experts.
-            // Whole-expert Dispatch signals the expert; Wave Dispatch signals
-            // each canonical block. P1 AICs wait for
-            // the selected readiness before reading dO, allowing earlier
-            // experts' work to overlap later experts' dispatch.
+            // When staggeredReplicaSchedule_ is active, AIV0 dispatches Bucket 0
+            // (Home shim) first to ignite AIC/AIV1 immediately, then pulls replica
+            // W2 (or W1+W2 for save=none) with exclusive HCCS bandwidth before
+            // dispatching Bucket 1 (Replica/SharedHome) and Bucket 2 (Remaining Home).
+            const bool needP0Restore = !replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+                                       bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr;
+            const auto p0Stage = (savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone)
+                                     ? MegaMoeBackwardRestore::RestoreStage::kBoth
+                                     : MegaMoeBackwardRestore::RestoreStage::kW2Only;
+            bool p0Restored = false;
+            auto runP0Restore = [&]() __aicore__ {
+                if (needP0Restore && !p0Restored) {
+                    MegaMoeBackwardRestore::RestoreReplicas(
+                        gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                        gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                        params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
+                        savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
+                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_, p0Stage, 0);
+                    p0Restored = true;
+                }
+            };
             cumMRows_ = 0;
             preOffset_ = 0;
             uint32_t nonemptyOrdinal = 0;
             uint32_t precedingTiles = 0;
             for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                if (staggeredReplicaSchedule_ && visit == shimEnd_) {
+                    runP0Restore();
+                }
                 uint32_t expertIdx;
                 if (!UpdateScheduledExpert(visit, expertIdx)) continue;
                 const int64_t expertRowBase = cumMRows_;
@@ -1698,17 +1793,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 ++nonemptyOrdinal;
                 cumMRows_ += Get<M_VALUE>(problemShape_);
             }
-        } else if (params_.tilingData->restoreReplicasInKernel != 0U && bwWs_.ptrRestoreReady != nullptr &&
-                   gradients_.map != nullptr) {
-            // AIV1 runs in parallel with AIV0's dO Dispatch, pulling replica
-            // W2/W1 panels from peer SHMEM home mirrors into the shared
-            // weight_buffer before draining and entering P1 SwiGLUGrad.
-            MegaMoeBackwardRestore::RestoreReplicas(
-                gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
-                gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
-                params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
-                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone,
-                reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_);
+            runP0Restore();
         }
     }
 
@@ -1796,17 +1881,33 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         if constexpr (g_coreType == AscendC::AIV) {
             gradients_.Reduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad, timer_);
         }
-    } else if (useGmDataGrad) {
-        if (params_.tilingData->transW) {
-            GMM1GradPhase<true, true>();
-        } else {
-            GMM1GradPhase<false, true>();
-        }
     } else {
-        if (params_.tilingData->transW) {
-            GMM1GradPhase<true, false>();
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (subBlockIdx_ == 0 && !replicasPreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
+                bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr &&
+                savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
+                // Pull replica W1 on AIV0 during P2's idle Combine-wait window
+                // while AIC computes dW2 and early dW1 (neither reads W1).
+                MegaMoeBackwardRestore::RestoreReplicas(
+                    gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                    gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                    params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady, false,
+                    reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
+                    MegaMoeBackwardRestore::RestoreStage::kW1Only, 0);
+            }
+        }
+        if (useGmDataGrad) {
+            if (params_.tilingData->transW) {
+                GMM1GradPhase<true, true>();
+            } else {
+                GMM1GradPhase<false, true>();
+            }
         } else {
-            GMM1GradPhase<false, false>();
+            if (params_.tilingData->transW) {
+                GMM1GradPhase<true, false>();
+            } else {
+                GMM1GradPhase<false, false>();
+            }
         }
     }
     if constexpr (g_coreType == AscendC::AIC) {

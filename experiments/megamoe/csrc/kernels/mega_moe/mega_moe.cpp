@@ -191,10 +191,15 @@ __mix__(1, 2) __global__ __aicore__
     if (physicalMap) op.SetGradientMap(physicalMap, balanceOffset, homeExperts);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     const bool publishDyDuringShared = tilingData.shared.w1 && tilingData.replaySourceX;
+    const bool restoreDuringShared = publishDyDuringShared && tilingData.restoreReplicasInKernel != 0U &&
+                                     physicalMap != nullptr;
     if (tilingData.shared.w1) {
         MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
             [&]() __aicore__ { if (publishDyDuringShared) op.PublishReplay(); },
-            [&]() __aicore__ { if (publishDyDuringShared) op.FetchReplayAndPublishDy(); });
+            [&]() __aicore__ {
+                if (publishDyDuringShared) op.FetchReplayAndPublishDy();
+                if (restoreDuringShared) op.RestoreReplicasDuringShared();
+            });
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
@@ -202,7 +207,7 @@ __mix__(1, 2) __global__ __aicore__
         }
         MegaMoeSharedBF16::Fence();
     }
-    op.Process(publishDyDuringShared);
+    op.Process(publishDyDuringShared, restoreDuringShared);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

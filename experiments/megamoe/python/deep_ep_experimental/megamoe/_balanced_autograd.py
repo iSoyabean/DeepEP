@@ -57,11 +57,10 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
         shared = [x, *shared_weights, gate_up]
     options = {}
-    if call.direct_home and owner.physical_slots > owner.home_experts:
+    if call.direct_home:
         options["home_weights"] = [w1, w2]
-        options["compact_replica_weights"] = True
-    elif call.direct_home:
-        options["home_weights"] = [w1, w2]
+        if owner.physical_slots > owner.home_experts and execution_w1 is not w1 and execution_w1.shape[0] == owner.replica_slots:
+            options["compact_replica_weights"] = True
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
     result = native.forward(

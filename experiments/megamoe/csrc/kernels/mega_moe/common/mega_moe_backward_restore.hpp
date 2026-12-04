@@ -120,20 +120,33 @@ __aicore__ inline void WaitPanel(GM_ADDR ready, uint32_t replicaSlot, uint32_t p
     }
 }
 
-// Runs on AIV1 (subBlockIdx == 1) during P0-B in parallel with AIV0's dO Dispatch.
-// Restores replica W2 then W1 for saved modes (W1 then W2 for save=none).
-// Every worker publishes every panel flag (including empty slots / zero-task
-// workers) so AIC consumers never deadlock.
+enum class RestoreStage : uint32_t {
+    kBoth = 0U,
+    kW2Only = 1U,
+    kW1Only = 2U,
+};
+
+// Restores replica W2 and/or W1 panels from peer SHMEM home mirrors (or VMM
+// zero-copy peer_home_weights) into the shared compact weight_buffer.
+// targetSubBlock >= 0: runs on that subBlock (0 = AIV0, 1 = AIV1) with 32
+//   workers and publishes per-panel readiness flags for AIC WaitPanel.
+// targetSubBlock < 0: runs on ALL 64 AIVs (e.g. during MegaMoeSharedBF16::Backward
+//   before its mixed-core Fence()) and skips per-panel flags.
 __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t balanceOffset, GM_ADDR physicalMap,
                                        uint32_t rankId, uint32_t worldSize, uint32_t home, uint32_t replicas,
                                        uint32_t hidden, uint32_t ffn, GM_ADDR dstW1, GM_ADDR dstW2,
                                        uint32_t replicaWeightOffset, GM_ADDR readyBase, bool w1First,
-                                       GM_ADDR peerHomeWeights = nullptr, MegaMoeTrainTimerDevice* timer = nullptr)
+                                       GM_ADDR peerHomeWeights = nullptr, MegaMoeTrainTimerDevice* timer = nullptr,
+                                       RestoreStage stageMode = RestoreStage::kBoth, int32_t targetSubBlock = 1)
 {
     if constexpr (g_coreType == AscendC::AIV) {
-        if (AscendC::GetSubBlockIdx() != 1 || readyBase == nullptr || physicalMap == nullptr || replicas == 0U) return;
-        const uint32_t worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
-        const uint32_t workers = AscendC::GetBlockNum();
+        if (physicalMap == nullptr || replicas == 0U) return;
+        const bool allAiv = targetSubBlock < 0;
+        if (!allAiv && (static_cast<int32_t>(AscendC::GetSubBlockIdx()) != targetSubBlock || readyBase == nullptr)) {
+            return;
+        }
+        const uint32_t worker = allAiv ? AscendC::GetBlockIdx() : (AscendC::GetBlockIdx() / AscendC::GetTaskRation());
+        const uint32_t workers = allAiv ? (AscendC::GetBlockNum() * AscendC::GetTaskRation()) : AscendC::GetBlockNum();
         const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas, peerHomeWeights != nullptr);
         const uint32_t w1Panels = PanelCount(2U * ffn);
         const uint32_t w2Panels = PanelCount(hidden);
@@ -141,9 +154,12 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
         auto* map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
         auto* peerWeights = reinterpret_cast<__gm__ uint64_t*>(peerHomeWeights);
 
+        const uint32_t stageCount = (stageMode == RestoreStage::kBoth) ? 2U : 1U;
         CopyPingPong copy;
-        for (uint32_t stage = 0U; stage < 2U; ++stage) {
-            const uint32_t projection = w1First ? stage : (1U - stage);
+        for (uint32_t stage = 0U; stage < stageCount; ++stage) {
+            const uint32_t projection = (stageMode == RestoreStage::kW2Only)
+                                            ? 1U
+                                            : ((stageMode == RestoreStage::kW1Only) ? 0U : (w1First ? stage : (1U - stage)));
             const uint32_t panels = projection ? w2Panels : w1Panels;
             const uint64_t width = projection ? hidden : (2ULL * ffn);
             const uint64_t rowWidth = projection ? ffn : hidden;
@@ -193,8 +209,10 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::PipeBarrier<PIPE_ALL>();
-                        AscendC::WriteGmByPassDCache(
-                            PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
+                        if (!allAiv) {
+                            AscendC::WriteGmByPassDCache(
+                                PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
+                        }
                     }
                 }
             }
