@@ -197,15 +197,14 @@ __mix__(1, 2) __global__ __aicore__
     const bool isSaveNone = tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveNone;
     const bool w2PreRestored = hasShared && hasInKernelRestore;
     const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
-    if (hasShared) {
+    if (overlapNoReplayDuringShared) {
+        MegaMoeSharedBF16::BackwardDecoupled(
+            tilingData.shared, op.SharedSyncAddr(), &timer,
+            [&]() __aicore__ { op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone); });
+        op.AdvanceAiv1SyncCounter(2);
+    } else if (hasShared) {
         MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
-            [&]() __aicore__ {
-                if (publishDyDuringShared) {
-                    op.PublishReplay();
-                } else if (overlapNoReplayDuringShared) {
-                    op.PrepareAndPublishDyDuringShared();
-                }
-            },
+            [&]() __aicore__ { if (publishDyDuringShared) op.PublishReplay(); },
             [&]() __aicore__ {
                 if (publishDyDuringShared) {
                     op.FetchReplayAndPublishDy();
@@ -213,8 +212,6 @@ __mix__(1, 2) __global__ __aicore__
                         op.RestoreReplicasDuringShared(isSaveNone ? MegaMoeBackwardRestore::RestoreStage::kBoth
                                                                   : MegaMoeBackwardRestore::RestoreStage::kW2Only);
                     }
-                } else if (overlapNoReplayDuringShared) {
-                    op.DispatchAndRestoreDuringShared(hasInKernelRestore, isSaveNone);
                 }
             });
     } else if (tilingData.replaySourceX) {

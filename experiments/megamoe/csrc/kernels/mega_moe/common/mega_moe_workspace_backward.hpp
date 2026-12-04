@@ -19,7 +19,7 @@ struct BackwardWorkspaceLayout {
     uint64_t dzOffset, hpOffset, dpOffset, dispatchReadyOffset, aivReadyOffset, hDoneOffset;
     uint64_t dhpReadyOffset, dzReadyOffset, dxReadyOffset, doReleasedOffset;
     uint64_t controlOffset, totalBytes;
-    uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset;
+    uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset, sharedSyncOffset;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
@@ -42,6 +42,7 @@ struct BackwardWorkspaceLayout {
           stagedReadyOffset(0),
           wideDpOffset(0),
           restoreReadyOffset(0),
+          sharedSyncOffset(0),
           gmDataGrad(UseGmForBackwardDataGrad(savedMode)),
           recompute(savedMode == kSaveNone)
     {
@@ -67,6 +68,8 @@ struct BackwardWorkspaceLayout {
         offset += AlignUp(4, 32);
         hDoneOffset = offset;
         offset += AlignUp(4, 32);
+        sharedSyncOffset = AlignUp(offset, 64);
+        offset = sharedSyncOffset + 7 * 64;
         dhpReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);
         dzReadyOffset = offset;

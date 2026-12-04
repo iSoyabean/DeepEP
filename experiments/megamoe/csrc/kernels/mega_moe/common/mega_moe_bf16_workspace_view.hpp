@@ -226,6 +226,7 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrBwFlagHDone;
     GM_ADDR ptrStagedReady;
     GM_ADDR ptrRestoreReady;
+    GM_ADDR ptrSharedSync;
     int64_t workspaceSize;
 
     __aicore__ inline BackwardWorkspaceInfo() = default;
@@ -251,6 +252,7 @@ struct BackwardWorkspaceInfo {
         ptrBwFlagDOReleased = layout.gmDataGrad ? base + layout.doReleasedOffset : nullptr;
         ptrStagedReady = layout.stagedReadyOffset ? base + layout.stagedReadyOffset : nullptr;
         ptrRestoreReady = layout.restoreReadyOffset ? base + layout.restoreReadyOffset : nullptr;
+        ptrSharedSync = base + layout.sharedSyncOffset;
         workspaceSize = layout.totalBytes;
     }
 };

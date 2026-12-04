@@ -98,19 +98,110 @@ public:
     __aicore__ inline void PublishReplay();
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
-    __aicore__ inline void PrepareAndPublishDyDuringShared()
+    __aicore__ inline GM_ADDR SharedSyncAddr() const { return bwWs_.ptrSharedSync; }
+    __aicore__ inline void Aiv0Barrier(uint32_t slot)
+    {
+        auto* flag = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (2U + slot) * INT_CACHELINE;
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(flag, int32_t(1));
+        while (ReadGmByPassDCache(flag) < static_cast<int32_t>(blockNum_)) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+    __aicore__ inline void Aiv0CrossRankSync(uint32_t barrierSlot)
+    {
+        auto* arrivals = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.ptrBase);
+        auto* counter = reinterpret_cast<__gm__ int32_t*>(
+                            params_.peermemInfo.ptrBase + MegaMoeBF16Impl::kPeerSyncCountOffset) +
+                        aivCoreIdx_ * INT_CACHELINE;
+        const int32_t next = *counter + 1;
+        for (uint32_t peer = blockIdx_; peer < worldSize_; peer += blockNum_) {
+            auto* remote = reinterpret_cast<__gm__ int32_t*>(bf16WinRankAddr[peer]) + rankId_ * INT_CACHELINE;
+            WriteGmByPassDCache(remote, next);
+            GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
+        }
+        Aiv0Barrier(barrierSlot);
+        *counter = next;
+    }
+    __aicore__ inline void AdvanceAiv1SyncCounter(int32_t delta)
     {
         if constexpr (g_coreType == AscendC::AIV) {
+            if (subBlockIdx_ == 1) {
+                auto* counter = reinterpret_cast<__gm__ int32_t*>(
+                                    params_.peermemInfo.ptrBase + MegaMoeBF16Impl::kPeerSyncCountOffset) +
+                                aivCoreIdx_ * INT_CACHELINE;
+                *counter += delta;
+            }
+        }
+    }
+    __aicore__ inline void RunAiv0CommDuringShared(bool restoreReplicas, bool isSaveNone)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (subBlockIdx_ != 0) return;
             InitStageLayout();
-            CrossRankSyncInWorldSize();
-            if (gradients_.map && aivCoreIdx_ == 0)
+            Aiv0CrossRankSync(0U);
+            if (gradients_.map && blockIdx_ == 0)
                 gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
-            PrepareWaveChunks();
-            PublishDy();
-            SyncAll<true>();
-            CrossRankSyncInWorldSize();
-            RestoreTokenPerExpert();
-            SyncAll<true>();
+            // PrepareWaveChunks on AIV0 only
+            if (UseStagedWave(0)) {
+                const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+                    reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
+                uint32_t nonempty = 0;
+                for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                    uint32_t expert;
+                    if (!SelectExpert(visit, expert)) continue;
+                    int64_t base;
+                    const int64_t rows = ExpertRows(expert, base);
+                    if (rows <= 0) continue;
+                    if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
+                        const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
+                        AtomicAdd(WaveChunkSlot(expert),
+                                  static_cast<int32_t>(plan.SelectChunkTiles(prefix, worldSize_, expertPerRank_, expert,
+                                                                             params_.tilingData->dispatchRanksPerNode)));
+                    }
+                    ++nonempty;
+                }
+            }
+            // PublishDy (AIV_BW_GATHER) on AIV0 only
+            {
+                MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_GATHER);
+                auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+                Bf16Route::PublishDispatchInput(params_.aGmAddr, params_.peermemInfo.sourceTokens,
+                                                params_.workspaceInfo.expandedRowIdx, params_.peermemInfo.routeIndices,
+                                                m_, k_, topK_, blockIdx_, blockNum_, scratch);
+            }
+            Aiv0Barrier(1U);
+            Aiv0CrossRankSync(2U);
+            // RestoreTokenPerExpert on AIV0 only
+            {
+                MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_RESTORE_TABLE);
+                int32_t perRank = static_cast<int32_t>(perRankStridesInTokenPerExpert_);
+                LocalTensor<int32_t> tmpBuffer = StageUb(perRank * sizeof(int32_t)).template ReinterpretCast<int32_t>();
+                for (int32_t sourceRank = static_cast<int32_t>(blockIdx_);
+                     sourceRank < static_cast<int32_t>(worldSize_); sourceRank += static_cast<int32_t>(blockNum_)) {
+                    DataCopy(tmpBuffer, savedTokenPerExpert_[sourceRank * perRank], perRank);
+                    SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    DataCopy(tokenPerExpertWin_[sourceRank * perRank], tmpBuffer, perRank);
+                    SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                }
+            }
+            Aiv0Barrier(3U);
+            // Replica W2 prefetch on AIV0 only (no AIV1 contention, no Fence stall!)
+            if (restoreReplicas && params_.tilingData->restoreReplicasInKernel != 0U && gradients_.map != nullptr) {
+                MegaMoeBackwardRestore::RestoreReplicas(
+                    gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                    gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                    params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady,
+                    isSaveNone, reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
+                    isSaveNone ? MegaMoeBackwardRestore::RestoreStage::kBoth
+                               : MegaMoeBackwardRestore::RestoreStage::kW2Only,
+                    0);
+                Aiv0Barrier(4U);
+            }
+            // Full dO Dispatch on AIV0 only
+            DispatchAllExpertsBackward();
         }
     }
     __aicore__ inline void DispatchAllExpertsBackward()
