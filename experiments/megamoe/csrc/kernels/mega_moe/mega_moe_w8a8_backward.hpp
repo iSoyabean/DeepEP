@@ -84,9 +84,10 @@ private:
     bool firstReplicaRelease_[2]{};
 #endif
 
-    __aicore__ inline uint64_t DgradPlane(uint32_t expert, uint32_t plane, uint64_t execution) const
+    __aicore__ inline uint64_t DgradExpert(uint32_t expert, uint32_t plane, uint64_t execution, uint64_t stride) const
     {
-        return a.homeWeights[plane] && expert < a.experts / 2 ? a.homeWeights[plane] : execution;
+        if (a.homeWeights[plane] && expert < a.experts / 2) return a.homeWeights[plane] + expert * stride;
+        return execution + (expert - a.dgradSlotBase) * stride;
     }
 
     __aicore__ inline GM_ADDR GradientOutput(uint32_t expert, uint32_t matrix) const

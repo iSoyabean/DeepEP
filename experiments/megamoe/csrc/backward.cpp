@@ -312,10 +312,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     check(offsets, {e + 1}, torch::kInt32, "expert offsets");
 
     TORCH_CHECK(weight_pairs.size() == (recompute ? 6 : 4), "Wrong weight directions for W8A8 backward");
-    check(weight_pairs[0], {e, h, 2 * f}, fp8, "W1 dgrad");
-    check(weight_pairs[1], {e, h, f / 32, 2}, e8m0, "W1 dgrad scales");
-    check(weight_pairs[2], {e, f, h}, fp8, "W2 dgrad");
-    check(weight_pairs[3], {e, f, h / 64, 2}, e8m0, "W2 dgrad scales");
+    const int64_t home = balance_map ? e / 2 : e;
+    const int64_t dgradSlots = weight_pairs[0].size(0);
+    TORCH_CHECK(dgradSlots == e || (balance_map && !recompute && home_weights.size() == 4 && dgradSlots == e - home),
+                "Compact replica dgrad planes require saved activations and direct home weights");
+    check(weight_pairs[0], {dgradSlots, h, 2 * f}, fp8, "W1 dgrad");
+    check(weight_pairs[1], {dgradSlots, h, f / 32, 2}, e8m0, "W1 dgrad scales");
+    check(weight_pairs[2], {dgradSlots, f, h}, fp8, "W2 dgrad");
+    check(weight_pairs[3], {dgradSlots, f, h / 64, 2}, e8m0, "W2 dgrad scales");
     if (recompute) {
         check(weight_pairs[4], {e, 2 * f, h}, fp8, "W1 recompute");
         check(weight_pairs[5], {e, 2 * f, h / 64, 2}, e8m0, "W1 recompute scales");
@@ -350,7 +354,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
     auto dx = torch::empty_like(dy);
     auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
-    const int64_t home = balance_map ? e / 2 : e;
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
     a.transposeWeightGrad = transpose_weight_grad;
@@ -359,6 +362,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         check(*admission, {MegaMoeBalance::kMaxWorld}, torch::kInt32, "rank admission");
         a.admission = inputAddress(*admission);
     }
+    a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(world_ == 8 && e == 2 * home && home > 0 && home <= 32 && h % 256 == 0 && f % 256 == 0,

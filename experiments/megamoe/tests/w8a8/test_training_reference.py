@@ -302,7 +302,8 @@ def test_autograd_shared_save_and_native_replay(
 def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     epochs = []
-    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])))
+    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])),
+                            _mx_publications={}, _udma_replica_cache=True)
     mapping = torch.zeros(1, dtype=torch.int32)
     q1 = (torch.zeros(1), torch.zeros(1))
     q2 = (torch.zeros(1), torch.zeros(1))
@@ -311,13 +312,15 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     q1[0].add_(1)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
     implementation._publish_mx(owner, q2, q1, mapping)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
-    q2[0].data = torch.ones_like(q2[0])
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    q2[0].data = q2[0].clone()
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    implementation._publish_mx(owner, (q1[0].clone(), q1[1]), q2, mapping, cacheable=True)
 
-    assert epochs == [1, 1, 2, 3, 0, 3, 4]
+    assert epochs == [1, 1, 2, 3, 0, 2, 3, 4, 5]
 
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
@@ -381,19 +384,27 @@ def test_resident_replica_storage_is_shared_across_directions_with_private_launc
     def planes(widths):
         return tuple((torch.empty((8, rows, cols)), torch.empty((8, rows, cols // 32))) for rows, cols in widths)
 
-    first = implementation._physical_weight_planes(
-        owner, mapping, *planes(((512, 768), (768, 256))), direct_home=True, cacheable=True
-    )
-    second = implementation._physical_weight_planes(
-        owner, mapping, *planes(((768, 512), (256, 768))), direct_home=True, cacheable=True
-    )
+    def execution(backward):
+        widths = ((768, 512), (256, 768)) if backward else ((512, 768), (768, 256))
+        return implementation._physical_weight_planes(owner, mapping, *planes(widths), direct_home=True,
+                                                      cacheable=True, backward=backward)
+
+    first, second = execution(False), execution(True)
     for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
-        assert (forward.data_ptr() == backward.data_ptr()) == resident
-        assert forward.shape != backward.shape
+        assert (forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()) == resident
+        if resident and mask == 31:
+            upper = forward[8:]
+            assert forward.numel() == 2 * backward.numel()
+            assert upper.data_ptr() == backward.data_ptr() + backward.numel() * backward.element_size()
+            upper.fill_(7)
+            backward.fill_(11)
+            assert torch.all(upper == 7)
     assert first[2][1] is not second[2][1]
     assert len(first[2]) == len(second[2]) == (3 if resident else 2)
     if resident:
-        assert first[2][2] is second[2][2]
+        assert first[2][2] is execution(False)[2][2]
+        assert second[2][2] is execution(True)[2][2]
+        assert (first[2][2].data_ptr() != second[2][2].data_ptr()) == (mask == 31)
         assert first[2][2].shape == (2, 8, 2, 8)
 
 

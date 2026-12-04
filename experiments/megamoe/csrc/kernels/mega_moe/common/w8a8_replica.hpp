@@ -13,6 +13,7 @@ using namespace AscendC;
 struct MxReplica {
     __gm__ int64_t* desc = nullptr;
     MegaMoeTrainTimerDevice* timer = nullptr;
+    uint32_t weightSlotBase = 0;
 
     __aicore__ inline void Bind(GM_ADDR descriptor) { desc = reinterpret_cast<__gm__ int64_t*>(descriptor); }
     __aicore__ inline __gm__ int32_t* Line(uint32_t matrix, uint32_t slot, uint32_t worker) const
@@ -212,8 +213,9 @@ struct MxReplica {
                 const uint32_t transferBytes = pushed ? 1024 : scratchBytes;
                 const auto src = pushed ? Inbox(windows[rank], m, slot - home, plane) : windows[expert / home] + base + desc[m ? kWeight2Offset : kWeight1Offset]
                                  + uint64_t(expert % home) * plane * 2;
-                const auto data = (m ? w2 : w1) + slot * plane;
-                const auto scale = (m ? s2 : s1) + slot * plane / 32;
+                const uint64_t offset = (slot - weightSlotBase) * plane;
+                const auto data = (m ? w2 : w1) + offset;
+                const auto scale = (m ? s2 : s1) + offset / 32;
                 const uint32_t end = rows < limitRow ? rows : limitRow;
                 uint32_t row = firstRow;
                 uint64_t epoch = 0, key = 0;

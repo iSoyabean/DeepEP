@@ -226,20 +226,24 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False):
+def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, backward=False):
     planes = q1[0], q2[0], q1[1], q2[1]
     epoch = 0
     if cacheable and all(not plane.is_inference() for plane in planes):
-        previous, references, versions = getattr(owner, "_mx_publication", (0, (), ()))
+        backward = backward and owner._udma_replica_cache
+        publications = owner._mx_publications
         current = tuple((plane._version, plane.data_ptr()) for plane in planes)
+        epoch, references, versions = publications.get(backward, (0, (), ()))
         if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
-            previous += 1
-            owner._mx_publication = previous, tuple(ref(plane) for plane in planes), current
-        epoch = previous
+            # The owner window holds the last published layout. A switch must rewrite it,
+            # while a receiver can retain a prior copy of the exact same snapshot.
+            epoch = 1 + max((entry[0] for entry in publications.values()), default=0)
+            publications[backward] = epoch, tuple(ref(plane) for plane in planes), current
     owner._balance.publish_mx(*planes, mapping, admission, epoch)
 
 
-def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False):
+def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False,
+                            backward=False):
     balance = owner._balance
     home = q1[0].shape[0]
     ready = mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
@@ -258,14 +262,20 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
     if (cacheable and direct_home and not owner_push and owner.fuse_shared_and_redispatch
             and owner.gmm1_save_type == "mxfp8" and (not transport_mask or udma_cache)
             and all(length % 256 == 0 for length in q1[0].shape[1:])):
-        # Neither saved-MX forward nor direct-home backward retains these
-        # operands for a later kernel. Both directions have the same byte sizes.
+        # Home experts read the original tensors. Forward replicas use the upper half
+        # of each allocation; compact dgrad replicas use its otherwise idle lower half.
         if owner._mx_replica_scratch is None:
             scratch = tuple(value.new_empty((value.numel() * 2,)) for value in inputs)
-            tags = mapping.new_zeros((2, home, balance.aic_workers, 8), dtype=torch.int64)
-            owner._mx_replica_scratch = scratch, tags
-        scratch, tags = owner._mx_replica_scratch
-        planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
+            directions = 2 if udma_cache else 1
+            tags = mapping.new_zeros((directions, 2, home, balance.aic_workers, 8), dtype=torch.int64)
+            owner._mx_replica_scratch = scratch, tags.unbind(0)
+        scratch, by_direction = owner._mx_replica_scratch
+        compact_dgrad = backward and udma_cache
+        tags = by_direction[int(compact_dgrad)]
+        if compact_dgrad:
+            planes = tuple(storage[:value.numel()].view_as(value) for storage, value in zip(scratch, inputs))
+        else:
+            planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
     else:
         planes = tuple(value.new_empty(shape) for value, shape in zip(inputs, shapes))
         if not direct_home:
@@ -276,14 +286,15 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
 
 
 def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
-                       cacheable=False, publish=True):
+                       cacheable=False, publish=True, backward=False):
     if placement is None or not placement.uses_physical:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     if not owner_push and publish:
-        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
+        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable, backward=backward)
     first, second, replica = _physical_weight_planes(
-        owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home, cacheable=cacheable
+        owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
+        cacheable=cacheable, backward=backward,
     )
     allocations.remember((*first, *second, *replica))
     placement.mapping.record_stream(torch.npu.current_stream())
@@ -568,7 +579,8 @@ class W8A8Function(torch.autograd.Function):
                 home_weights = weights if physical else ()
                 q1, q2, replica = _execution_weights(
                     owner, weights[:2], weights[2:], placement, ctx.allocations,
-                    direct_home=bool(home_weights), cacheable=w1 is None, publish=admission_stream is None
+                    direct_home=bool(home_weights), cacheable=w1 is None, publish=admission_stream is None,
+                    backward=True,
                 )
                 weights = (*q1, *q2)
                 shared = ()
@@ -602,7 +614,8 @@ class W8A8Function(torch.autograd.Function):
                 with torch.npu.stream(admission_stream):
                     signature = call_signature("W8A8 backward", ctx.sequence)
                     admission = owner._balance.rank_control(signature, False, True)
-                    _publish_mx(owner, home_weights[:2], home_weights[2:], placement.mapping, admission, cacheable=True)
+                    _publish_mx(owner, home_weights[:2], home_weights[2:], placement.mapping, admission,
+                                cacheable=True, backward=True)
                 caller.wait_stream(admission_stream)
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()

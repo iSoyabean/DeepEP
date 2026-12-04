@@ -407,8 +407,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, m);
     const uint64_t qa = (backward ? a.dzq : a.bq) + uint64_t(start) * k;
     const uint64_t sa = (backward ? a.sz : a.sb) + uint64_t(start) * (k / 32);
-    const uint64_t qb = (backward ? DgradPlane(e, 0, a.w1b) : a.w2) + uint64_t(e) * a.hidden * k;
-    const uint64_t sb = (backward ? DgradPlane(e, 1, a.s1b) : a.s2) + uint64_t(e) * a.hidden * (k / 32);
+    const uint64_t stride = uint64_t(a.hidden) * k;
+    const uint64_t qb = backward ? DgradExpert(e, 0, a.w1b, stride) : a.w2 + e * stride;
+    const uint64_t sb = backward ? DgradExpert(e, 1, a.s1b, stride / 32) : a.s2 + e * (stride / 32);
     Scheduler scheduler(Catlass::GemmCoord{m, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
     uint32_t sequence = 0;
     const uint32_t first = backward ? FirstDxDw2Job(e, true) : GetBlockIdx();
@@ -587,8 +588,9 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
         if (!m) continue;
-        const auto params = MakeParams(Addr(DqData(e)), Addr(DgradPlane(e, 2, a.w2b) + uint64_t(e) * a.ffn * a.hidden), Addr(DqScale(e)),
-                                       Addr(DgradPlane(e, 3, a.s2b) + uint64_t(e) * a.ffn * (a.hidden / 32)),
+        const uint64_t stride = uint64_t(a.ffn) * a.hidden;
+        const auto params = MakeParams(Addr(DqData(e)), Addr(DgradExpert(e, 2, a.w2b, stride)), Addr(DqScale(e)),
+                                       Addr(DgradExpert(e, 3, a.s2b, stride / 32)),
                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden);
         uint32_t sequence = 0;
         if (a.saveMode == kSaveMxFp8) {
@@ -1183,6 +1185,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
         for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
         replica_.Bind(Addr(a.replica));
+        replica_.weightSlotBase = a.dgradSlotBase;
         replica_.timer = timer_;
         const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
                                    UsesReplicaSchedule();
