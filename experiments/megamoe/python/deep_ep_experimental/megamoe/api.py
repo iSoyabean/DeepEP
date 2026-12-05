@@ -333,7 +333,7 @@ class SymmBuffer:
             backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
             capacity = forward_bytes + backward_bytes
             if flexbal:
-                if getattr(ext, "w8a8_balance_protocol", None) != 2:
+                if getattr(ext, "w8a8_balance_protocol", None) != 3:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
                 capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)

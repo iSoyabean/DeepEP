@@ -215,7 +215,8 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
-                             torch::Tensor mapping, c10::optional<torch::Tensor> admission, uint64_t publication_epoch)
+                             torch::Tensor mapping, c10::optional<torch::Tensor> admission, uint64_t publication_epoch,
+                             c10::optional<torch::Tensor> replica_ready)
 {
     CheckAlive();
     CheckMap(mapping);
@@ -233,6 +234,12 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
     auto cfg = config_;
     cfg.publicationEpoch = publication_epoch;
+    if (replica_ready) {
+        CheckReplicaReady(*replica_ready);
+        cfg.readyToClear = reinterpret_cast<uint64_t>(replica_ready->data_ptr());
+        cfg.readyLines = replica_ready->numel() / MegaMoeBalance::kReadyLineInts;
+        Record(*replica_ready);
+    }
     if (admission) {
         CheckTensor(*admission, 1, "rank admission");
         TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
@@ -246,16 +253,21 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
     Record(context_);
 }
 
+void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
+{
+    CheckTensor(ready, 4, "replica ready");
+    TORCH_CHECK(ready.device() == context_.device() && ready.scalar_type() == torch::kInt32 && ready.size(0) == 2 &&
+                    ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
+                    ready.size(3) == MegaMoeBalance::kReadyLineInts,
+                "replica ready must be int32 [2, physical_experts, aic_workers, 16]");
+}
+
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
                                                     c10::optional<torch::Tensor> replica_cache)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
-    CheckTensor(ready, 4, "replica ready");
-    TORCH_CHECK(ready.device() == context_.device() && ready.scalar_type() == torch::kInt32 && ready.size(0) == 2 &&
-                    ready.size(1) == config_.home + config_.replicas && ready.size(2) == platform_.aic &&
-                    ready.size(3) == MegaMoeBalance::kReadyLineInts,
-                "replica ready must be zero-initialized int32 [2, physical_experts, aic_workers, 16]");
+    CheckReplicaReady(ready);
     if (replica_cache) {
         CheckTensor(*replica_cache, 4, "resident replica cache");
         TORCH_CHECK(!owner_push && replica_cache->device() == context_.device() &&

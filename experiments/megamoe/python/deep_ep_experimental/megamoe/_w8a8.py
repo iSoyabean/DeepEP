@@ -226,7 +226,7 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, backward=False):
+def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, backward=False, replica_ready=None):
     planes = q1[0], q2[0], q1[1], q2[1]
     epoch = 0
     if cacheable and all(not plane.is_inference() for plane in planes):
@@ -239,14 +239,16 @@ def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, back
             # while a receiver can retain a prior copy of the exact same snapshot.
             epoch = 1 + max((entry[0] for entry in publications.values()), default=0)
             publications[backward] = epoch, tuple(ref(plane) for plane in planes), current
-    owner._balance.publish_mx(*planes, mapping, admission, epoch)
+    owner._balance.publish_mx(*planes, mapping, admission, epoch, replica_ready)
 
 
 def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_home=False, cacheable=False,
-                            backward=False):
+                            backward=False, defer_ready=False):
     balance = owner._balance
     home = q1[0].shape[0]
-    ready = mapping.new_zeros((2, 2 * home, balance.aic_workers, 16))
+    ready_shape = (2, 2 * home, balance.aic_workers, 16)
+    # The admitted publication initializes these lines before the consumer launches.
+    ready = mapping.new_empty(ready_shape) if defer_ready else mapping.new_zeros(ready_shape)
     inputs = (*q1, *q2)
     shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
     tags = None
@@ -294,7 +296,7 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
         _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable, backward=backward)
     first, second, replica = _physical_weight_planes(
         owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
-        cacheable=cacheable, backward=backward,
+        cacheable=cacheable, backward=backward, defer_ready=not publish,
     )
     allocations.remember((*first, *second, *replica))
     placement.mapping.record_stream(torch.npu.current_stream())
@@ -615,7 +617,7 @@ class W8A8Function(torch.autograd.Function):
                     signature = call_signature("W8A8 backward", ctx.sequence)
                     admission = owner._balance.rank_control(signature, False, True)
                     _publish_mx(owner, home_weights[:2], home_weights[2:], placement.mapping, admission,
-                                cacheable=True, backward=True)
+                                cacheable=True, backward=True, replica_ready=replica[1])
                 caller.wait_stream(admission_stream)
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
@@ -798,7 +800,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     buffer._prepare(bs, experts=2 * e)
                     pairs = home_planes if prepared is None else tuple(w.forward_pair for w in prepared)
                     execution = _physical_weight_planes(
-                        buffer, outputs[1], *pairs, direct_home=True, cacheable=prepared is not None
+                        buffer, outputs[1], *pairs, direct_home=True, cacheable=prepared is not None, defer_ready=True
                     )
         except Exception as failure:
             if buffer.flexbal:
@@ -826,7 +828,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     q1, q2 = pairs
                     # Publish only after admission. The MegaMoE wave then uses
                     # its routed input quantization for the shared projections.
-                    _publish_mx(buffer, q1, q2, mapping, workspace[-8:], cacheable=prepared is not None)
+                    _publish_mx(buffer, q1, q2, mapping, workspace[-8:],
+                                cacheable=prepared is not None, replica_ready=execution[2][1])
             if parallel:
                 caller.wait_stream(planner_stream)
                 placement.forward_execution = execution

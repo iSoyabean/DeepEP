@@ -80,6 +80,13 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         const auto barrier = [&]() __aicore__ {
             CrossRankBarrier(regions, layout.counterOffset, cfg.rank, cfg.world, lane, workers);
         };
+        if (cfg.readyToClear) {
+            auto* ready = reinterpret_cast<__gm__ int32_t*>(cfg.readyToClear);
+            // Each replica producer uses only the first word of its line.
+            for (uint32_t line = lane; line < cfg.readyLines; line += workers)
+                WriteGmByPassDCache(ready + line * kReadyLineInts, int32_t{0});
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
         // Every preceding local kernel has finished on this stream. This
         // collective also retires peer consumers before payload replacement.
         barrier();

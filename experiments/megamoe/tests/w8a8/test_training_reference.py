@@ -301,14 +301,19 @@ def test_autograd_shared_save_and_native_replay(
 
 def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
-    epochs = []
-    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=lambda *args: epochs.append(args[-1])),
+    epochs, ready_tables = [], []
+    def publish(*args):
+        epochs.append(args[-2])
+        ready_tables.append(args[-1])
+
+    owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=publish),
                             _mx_publications={}, _udma_replica_cache=True)
     mapping = torch.zeros(1, dtype=torch.int32)
     q1 = (torch.zeros(1), torch.zeros(1))
     q2 = (torch.zeros(1), torch.zeros(1))
 
-    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
+    ready = torch.zeros((2, 2, 1, 16), dtype=torch.int32)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True, replica_ready=ready)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     q1[0].add_(1)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
@@ -322,6 +327,7 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
 
     assert epochs == [1, 1, 2, 3, 0, 2, 3, 4, 5]
 
+    assert ready_tables[0] is ready and all(value is None for value in ready_tables[1:])
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")

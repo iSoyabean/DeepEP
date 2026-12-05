@@ -36,7 +36,7 @@ PYBIND11_MODULE(_C, module)
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("w8a8_balance_protocol") = 2;
+    module.attr("w8a8_balance_protocol") = 3;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
     using deepep::megamoe::bf16::BalancePlan;
@@ -54,7 +54,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
              py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt,
-             py::arg("publication_epoch") = 0)
+             py::arg("publication_epoch") = 0, py::arg("replica_ready") = c10::nullopt)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
              py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false,
              py::arg("replica_cache") = c10::nullopt)

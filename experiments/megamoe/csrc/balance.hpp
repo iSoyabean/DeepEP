@@ -28,7 +28,8 @@ public:
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
                    c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner);
     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
-                    c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0);
+                    c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0,
+                    c10::optional<torch::Tensor> replica_ready = c10::nullopt);
     torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false,
                                           c10::optional<torch::Tensor> replica_cache = c10::nullopt);
     void close();
@@ -40,6 +41,7 @@ private:
     void CheckAlive() const;
     void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const;
     void CheckMap(const torch::Tensor& mapping) const;
+    void CheckReplicaReady(const torch::Tensor& ready) const;
     void Record(const torch::Tensor& tensor) const;
 
     uintptr_t address_;

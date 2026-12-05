@@ -98,6 +98,8 @@ struct KernelConfig {
     uint32_t rank, world, hidden, ffn, home, replicas;
     uint64_t admission{};
     uint64_t publicationEpoch{};
+    uint64_t readyToClear{};
+    uint32_t readyLines{};
 };
 
 }  // namespace MegaMoeBalance
