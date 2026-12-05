@@ -22,7 +22,7 @@ PYBIND11_MODULE(_C, module)
         return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
     });
 #endif
-    module.attr("api_protocol") = 12;
+    module.attr("api_protocol") = 13;
     module.attr("quantized_enabled") = true;
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;

@@ -246,6 +246,7 @@ private:
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,
                                         uint32_t width);
     __aicore__ inline void PublishDy();
+    __aicore__ inline __gm__ int32_t* SharedDyReady(uint32_t group) const;
     static constexpr uint32_t kReplayBatchRows = 32;
     template <bool WaitForCompletion = true>
     __aicore__ inline void FetchRows(LocalTensor<int32_t> records, uint32_t count, uint64_t peerOffset, uint64_t dst,
@@ -461,6 +462,13 @@ __aicore__ inline void FusedTrain::LoadBFMatrix(LocalTensor<bfloat16_t> dst, uin
     SyncFunc<HardEvent::MTE2_V>();
 }
 
+__aicore__ inline __gm__ int32_t* FusedTrain::SharedDyReady(uint32_t group) const
+{
+    const uint32_t groups = a.shared.m / MegaMoeImpl::kMxSharedBackwardRows;
+    return reinterpret_cast<__gm__ int32_t*>(a.shared.waveFlags) +
+           (2 * groups + group) * MegaMoeImpl::INT_CACHELINE;
+}
+
 __aicore__ inline void FusedTrain::PublishDy()
 {
     if (!a.dispatchBf16) {
@@ -470,6 +478,15 @@ __aicore__ inline void FusedTrain::PublishDy()
                                                 a.hidden, VCore(), VCores());
         };
         publish(a.x, peer.xq);
+        if (a.shared.useRoutedQuantizedInput) {
+            constexpr uint32_t groupRows = MegaMoeImpl::kMxSharedBackwardRows;
+            // The host admits whole-row producer intervals in this path.
+            const uint32_t rows = a.shared.m / VCores();
+            const uint32_t begin = VCore() * rows, end = begin + rows;
+            DataSyncBarrier<MemDsbT::DDR>();
+            for (uint32_t g = begin / groupRows; g <= (end - 1) / groupRows; ++g)
+                AscendC::AtomicAdd(SharedDyReady(g), 1);
+        }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX);
         return;
     }

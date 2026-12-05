@@ -17,7 +17,7 @@ struct SharedBF16Args {
     uint64_t dy, dh, dz, dxGate, dxUp, dw1, dw2;
     uint32_t m, h, f, recompute;
     float limit;
-    uint32_t useRoutedQuantizedX;
+    uint32_t useRoutedQuantizedInput;
     uint32_t quantizeBackwardTokens;
     SharedMXPair mxX, mxW1, mxW2, mxActivation;
     SharedMXPair mxDy, mxW1T, mxW2T, mxXToken, mxDyToken;

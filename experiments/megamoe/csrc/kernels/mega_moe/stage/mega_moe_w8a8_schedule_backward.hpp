@@ -1071,9 +1071,17 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
                                    Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
     const uint32_t cols = (s.f + 255) / 256;
     const uint32_t total = ((s.m + 255) / 256) * cols;
+    uint32_t readyGroup = UINT32_MAX;
     for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
         const uint32_t row = job / cols;
         const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
+        if (s.useRoutedQuantizedInput && row != readyGroup) {
+            const uint32_t producerRows = s.m / VCores();
+            const uint32_t first = row * 256 / producerRows;
+            const uint32_t last = (row * 256 + rows - 1) / producerRows;
+            MegaMoeImpl::WaitUntilGmFlagAtLeast(SharedDyReady(row), last - first + 1);
+            readyGroup = row;
+        }
         MegaMoeTrainTimerPassiveScope actual(timer_, MegaMoeTrainTimer::AIC_BW_DHP, 0, row * 256,
                                             rows, job % cols, 256, 256, 0, 0, 0x4120);
         gemm.Run(params, job, row, job % cols);
@@ -1181,6 +1189,10 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients()
 
 __aicore__ inline void FusedTrain::BackwardPipeline()
 {
+    if (a.shared.useRoutedQuantizedInput) {
+        const auto data = reinterpret_cast<uint64_t>(Peer(a.rank, peer.xq));
+        a.shared.mxDy = {data, data + uint64_t(a.maxTokens) * a.hidden};
+    }
     if (a.balanceMap) {
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
         for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
@@ -1211,7 +1223,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
         const uint32_t counterRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
                                                        : MegaMoeImpl::kBf16SharedDownRows;
-        const uint64_t sharedCounters = shared ? 2ULL * ((a.shared.m + counterRows - 1) / counterRows) : 0;
+        const uint64_t sharedCounters = shared
+            ? (a.shared.useRoutedQuantizedInput ? 3ULL : 2ULL) * ((a.shared.m + counterRows - 1) / counterRows)
+            : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.

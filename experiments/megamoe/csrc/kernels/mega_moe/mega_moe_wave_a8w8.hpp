@@ -1491,7 +1491,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair earlyX = shared_ && params_.tilingData->sharedGateUpPrepared ? shared_->mxX : SharedMXPair{};
-    const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedX ? shared_->mxX : SharedMXPair{};
+    const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
     if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX, earlyX);

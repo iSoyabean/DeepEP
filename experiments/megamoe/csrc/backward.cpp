@@ -391,8 +391,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto dw2 = torch::empty({home, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
     const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) &&
                                       !recompute && n % 64 == 0;
+    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && admission && !recompute_shared &&
+        n % MegaMoeImpl::kMxSharedBackwardRows == 0 && n % (2 * platform_.aic) == 0 &&
+        h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
     // The W8A8 wave clears its shared counters with the routed pipeline below.
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant);
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant,
+                           allowRoutedQuantizedDy);
     a.shared = local.args;
     a.rank = rank_;
     a.world = world_;
@@ -508,9 +512,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const bool has_replay_flags = a.shared.w1 || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
-    const int64_t sharedGroupRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
-                                                      : MegaMoeImpl::kBf16SharedDownRows;
-    const int64_t sharedCounters = a.shared.w1 ? 2 * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
+    const bool routedSharedDy = a.shared.useRoutedQuantizedInput;
+    const int64_t sharedGroupRows = a.shared.mxDy.data || routedSharedDy ? MegaMoeImpl::kMxSharedBackwardRows
+                                                                         : MegaMoeImpl::kBf16SharedDownRows;
+    const int64_t sharedCounters =
+        a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
     a.pipeline = scratch({(flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE}, torch::kInt32);
     if (sharedCounters) a.shared.waveFlags = a.pipeline + flags * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
     auto timer = capture_timer
