@@ -4,7 +4,7 @@
 
 __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output,
                                                    uint64_t outputScale, uint32_t width, uint32_t worker,
-                                                   uint32_t workers, uint32_t expert, bool gradient)
+                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
 {
     if (!workers || worker >= workers) return;
     constexpr uint32_t tileRows = 128, tileColumns = 128;
@@ -25,8 +25,18 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
         const uint64_t gradientScale = gradient ? DqScale(e) : 0;
         const uint32_t bands = (width + 127) / 128;
         const uint32_t firstRow = gradient ? 0 : Begin(e);
+        uint32_t readyGroup = UINT32_MAX;
         for (uint32_t task = worker; task < bands * ((pad + tileRows - 1) / tileRows); task += workers) {
             const uint32_t feature = (task % bands) * 128, token = (task / bands) * tileRows;
+            const uint32_t group = token / 256;
+            if (waitReplay && readyGroup != group) {
+                const uint32_t remaining = rows - group * 256;
+                WaitReplayRows(e, group, remaining < 256 ? remaining : 256);
+                readyGroup = group;
+            }
+            MegaMoeTrainTimerPassiveScope timer(waitReplay && task == worker ? timer_ : nullptr,
+                                                MegaMoeTrainTimer::AIV_BW_DISPATCH, e, token, 128, feature,
+                                                128, 128, 0, 0, 0x2053);
             const uint32_t depth = pad - token < tileRows ? pad - token : tileRows;
             const uint32_t columns = width - feature < 128 ? width - feature : 128;
             const uint32_t valid = rows - token < depth ? rows - token : depth;

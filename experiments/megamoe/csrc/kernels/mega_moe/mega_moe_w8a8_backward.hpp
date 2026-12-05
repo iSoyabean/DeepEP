@@ -164,6 +164,13 @@ private:
 
     __aicore__ inline void RankFence(uint32_t phase);
     __aicore__ inline void SourceFenceForSharedReplay();
+    __aicore__ inline bool PeerwiseSourceReady() const;
+    __aicore__ inline void WaitReplaySource(uint32_t rank);
+    __aicore__ inline bool UsesReplayRowReady(uint32_t expert) const;
+    __aicore__ inline uint64_t ReplayRowsReadyAddress(uint32_t expert, uint32_t group) const;
+    __aicore__ inline void PublishReplayRows(uint32_t expert, uint32_t first, uint32_t count);
+    __aicore__ inline void WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count);
+    uint32_t sourceReady_[4]{};
     __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes, bool cacheData = false);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
     __aicore__ inline void LoadBF(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t count);
@@ -178,7 +185,7 @@ private:
     struct ReplayWindow {
         uint32_t source = UINT32_MAX;
         uint32_t first = 0, end = 0, deferredDxChecks = 0;
-        bool pending = false, more = false;
+        bool pending = false, more = false, started = false;
     };
     template <bool Prefetch = false>
     __aicore__ inline void ReplaySourceRows(uint32_t worker, uint32_t workers, uint32_t expert, bool wideRemote = false,
@@ -207,7 +214,7 @@ private:
                                        uint32_t workers, uint32_t rows = 0xffffffffU);
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
-                                           uint32_t expert = 0xffffffffU, bool gradient = false);
+                                           uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false);
     __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
@@ -387,13 +394,14 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
         const uint32_t rank = records.GetValue(first * a.mapStride);
         uint32_t end = first + 1;
         while (end < count && uint32_t(records.GetValue(end * a.mapStride)) == rank) ++end;
+        WaitReplaySource(rank);
         auto sourceRow = [&](uint32_t row)
                              __aicore__ -> uint32_t { return records.GetValue((first + row) * a.mapStride + 1); };
 #ifdef DEEPEP_MEGAMOE_UDMA
         if ((a.udmaStages & stage) && rank != a.rank) {
             RetireDxPut();
-            LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 8 * 64};
-            MegaMoeUrma::GetIndexedRows<8, WaitForCompletion>(
+            LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 16 * 64};
+            MegaMoeUrma::GetIndexedRows<16, WaitForCompletion>(
                 Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset), end - first, rowBytes, rank,
                 VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
         } else
@@ -475,6 +483,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 } else if (initial && initial->source == source && initial->first == first) {
                     first = initial->end;
                 }
+                if (first < end) WaitReplaySource(source);
                 // The owner already established one peer for [first,end). Keep that
                 // peer's data and scale on one QP, with one local completion per window.
                 constexpr uint32_t maxRows = 128;
@@ -514,6 +523,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                             ++initial->deferredDxChecks;
                         return;
                     }
+                    PublishReplayRows(expert, row, count);
                     if (sendExpert && *sendExpert < expert && OwnsDxCombine())
                         SendNextDxRowGroup(*sendExpert, *sendSeq, false);
                 }
@@ -530,6 +540,10 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                     else
                         SendNextDxRowGroup(*sendExpert, *sendSeq, false);
                 }
+            }
+            if (UsesReplayRowReady(expert)) {
+                SyncFunc<HardEvent::MTE3_S>();
+                PublishReplayRows(expert, first, end - first);
             }
             if (a.dispatchBf16 && a.saveMode == kSaveNone) {
                 SyncFunc<HardEvent::MTE3_MTE2>();

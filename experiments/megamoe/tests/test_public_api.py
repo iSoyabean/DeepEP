@@ -47,6 +47,37 @@ def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
         buffer.destroy()
 
 
+@pytest.mark.parametrize(
+    "world, udma, stage_override, expected_mask",
+    [
+        (32, True, None, 12),
+        (64, True, None, 12),
+        (64, False, None, 0),
+        (64, True, "udma", 13),
+    ],
+)
+def test_w8a8_training_transport_default(backend, world, udma, stage_override, expected_mask):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_default_udma_stages = 12
+    if udma:
+        backend.ext.training_udma_qps = Mock(return_value=32)
+
+    buffer = api.SymmBuffer(
+        backend.buffer.group, world * 8, 17, 8, 7168, 2560, mma_type="fp8xfp8", need_grad=True,
+        forward_dispatch=stage_override, save_dispatched_x=False,
+    )
+    try:
+        assert buffer._udma_stages == expected_mask
+    finally:
+        buffer.destroy()
+
+
 def test_output_and_stats_aliases_rejected_before_launch(backend):
     b = backend.buffer
     y = Tensor(np.zeros((17, 1024)), "bfloat16")

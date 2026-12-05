@@ -1,6 +1,6 @@
 # P1 W8A8 EP64 跑分与打点
 
-用 8 台 Ascend 950、每台 8 张卡。脚本固定 P1 均衡输入，每卡 `M4096/H7168/F2560/TopK8`，8 个路由专家加 1 个共享专家，前反向融合共享专家，权重用 2D MXFP8，反向由算子重传 X。默认 mask 16，反向 dX Combine 用 UDMA，其余四段用 MTE。
+用 8 台 Ascend 950、每台 8 张卡。脚本固定 P1（1T）均衡输入，每卡 `M4096/H7168/F2560/TopK8`，8 个路由专家加 1 个共享专家，前反向融合共享专家，权重用 2D MXFP8，反向由算子重传 X。脚本沿用 wheel 的默认通信配置。当前 W8A8 训练默认 mask 12，反向 X 重传和 dY Dispatch 用 UDMA，其余三段用 MTE。可用 `P1_UDMA_MASK` 显式覆盖。
 
 ## 1. 在节点 0 放好已编译的 wheel
 
@@ -17,7 +17,7 @@ export MASTER_ADDR="节点0的通信IPv4"
 PERF_WHEEL="/绝对路径/性能版/ascend_deepep-版本.whl"
 TIMER_WHEEL="/绝对路径/打点版/ascend_deepep-版本.whl"
 
-export MASTER_PORT=29571 P1_RUN_ID=p1-w8a8-ep64-01 P1_UDMA_MASK=16
+export MASTER_PORT=29571 P1_RUN_ID=p1-w8a8-ep64-01
 (
   set -euo pipefail
   test -f "$DEEPEP_REPO/experiments/megamoe/scripts/run_p1_ep64.sh"
@@ -42,8 +42,8 @@ export MASTER_PORT=29571 P1_RUN_ID=p1-w8a8-ep64-01 P1_UDMA_MASK=16
     )
   fi
   (cd "$wheels" && sha256sum -c SHA256SUMS)
-  printf 'export DEEPEP_REPO=%q\nexport P1_SHARED_DIR=%q\nexport MASTER_ADDR=%q\nexport MASTER_PORT=%q\nexport P1_RUN_ID=%q\nexport P1_UDMA_MASK=%q\n' \
-    "$DEEPEP_REPO" "$P1_SHARED_DIR" "$MASTER_ADDR" "$MASTER_PORT" "$P1_RUN_ID" "$P1_UDMA_MASK" \
+  printf 'export DEEPEP_REPO=%q\nexport P1_SHARED_DIR=%q\nexport MASTER_ADDR=%q\nexport MASTER_PORT=%q\nexport P1_RUN_ID=%q\n' \
+    "$DEEPEP_REPO" "$P1_SHARED_DIR" "$MASTER_ADDR" "$MASTER_PORT" "$P1_RUN_ID" \
     > "$P1_SHARED_DIR/ep64.env"
 )
 ```
@@ -85,6 +85,6 @@ bash "$DEEPEP_REPO/experiments/megamoe/scripts/run_p1_ep64.sh" run "$NODE_RANK" 
 cat "$P1_SHARED_DIR/runs/$P1_RUN_ID/summary.json"
 ```
 
-- `summary.json` 给正式前反向和配对的 kernel、完整 Event P50 与 MFU。计时关 Timer，每轮取 64 卡最慢值。
+- `summary.json` 记录实际使用的通信 mask，以及前反向和配对的 kernel、完整 Event P50 与 MFU。计时关 Timer，每轮取 64 卡最慢值。
 - `perfetto/all_rank_forward_trace.json` 和 `perfetto/all_rank_backward_trace.json` 是默认 rank 0–7 的 Perfetto 图。最慢 rank 的图在 `perfetto-slowest/`，64 卡原始打点在 `capture/timer/`。合并图各 rank 用自己的相对时间起点。
 - `node-0/` 到 `node-7/` 下的 `kernel.log`、`event.log`、`capture.log` 是各节点启动日志。打点只采一对前反向，用于看流水和核对输出，正式 P50 取自性能版。

@@ -1,6 +1,6 @@
 # MegaMoE 整网训练接入配置
 
-整网训练使用 `xixing-321/DeepEP` 的 `train-w8a8@7e97bc9`。**编进 UDMA，测试启动对齐和设备打点设为 OFF，W8A8 B7 调优项用常规值。** 同一训练作业的所有节点使用同一个 wheel。
+整网训练使用 `xixing-321/DeepEP` 的 `train-w8a8`。**编进 UDMA，测试启动对齐和设备打点设为 OFF，W8A8 B7 调优项用常规值。** 同一训练作业的所有节点使用同一个 wheel。
 
 ## 1. 构建正式 wheel
 
@@ -9,8 +9,7 @@
 ```bash
 git clone --branch train-w8a8 https://github.com/xixing-321/DeepEP.git
 cd DeepEP
-git checkout --detach 7e97bc9
-git rev-parse HEAD
+git rev-parse HEAD  # 记录本次构建的提交
 source /path/to/cann/set_env.sh
 
 env \
@@ -62,7 +61,7 @@ assert all(value == (2 if name in ('DATA_STAGES', 'SCALE_K_BLOCKS') else 0)
            for name, value in build['w8a8_tuning'].items())
 assert hasattr(C, 'training_udma_qps')
 assert not hasattr(C, '_set_bench_launch_barrier') and not C.timer_enabled
-assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 16)
+assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 12)
 assert info['shmem']['revision'] == '89b76a211a5229c55f14b86c3f90499c56d98885'
 assert build['catlass'] == '2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1'
 
@@ -80,7 +79,7 @@ PY
 | 训练类型 | 默认 mask | 前向 Dispatch X | 前向 Combine Y | 反向重传 X | 反向 Dispatch dY | 反向 Combine dX |
 |---|---:|---|---|---|---|---|
 | BF16 | 19 | UDMA | UDMA | MTE | MTE | UDMA |
-| W8A8 | 16 | MTE | MTE | MTE | MTE | UDMA |
+| W8A8 | 12 | MTE | MTE | UDMA | UDMA | MTE |
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
 
@@ -99,4 +98,4 @@ PY
 - 每机 8 个 EP rank 且按节点连续编号时，传 `ranks_per_node=8`。其他分组布局用 `0`。
 - W8A8 路由权重用 `prepare_w8a8_weights(w1, w2, weight_quant="2d")` 准备，通过 `prepared_weights=` 传给算子。框架可在同一权重版本内复用量化结果，参数更新后重新准备。
 
-构建与运行依据见 [固定版本的 MegaMoE README](https://github.com/xixing-321/DeepEP/blob/7e97bc9b1fd6067b41d036297f2badc3dbf91fcd/experiments/megamoe/README.md) 和 [依赖锁](https://github.com/xixing-321/DeepEP/blob/7e97bc9b1fd6067b41d036297f2badc3dbf91fcd/dependencies.lock.json)。
+构建与运行依据见 [MegaMoE README](../../experiments/megamoe/README.md) 和 [依赖锁](../../dependencies.lock.json)。

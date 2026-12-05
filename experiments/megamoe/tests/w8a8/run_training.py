@@ -397,7 +397,11 @@ def main():
                 result["counts"] = counts
             return result
 
-        report = {"rank": rank, "symmetric_window_bytes": op._runtime.native.capacity}
+        report = {
+            "rank": rank,
+            "symmetric_window_bytes": op._runtime.native.capacity,
+            "udma_stages": op._udma_stages,
+        }
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq

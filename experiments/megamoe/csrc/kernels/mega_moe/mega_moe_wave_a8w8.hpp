@@ -666,6 +666,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             haveRange = true;
         }
         if (trainingTimer_) trainingTimer_->SetWave(sentWaves);
+        constexpr uint32_t maxNonblockingGroups = 2;
+        uint32_t groups = 0;
         while (!IsSameExpertTokenPosition(sent, pending.end)) {
             const uint32_t e = sent.expertIdx;
             const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
@@ -705,6 +707,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 ++sent.expertIdx;
                 sent.tokenIndexInExpert = 0;
             }
+            if (!blocking && ++groups == maxNonblockingGroups && !IsSameExpertTokenPosition(sent, pending.end)) {
+                return false;
+            }
         }
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
@@ -716,9 +721,35 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
     while (produced.expertIdx < moeExpertPerRank_) {
         if (slots && producedWaves - sentWaves >= slots) send(true);
-        DispatchNextWave(produced, producedWaves++);
-        while (sentWaves < producedWaves && send(false)) {
+        if (slots && producedWaves >= slots) {
+            auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+            const auto expected = (producedWaves / slots) * gmmExecutionConfig_.blockJob.totalJobs;
+            WaitUntilGmFlagAtLeast(released + (producedWaves % slots) * INT_CACHELINE, int32_t(expected));
         }
+        const auto range = PlanWave(produced);
+        BindWaveScratch(producedWaves, produced.globalTokenIndex);
+        // Retain the full-Wave peer and owner mapping while advancing each
+        // owner's part in bounded turns. Shorter Dispatch turns balance the
+        // two-group Combine limit without moving more work to the drain.
+        constexpr uint32_t dispatchRows = 16;
+        bool more;
+        for (uint32_t offset = 0;; offset += dispatchRows) {
+            if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            {
+                MegaMoeTrainTimerPassiveScope dispatchTimer(
+                    trainingTimer_, MegaMoeTrainTimer::AIV_DISPATCH, range.begin.expertIdx,
+                    range.begin.tokenIndexInExpert, range.end.globalTokenIndex - range.begin.globalTokenIndex);
+                more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
+                                          CombineQuantMode == COMBINE_NO_QUANT>(
+                    tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
+                    g_winRankAddr_, tokenDispatchScratch_, range, offset, dispatchRows);
+            }
+            if (!more) break;
+            if (sentWaves < producedWaves) send(false);
+        }
+        produced = range.end;
+        ++producedWaves;
+        if (sentWaves < producedWaves) send(false);
     }
     while (sentWaves < producedWaves) send(true);
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
