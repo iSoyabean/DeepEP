@@ -1,0 +1,572 @@
+diff --git a/include/host/shmem_host_def.h b/include/host/shmem_host_def.h
+index f0e2170..dab27c0 100644
+--- a/include/host/shmem_host_def.h
++++ b/include/host/shmem_host_def.h
+@@ -191,11 +191,16 @@ typedef enum : uint32_t {
+  *   unspecified: disable timeout checks before the first successful init, or inherit the frozen value afterwards.
+  *   Explicit values must be at most ACLSHMEM_SYNC_TIMEOUT_MAX_US and match any frozen value.
+  *   This setting does not cover RoCE synchronization timeout reporting or change RoCE backend timeouts.
+- * - uint32_t reserved[14]: reserved for future extensions; all entries must be zero.
++ * - aclshmem_config_state_t udma_port_weighted_qps: for this instance, distribute dense direct
++ *   UDMA QPs across eligible CLOS endpoints according to their port counts. DEFAULT and DISABLED
++ *   retain the existing route policy. All ranks must use the same setting.
++ * - uint32_t reserved[13]: reserved for future extensions; all entries must be zero.
+  */
++#define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
+ typedef struct aclshmem_runtime_config {
+     aclshmem_config_state_t udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
+-    uint32_t reserved[14] = {};
++    aclshmem_config_state_t udma_port_weighted_qps = ACLSHMEM_CONFIG_DEFAULT;
++    uint32_t reserved[13] = {};
+     uint32_t sync_timeout_us = 0;
+ } aclshmem_runtime_config_t;
+ #define shmem_runtime_config_t aclshmem_runtime_config_t
+diff --git a/src/host/init/shmem_init.cpp b/src/host/init/shmem_init.cpp
+index 0694a41..601e085 100644
+--- a/src/host/init/shmem_init.cpp
++++ b/src/host/init/shmem_init.cpp
+@@ -14,6 +14,7 @@
+ #include <iostream>
+ #include <sstream>
+ #include <functional>
++#include <iterator>
+ #include <algorithm>
+ #include <limits>
+ #include <memory>
+@@ -215,7 +216,11 @@ static int32_t decode_runtime_config(const aclshmemx_init_attr_t* attributes, ac
+                 << static_cast<uint32_t>(config.udma_shared_jetty));
+             return ACLSHMEM_INVALID_PARAM;
+         }
+-        if (!std::all_of(config.reserved, config.reserved + 14, [](uint32_t value) { return value == 0; })) {
++        if (static_cast<uint32_t>(config.udma_port_weighted_qps) > static_cast<uint32_t>(ACLSHMEM_CONFIG_ENABLED)) {
++            SHM_LOG_ERROR("runtime_config.udma_port_weighted_qps has an invalid tri-state value");
++            return ACLSHMEM_INVALID_PARAM;
++        }
++        if (!std::all_of(std::begin(config.reserved), std::end(config.reserved), [](uint32_t value) { return value == 0; })) {
+             SHM_LOG_ERROR("runtime_config.reserved must be all zero for unknown slots.");
+             return ACLSHMEM_INVALID_PARAM;
+         }
+@@ -1405,6 +1410,8 @@ static int32_t aclshmemi_init_attr_impl(
+     // still-unpublished process default.
+     shm::transport::UdmaQpConfig udma_qp_config_for_entity = g_udma_qp_config;
+     udma_qp_config_for_entity.sharedJettyEnabled = shared_jetty_effective;
++    udma_qp_config_for_entity.portWeightedQps =
++        runtime_config_request.udma_port_weighted_qps == ACLSHMEM_CONFIG_ENABLED;
+     ACLSHMEM_CHECK_RET(init_manager->bind_aclshmem_entity(
+         attributes, &g_state, &g_boot_handle, std::move(user_buffer_heap_input), udma_qp_config_for_entity,
+         g_rdma_qp_config.qpNum, g_sdma_qp_config.qpNum, sync_timeout_effective));
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+index b6ce0ad..c5e9886 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -29,6 +29,7 @@
+ #include "device_udma_def.h"
+ #include "hcomm_entity_compat.h"
+ #include "hybm_mem_segment.h"
++#include "init/shmemi_user_buffer_heap.h"
+ #include "shmemi_host_common.h"
+ #include "../host_device/shmemi_host_device_constant.h"
+ #include "device_udma_transport_manager.h"
+@@ -416,6 +417,7 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+     shared_jetty_enabled_ = options.udmaQpConfig.sharedJettyEnabled;
+     net_layer_policy_ = options.udmaQpConfig.netLayerPolicy;
+     multi_link_enabled_ = options.udmaQpConfig.multiLinkEnabled;
++    port_weighted_qps_ = options.udmaQpConfig.portWeightedQps;
+     peer_routes_.clear();
+     endpoint_eid_aliases_.clear();
+     all_local_routes_.clear();
+@@ -1402,6 +1404,62 @@ Result UdmaTransportManager::GatherEndpointChunks(
+     return ACLSHMEM_SUCCESS;
+ }
+ 
++Result UdmaTransportManager::ValidatePortWeightedRoutes() const
++{
++    // The quota fixes the same QP indices at both ends. QP 0 is on the wide plane and the last QP
++    // is on the narrow plane, so checking these endpoint pairs and the quota covers every QP.
++    struct RoutePlan {
++        uint32_t narrow_qps;
++        uint32_t wide_local;
++        uint32_t wide_remote;
++        uint32_t narrow_local;
++        uint32_t narrow_remote;
++    };
++    std::vector<RoutePlan> outgoing(rank_count_);
++    for (const auto& [peer, route] : peer_routes_) {
++        if (route.port_weighted_narrow_qps != 0U) {
++            const auto& wide = route.qp_routes.front();
++            const auto& narrow = route.qp_routes.back();
++            outgoing[peer] = {route.port_weighted_narrow_qps, wide.local_eid_index, wide.remote_eid_index,
++                              narrow.local_eid_index, narrow.remote_eid_index};
++        }
++    }
++
++    // Limit peak buffer size for large process groups. Only the ranks in a block need to check
++    // their incoming plans, then all ranks agree on the result before creating any channels.
++    constexpr size_t max_exchange_bytes = 8U * 1024U * 1024U;
++    const size_t ranks = rank_count_;
++    if (ranks == 0 || ranks > ACLSHMEM_MAX_PES) {
++        return ACLSHMEM_INVALID_VALUE;
++    }
++    const size_t block = std::min(ranks, max_exchange_bytes / (ranks * sizeof(RoutePlan)));
++    std::vector<RoutePlan> gathered(ranks * block);
++    Result local_status = ACLSHMEM_SUCCESS;
++    for (size_t begin = 0; begin < ranks; begin += block) {
++        const size_t count = std::min(block, ranks - begin);
++        const auto ret = g_boot_handle.allgather(
++            outgoing.data() + begin, gathered.data(), static_cast<int>(count * sizeof(RoutePlan)), &g_boot_handle);
++        if (ret != ACLSHMEM_SUCCESS) {
++            return ret;
++        }
++        if (rank_id_ < begin || rank_id_ >= begin + count) {
++            continue;
++        }
++        for (size_t peer = 0; peer < ranks; ++peer) {
++            const auto& a = outgoing[peer];
++            const auto& b = gathered[peer * count + rank_id_ - begin];
++            if (a.narrow_qps != b.narrow_qps || (a.narrow_qps != 0U &&
++                (a.wide_local != b.wide_remote || a.wide_remote != b.wide_local ||
++                 a.narrow_local != b.narrow_remote || a.narrow_remote != b.narrow_local))) {
++                SHM_LOG_ERROR("Non-reciprocal port-weighted UDMA QP routes between ranks " << rank_id_ << " and " << peer);
++                local_status = ACLSHMEM_INVALID_VALUE;
++                break;
++            }
++        }
++    }
++    return aclshmemi_collective_status_gate(local_status, static_cast<int32_t>(ranks), &g_boot_handle);
++}
++
+ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& exchange) const
+ {
+     // Saturate instead of truncating so every rank rejects an unrepresentable count below.
+@@ -1412,19 +1470,28 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
+         uint32_t count;
+         uint32_t qps;
+         uint32_t sparse;
++        uint32_t port_weighted;
+     };
+-    const CountConfig local{local_endpoint_count, qp_num_, peer_qp_masks_.empty() ? 0U : 1U};
++    const CountConfig local{
++        local_endpoint_count, qp_num_, peer_qp_masks_.empty() ? 0U : 1U, port_weighted_qps_ ? 1U : 0U};
+     std::vector<CountConfig> configs(rank_count_);
+     auto ret = g_boot_handle.allgather(&local, configs.data(), sizeof(CountConfig), &g_boot_handle);
+     if (ret != ACLSHMEM_SUCCESS)
+         return ret;
+     for (uint32_t peer = 0; peer < rank_count_; ++peer) {
+-        if (configs[peer].qps != local.qps || configs[peer].sparse != local.sparse) {
++        if (configs[peer].qps != local.qps || configs[peer].sparse != local.sparse ||
++            configs[peer].port_weighted != local.port_weighted) {
+             SHM_LOG_ERROR("Ranks disagree on UDMA channel configuration");
+             return ACLSHMEM_INVALID_VALUE;
+         }
+         exchange.counts[peer] = configs[peer].count;
+     }
++    if (local.port_weighted && !local.sparse && !ACLSHMEM_UDMA_RELAY_ENABLED && local.qps > 1U) {
++        ret = ValidatePortWeightedRoutes();
++        if (ret != ACLSHMEM_SUCCESS) {
++            return ret;
++        }
++    }
+     if (local.sparse) {
+         // Initialization-only validation; no operator/Notify communication.
+         // EP512 requires 2 MiB. Check both the allocation and bootstrap byte counts.
+@@ -2062,9 +2129,11 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
+         return ACLSHMEM_INNER_ERROR;
+     }
+ 
++    const bool port_weighted_direct = port_weighted_qps_ && !ACLSHMEM_UDMA_RELAY_ENABLED &&
++                                      peer_qp_masks_.empty() && net_layer_policy_.empty();
+     TopoQuerier topo_querier(
+         root_info, topo_info, rank_id_, local_id_list, rank_idx_to_sync_endpoint, net_layer_policy_,
+-        multi_link_enabled_);
++        multi_link_enabled_, port_weighted_direct);
+ 
+     // Local outbound EID index toward each peer, later allgathered into the full N x N routing
+     // matrix the relay path consumes. INVALID_EID_INDEX marks self / unroutable slots.
+@@ -2088,6 +2157,7 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
+         // same plane, so the remote index is taken directly (no reverse-lookup allgather needed).
+         local_route_by_peer[peer] = static_cast<int32_t>(eid_routes.front().localEidIndex);
+         auto& peer_route_info = peer_routes_[peer];
++        peer_route_info.port_weighted_narrow_qps = eid_routes.front().portWeightedNarrowQps;
+         peer_route_info.default_route =
+             QpRoute{eid_routes.front().localEidIndex, eid_routes.front().remoteEidIndex, eid_routes.front().netType,
+                     eid_routes.front().netLayer,      eid_routes.front().netInstanceId,  eid_routes.front().planeId,
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
+index 9cd890a..e958e21 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.h
++++ b/src/host/transport/device_udma/device_udma_transport_manager.h
+@@ -158,6 +158,7 @@ private:
+     struct PeerRouteInfo {
+         QpRoute default_route{};
+         std::vector<QpRoute> qp_routes{};
++        uint32_t port_weighted_narrow_qps{0};
+     };
+     // Per-fill bookkeeping: jetty-key dedup, per-state peer groups (for the summary log), and the
+     // per-QP split defense table.
+@@ -173,6 +174,7 @@ private:
+     Result PrepareOpenDevice(uint32_t device_id, uint32_t rank_count);
+     // Allgather the local HCOMM endpoint descriptors into `exchange`.
+     Result ExchangeEndpointDescriptors(EndpointExchange& exchange) const;
++    Result ValidatePortWeightedRoutes() const;
+     // Locate dst_pe's exchanged endpoint descriptor matching remote_key, or nullptr if absent.
+     // Matching compares the whole key, mirroring the local-side map lookups.
+     const ExchangedEndpointDesc* FindRemoteEndpointDesc(
+@@ -288,6 +290,7 @@ private:
+     bool shared_jetty_enabled_{false};
+     std::map<uint32_t, uint32_t> net_layer_policy_{};
+     bool multi_link_enabled_{false};
++    bool port_weighted_qps_{false};
+     uint32_t user_id_{0};
+     uint32_t phy_id_{0};
+     hybm_role_type role_{hybm_role_type::HYBM_ROLE_PEER};
+diff --git a/src/host/transport/topo/topo_reader.cpp b/src/host/transport/topo/topo_reader.cpp
+index e125b87..4796a56 100644
+--- a/src/host/transport/topo/topo_reader.cpp
++++ b/src/host/transport/topo/topo_reader.cpp
+@@ -1012,7 +1012,8 @@ bool ResolveRouteByPortsAndPlane(
+     const std::vector<SyncEndpoint>& peerEndpoints, const std::string& localPort, const std::string& remotePort,
+     TopoFabric fabric, uint32_t& localEidIndex, EidData& localEidRaw, uint32_t& remoteEidIndex, std::string& planeId,
+     uint32_t netLayer = 0, std::string* netInstanceId = nullptr, uint32_t* resolvedNetLayer = nullptr,
+-    size_t* resolvedPortCount = nullptr)
++    size_t* resolvedPortCount = nullptr, const SyncEndpoint** selectedLocalEndpoint = nullptr,
++    const SyncEndpoint** selectedPeerEndpoint = nullptr)
+ {
+     const SyncEndpoint* bestLocalEndpoint = nullptr;
+     const SyncEndpoint* bestPeerEndpoint = nullptr;
+@@ -1066,6 +1067,12 @@ bool ResolveRouteByPortsAndPlane(
+     if (resolvedPortCount != nullptr) {
+         *resolvedPortCount = std::min(bestLocalEndpoint->ports.size(), bestPeerEndpoint->ports.size());
+     }
++    if (selectedLocalEndpoint != nullptr) {
++        *selectedLocalEndpoint = bestLocalEndpoint;
++    }
++    if (selectedPeerEndpoint != nullptr) {
++        *selectedPeerEndpoint = bestPeerEndpoint;
++    }
+     return true;
+ }
+ 
+@@ -1084,6 +1091,8 @@ struct ClosRouteCandidate {
+     uint32_t orderedEidFirst{};
+     uint32_t orderedEidSecond{};
+     size_t portCount{};
++    const SyncEndpoint* localEndpoint{};
++    const SyncEndpoint* remoteEndpoint{};
+ };
+ 
+ EidRoute MakeClosEidRoute(const ClosRouteCandidate& candidate)
+@@ -1116,10 +1125,12 @@ std::vector<ClosRouteCandidate> BuildClosRouteCandidates(
+                 std::string planeId;
+                 std::string netInstanceId;
+                 size_t resolvedPortCount = 0;
++                const SyncEndpoint* localEndpoint = nullptr;
++                const SyncEndpoint* remoteEndpoint = nullptr;
+                 if (!ResolveRouteByPortsAndPlane(
+                         topoInfo, rootInfo, myEndpoints, peerEndpoints, localPort, remotePort, TopoFabric::Clos,
+                         localEidIndex, localEidRaw, remoteEidIndex, planeId, myEdge.netLayer, &netInstanceId, nullptr,
+-                        &resolvedPortCount)) {
++                        &resolvedPortCount, &localEndpoint, &remoteEndpoint)) {
+                     continue;
+                 }
+                 ClosRouteCandidate candidate;
+@@ -1145,6 +1156,8 @@ std::vector<ClosRouteCandidate> BuildClosRouteCandidates(
+                     candidate.orderedEidSecond = localEidIndex;
+                 }
+                 candidate.portCount = resolvedPortCount;
++                candidate.localEndpoint = localEndpoint;
++                candidate.remoteEndpoint = remoteEndpoint;
+                 candidates.push_back(std::move(candidate));
+             }
+         }
+@@ -1222,6 +1235,56 @@ std::vector<ClosRouteCandidate> BuildClosRouteCandidates(
+     return candidates;
+ }
+ 
++bool IsDisjointPortGroup(const SyncEndpoint& first, const SyncEndpoint& second)
++{
++    return first.eidIndex != second.eidIndex &&
++           std::none_of(first.ports.begin(), first.ports.end(),
++                        [&](const EidPort& port) { return EndpointHasPort(second, port); });
++}
++
++uint32_t NarrowPlaneQpQuota(uint32_t routeCount, uint32_t widePorts, uint32_t narrowPorts)
++{
++    const uint64_t totalPorts = uint64_t{widePorts} + narrowPorts;
++    const uint64_t numerator = uint64_t{routeCount} * narrowPorts;
++    const uint64_t rounded = numerator / totalPorts + (numerator % totalPorts >= (totalPorts + 1U) / 2U);
++    return static_cast<uint32_t>(std::clamp(rounded, uint64_t{1}, uint64_t{routeCount - 1U}));
++}
++
++bool QpUsesNarrowPlane(uint32_t qpIndex, uint32_t routeCount, uint32_t narrowQps)
++{
++    return (uint64_t{qpIndex} + 1U) * narrowQps / routeCount != uint64_t{qpIndex} * narrowQps / routeCount;
++}
++
++bool SelectPortWeightedClosRoutes(
++    const std::vector<ClosRouteCandidate>& candidates, uint32_t routeCount, std::vector<EidRoute>& routes)
++{
++    if (candidates.size() != 2 || routeCount < 2U) {
++        return false;
++    }
++    // Candidate ordering is reciprocal, first by the effective network layer and then by capacity.
++    const auto& wide = candidates[0];
++    const auto& narrow = candidates[1];
++    if (wide.effectiveNetLayer != narrow.effectiveNetLayer || wide.netInstanceId != narrow.netInstanceId ||
++        wide.planeId.empty() || narrow.planeId.empty() || wide.planeId == narrow.planeId || narrow.portCount == 0 ||
++        wide.portCount <= narrow.portCount || wide.portCount > std::numeric_limits<uint32_t>::max() ||
++        !IsDisjointPortGroup(*wide.localEndpoint, *narrow.localEndpoint) ||
++        !IsDisjointPortGroup(*wide.remoteEndpoint, *narrow.remoteEndpoint)) {
++        return false;
++    }
++    const uint32_t narrowQps = NarrowPlaneQpQuota(
++        routeCount, static_cast<uint32_t>(wide.portCount), static_cast<uint32_t>(narrow.portCount));
++    auto wideRoute = MakeClosEidRoute(wide);
++    auto narrowRoute = MakeClosEidRoute(narrow);
++    wideRoute.portWeightedNarrowQps = narrowQps;
++    narrowRoute.portWeightedNarrowQps = narrowQps;
++    // Spread the narrow QPs across owner indices. Both peers must choose the same plane for
++    // a given QP index because the direct channel handshake looks up that index at both ends.
++    for (uint32_t qpIndex = 0; qpIndex < routeCount; ++qpIndex) {
++        routes.push_back(QpUsesNarrowPlane(qpIndex, routeCount, narrowQps) ? narrowRoute : wideRoute);
++    }
++    return true;
++}
++
+ } // namespace
+ 
+ bool TopoQuerier::GetEidRouteMesh1D(uint32_t targetRank, EidRoute& route)
+@@ -1392,8 +1455,12 @@ Result TopoQuerier::ResolveEidRoutes(uint32_t targetRank, uint32_t routeCount, s
+     }
+ 
+     routes.reserve(routeCount);
+-    for (uint32_t routeIdx = 0; routeIdx < routeCount; ++routeIdx) {
+-        routes.push_back(routeChoices[routeIdx % routeChoices.size()]);
++    const bool portWeighted = portWeightedQps_ && !hasMesh && hasUsableLayerZeroInstances &&
++        !sameLayerZeroInstance && netLayerPolicy_.empty() && SelectPortWeightedClosRoutes(candidates, routeCount, routes);
++    if (!portWeighted) {
++        for (uint32_t routeIdx = 0; routeIdx < routeCount; ++routeIdx) {
++            routes.push_back(routeChoices[routeIdx % routeChoices.size()]);
++        }
+     }
+ 
+     if (multiLinkEnabled_ && sameLayerZeroInstance && !netLayerPolicy_.empty()) {
+@@ -1444,7 +1511,8 @@ Result TopoQuerier::ResolveEidRoutes(uint32_t targetRank, uint32_t routeCount, s
+             << ", multiLink=" << multiLinkEnabled_ << ", sameLayerZeroInstance=" << sameLayerZeroInstance
+             << ", source=" << (explicitPolicyApplied ? "explicit" : "default") << ", requestedNetLayer="
+             << (policyIt == netLayerPolicy_.end() ? std::string("default") : std::to_string(policyIt->second))
+-            << ", configuredPolicyIgnored=" << (policyIt != netLayerPolicy_.end() && !explicitPolicyApplied));
++            << ", configuredPolicyIgnored=" << (policyIt != netLayerPolicy_.end() && !explicitPolicyApplied)
++            << ", portWeighted=" << portWeighted);
+     }
+     return ACLSHMEM_SUCCESS;
+ }
+diff --git a/src/host/transport/topo/topo_reader.h b/src/host/transport/topo/topo_reader.h
+index e5cd391..3e6f005 100644
+--- a/src/host/transport/topo/topo_reader.h
++++ b/src/host/transport/topo/topo_reader.h
+@@ -179,6 +179,7 @@ struct EidRoute {
+     std::string netInstanceId{};
+     std::string planeId{};
+     size_t portCount{};
++    uint32_t portWeightedNarrowQps{};
+ };
+ 
+ class EidConverter {
+@@ -221,14 +222,16 @@ public:
+     explicit TopoQuerier(
+         const RootInfo& r, const TopoInfo& t, uint32_t myRank, const std::vector<uint32_t>& rankToLocalId,
+         const std::vector<std::vector<SyncEndpoint>>& rankIdxToSyncEndpoint,
+-        const std::map<uint32_t, uint32_t>& netLayerPolicy = {}, bool multiLinkEnabled = false)
++        const std::map<uint32_t, uint32_t>& netLayerPolicy = {}, bool multiLinkEnabled = false,
++        bool portWeightedQps = false)
+         : rootInfo_(r),
+           topoInfo_(t),
+           myRank_(myRank),
+           rankToLocalId_(rankToLocalId),
+           rankIdxToSyncEndpoint_(rankIdxToSyncEndpoint),
+           netLayerPolicy_(netLayerPolicy),
+-          multiLinkEnabled_(multiLinkEnabled)
++          multiLinkEnabled_(multiLinkEnabled),
++          portWeightedQps_(portWeightedQps)
+     {}
+ 
+     Result GetEidRoutes(uint32_t targetRank, uint32_t routeCount, std::vector<EidRoute>& routes);
+@@ -246,6 +249,7 @@ private:
+     const std::vector<std::vector<SyncEndpoint>>& rankIdxToSyncEndpoint_;
+     std::map<uint32_t, uint32_t> netLayerPolicy_;
+     bool multiLinkEnabled_{false};
++    bool portWeightedQps_{false};
+ };
+ 
+ } // namespace transport
+diff --git a/src/host/transport/transport_def.h b/src/host/transport/transport_def.h
+index 133f437..69f6d7b 100644
+--- a/src/host/transport/transport_def.h
++++ b/src/host/transport/transport_def.h
+@@ -47,6 +47,7 @@ enum TransportType {
+ struct UdmaQpConfig {
+     uint32_t qpNum{1};
+     bool sharedJettyEnabled{false};
++    bool portWeightedQps{false};
+     std::vector<uint64_t> peerQpMasks{};
+     std::map<uint32_t, uint32_t> netLayerPolicy{};
+ #ifdef ACLSHMEM_MULTI_LINK_SUPPORT
+diff --git a/tests/unittest/host/init/init_host_test.cpp b/tests/unittest/host/init/init_host_test.cpp
+index 545b0fa..d6a885f 100644
+--- a/tests/unittest/host/init/init_host_test.cpp
++++ b/tests/unittest/host/init/init_host_test.cpp
+@@ -24,6 +24,7 @@
+ #include <errno.h>
+ #include <unistd.h>
+ #include <algorithm>
++#include <iterator>
+ #include <gtest/gtest.h>
+ #include "shmemi_host_common.h"
+ #include "utils/exception/shmem_exception_report.h"
+@@ -46,6 +47,8 @@ void exception_report_test_callback(void* exception_info) { (void)exception_info
+ static_assert(sizeof(aclshmem_init_optional_attr_t) == 24, "Unexpected init optional attr ABI change");
+ static_assert(
+     offsetof(aclshmem_runtime_config_t, sync_timeout_us) == 60, "Timeout must consume the final reserved slot");
++static_assert(
++    offsetof(aclshmem_runtime_config_t, udma_port_weighted_qps) == 4, "Port weighting consumes one reserved slot");
+ static_assert(sizeof(aclshmem_runtime_config_t) == 64, "Unexpected runtime config ABI change");
+ static_assert(sizeof(aclshmemx_init_attr_t) == 184, "Unexpected init attr ABI change");
+ static_assert(sizeof(aclshmemx_net_layer_t) == sizeof(uint32_t), "Unexpected netLayer ABI width");
+@@ -628,9 +631,11 @@ TEST(TestInitAPI, TestRuntimeConfigAttrVersionDefault)
+     aclshmemx_init_attr_t attr{};
+     EXPECT_EQ(attr.option_attr.version, (2 << 16) + 184);
+     EXPECT_EQ(attr.runtime_config.udma_shared_jetty, ACLSHMEM_CONFIG_DEFAULT);
++    EXPECT_EQ(attr.runtime_config.udma_port_weighted_qps, ACLSHMEM_CONFIG_DEFAULT);
+     EXPECT_EQ(attr.runtime_config.sync_timeout_us, 0U);
+     EXPECT_TRUE(std::all_of(
+-        attr.runtime_config.reserved, attr.runtime_config.reserved + 14, [](uint32_t value) { return value == 0; }));
++        std::begin(attr.runtime_config.reserved), std::end(attr.runtime_config.reserved),
++        [](uint32_t value) { return value == 0; }));
+ }
+ 
+ // 解码拒绝：未知 version（格式号 >2、格式 2 但尺寸不符、负数、垃圾值）。校验发生在 bootstrap
+@@ -671,7 +676,7 @@ void test_runtime_config_rejects_non_zero_reserved(int rank_id, int /*n_ranks*/,
+     EXPECT_EQ(aclrtSetDevice(device_id), 0);
+     aclshmemx_set_conf_store_tls(false, nullptr, 0);
+ 
+-    for (int slot : {0, 13}) {
++    for (size_t slot : {size_t{0}, std::size(aclshmem_runtime_config_t{}.reserved) - 1U}) {
+         aclshmemx_init_attr_t attr{};
+         test_set_attr(rank_id, 1, local_mem_size, "tcp://127.0.0.1:0", &attr);
+         attr.runtime_config.reserved[slot] = 1;
+@@ -705,6 +710,11 @@ void test_runtime_config_rejects_invalid_state_value(int rank_id, int /*n_ranks*
+     EXPECT_EQ(aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr), ACLSHMEM_INVALID_PARAM);
+     EXPECT_EQ(aclshmemx_init_status(), ACLSHMEM_STATUS_NOT_INITIALIZED);
+ 
++    attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
++    attr.runtime_config.udma_port_weighted_qps = static_cast<aclshmem_config_state_t>(7);
++    EXPECT_EQ(aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr), ACLSHMEM_INVALID_PARAM);
++    EXPECT_EQ(aclshmemx_init_status(), ACLSHMEM_STATUS_NOT_INITIALIZED);
++
+     EXPECT_EQ(aclrtResetDevice(device_id), 0);
+     EXPECT_EQ(aclFinalize(), 0);
+ }
+diff --git a/tests/unittest/host/topo/udma_route_test.cpp b/tests/unittest/host/topo/udma_route_test.cpp
+index f30467e..3b51b17 100644
+--- a/tests/unittest/host/topo/udma_route_test.cpp
++++ b/tests/unittest/host/topo/udma_route_test.cpp
+@@ -50,7 +50,7 @@ protected:
+ 
+     void Check(
+         const std::map<uint32_t, uint32_t>& policy, uint32_t count, const std::vector<uint32_t>& expected,
+-        bool multiLink = true)
++        bool multiLink = true, bool portWeightedQps = false)
+     {
+         SCOPED_TRACE(testing::Message() << "route count=" << count);
+         ASSERT_FALSE(expected.empty());
+@@ -58,8 +58,8 @@ protected:
+         // reciprocal EID routes even though they are not represented by the same map object.
+         const std::map<uint32_t, uint32_t> forwardPolicy = policy;
+         const std::map<uint32_t, uint32_t> reversePolicy = policy;
+-        TopoQuerier forward(roots[0], topo, 0, localIds, endpoints, forwardPolicy, multiLink);
+-        TopoQuerier reverse(roots[1], topo, 1, localIds, endpoints, reversePolicy, multiLink);
++        TopoQuerier forward(roots[0], topo, 0, localIds, endpoints, forwardPolicy, multiLink, portWeightedQps);
++        TopoQuerier reverse(roots[1], topo, 1, localIds, endpoints, reversePolicy, multiLink, portWeightedQps);
+         std::vector<EidRoute> routes, back;
+         ASSERT_EQ(forward.GetEidRoutes(1, count, routes), ACLSHMEM_SUCCESS);
+         ASSERT_EQ(reverse.GetEidRoutes(0, count, back), ACLSHMEM_SUCCESS);
+@@ -71,6 +71,7 @@ protected:
+             EXPECT_EQ(routes[q].remoteEidIndex, back[q].localEidIndex) << q;
+             EXPECT_EQ(routes[q].localEidRaw[15], routes[q].localEidIndex);
+             EXPECT_EQ(routes[q].portCount, back[q].portCount);
++            EXPECT_EQ(routes[q].portWeightedNarrowQps, back[q].portWeightedNarrowQps);
+             EXPECT_EQ(routes[q].netType, back[q].netType);
+             EXPECT_EQ(routes[q].netLayer, back[q].netLayer);
+             EXPECT_EQ(routes[q].netInstanceId, back[q].netInstanceId);
+@@ -281,6 +282,41 @@ TEST_F(UdmaRouteTest, CrossDomainIgnoresExplicitNetLayerPolicy)
+     Check({{0, 0}}, 3, {1});
+ }
+ 
++TEST_F(UdmaRouteTest, PortWeightedDirectClosIsReciprocal)
++{
++    Add(NetType::Mesh, "mesh", 0, 10, 1, 1, 0, "server-a");
++    endpoints[1][0].netInstanceId = "server-b";
++    Add(NetType::Clos, "wide", 7, 17, 6, 6, 1, "superpod");
++    Add(NetType::Clos, "narrow", 8, 18, 2, 2, 1, "superpod");
++
++    Check({}, 32, {7, 8});
++    for (uint32_t count : {28U, 32U, 36U}) {
++        Check({}, count, {7, 7, 7, 8}, true, true);
++    }
++    Check({}, 6, {7, 7, 8}, true, true);
++    Check({}, 1, {7}, true, true);
++    Check({{0, 1}}, 32, {7, 8}, true, true); // Explicit layer selection retains the existing route policy.
++}
++
++TEST_F(UdmaRouteTest, PortWeightedMaintainsMeshAndEqualCapacity)
++{
++    Add(NetType::Mesh, "mesh", 0, 10, 1, 1, 0, "server-a");
++    Add(NetType::Clos, "first", 7, 17, 6, 6, 1, "superpod");
++    Add(NetType::Clos, "second", 8, 18, 6, 6, 1, "superpod");
++    Check({}, 32, {0, 7, 8}, true, true);
++    endpoints[1][0].netInstanceId = "server-b";
++    Check({}, 32, {7, 8}, true, true);
++}
++
++TEST_F(UdmaRouteTest, PortWeightedUsesSmallerEndpointAtEachSide)
++{
++    Add(NetType::Mesh, "mesh", 0, 10, 1, 1, 0, "server-a");
++    endpoints[1][0].netInstanceId = "server-b";
++    Add(NetType::Clos, "wide", 7, 17, 6, 4, 1, "superpod");
++    Add(NetType::Clos, "narrow", 8, 18, 2, 3, 1, "superpod");
++    Check({}, 9, {7, 7, 8}, true, true);
++}
++
+ TEST_F(UdmaRouteTest, BaseClosCrossDomainAndPlaceholdersIgnoreMeshPolicy)
+ {
+     for (const std::string instance : {"server-a", "", "unknown"}) {
+diff --git a/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp b/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
+index 67586ff..4449856 100644
+--- a/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
++++ b/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
+@@ -278,11 +278,11 @@ protected:
+         if (lengths_.size() == fail_call_)
+             return ACLSHMEM_BOOTSTRAP_ERROR;
+         if (lengths_.size() == 1) {
+-            // Count, QP count, and sparse-mode flag form the first collective.
+-            EXPECT_EQ(len, 3 * sizeof(uint32_t));
++            // Count, QP count, sparse mode, and port weighting form the first collective.
++            EXPECT_EQ(len, 4 * sizeof(uint32_t));
+             MirrorAllGather(send, recv, len, handle);
+             if (config_mismatch_ != 0)
+-                static_cast<uint32_t*>(recv)[3 + config_mismatch_] ^= 1;
++                static_cast<uint32_t*>(recv)[4 + config_mismatch_] ^= 1;
+         } else if (lengths_.size() == 2 && !mask_matrix_.empty()) {
+             EXPECT_EQ(mask_matrix_.size() * sizeof(uint64_t), static_cast<size_t>(len) * handle->npes);
+             std::memcpy(recv, mask_matrix_.data(), mask_matrix_.size() * sizeof(uint64_t));
+@@ -949,9 +949,9 @@ TEST_F(UdmaEndpointExchangeTest, RejectsAsymmetricMasksOnEveryRankBeforeChannelC
+     }
+ }
+ 
+-TEST_F(UdmaEndpointExchangeTest, RejectsMixedDenseSparseOrQpCountsCollectively)
++TEST_F(UdmaEndpointExchangeTest, RejectsMismatchedQpConfigurationCollectively)
+ {
+-    for (uint32_t mismatch : {1U, 2U}) {
++    for (uint32_t mismatch : {1U, 2U, 3U}) {
+         lengths_.clear();
+         config_mismatch_ = mismatch;
+         UdmaTransportManager manager;

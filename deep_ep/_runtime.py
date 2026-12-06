@@ -84,6 +84,7 @@ class Runtime:
     _megamoe = False
     _megamoe_train = False
     _megamoe_udma_qps = 0
+    _megamoe_udma_port_weighted_qps = False
     _use_caller_stream = False
 
     def __init__(
@@ -160,6 +161,8 @@ class Runtime:
                 factory = partial(factory, bf16=True)
             if self._megamoe_udma_qps:
                 factory = partial(factory, udma_qps=self._megamoe_udma_qps)
+            if self._megamoe_udma_port_weighted_qps:
+                factory = partial(factory, udma_port_weighted_qps=True)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -218,6 +221,7 @@ class Runtime:
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
                     + 64 * int(self._megamoe_udma_qps)
+                    + (1 << 15) * int(self._megamoe_udma_port_weighted_qps)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

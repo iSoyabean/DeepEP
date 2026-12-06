@@ -13,7 +13,7 @@ Set P1_SHARED_DIR to a directory writable and visible on all eight nodes.
 Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
-Optional: PYTHON, P1_UDMA_MASK (default 14), P1_TRACE_RANKS (default 0-7).
+Optional: PYTHON, P1_UDMA_MASK (default 31), P1_TRACE_RANKS (default 0-7).
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -53,7 +53,7 @@ if [[ $action == run ]]; then
     [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65530 )) || die "Invalid MASTER_PORT"
     run_id=${P1_RUN_ID:?Set the same new P1_RUN_ID on all nodes}
     [[ $run_id =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Invalid P1_RUN_ID"
-    mask=${P1_UDMA_MASK:-14}
+    mask=${P1_UDMA_MASK:-31}
     [[ $mask =~ ^(0|[1-9][0-9]?)$ ]] && (( mask <= 31 )) || die "P1_UDMA_MASK must be an integer in 0..31"
     iface=$(ip -o -4 addr show | awk -v addr="$local_ip" 'index($4,addr"/")==1 {sub(/@.*/,"",$2); print $2; exit}')
     [[ -n $iface ]] || die "LOCAL_IPV4 $local_ip is not configured on this node"

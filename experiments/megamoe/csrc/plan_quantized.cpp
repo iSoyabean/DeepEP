@@ -183,7 +183,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub, bool sharedMX = false
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
-                             const PlatformInfo& p)
+                             const PlatformInfo& p, bool w8a8_training)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -215,6 +215,11 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
         const uint64_t gmm1_tasks_per_m_group =
             CeilDiv<uint64_t>(t.hiddenDim / MegaMoeImpl::ACTIVATION_N_HALF, MegaMoeImpl::GMM1_FUSED_TILE_N);
         t.mGroupsPerWave = MegaMoeImpl::WaveGroups(p.aic, gmm1_tasks_per_m_group, 1U, 2U, false);
+    } else if (w8a8_training) {
+        // Training schedules Gate and Up together, issuing two N256 MMADs per job.
+        const uint64_t paired_gmm1_jobs = CeilDiv<uint64_t>(t.hiddenDim / MegaMoeImpl::ACTIVATION_N_HALF, 256U);
+        const uint64_t gmm2_tiles = CeilDiv<uint64_t>(t.h, 256U);
+        t.mGroupsPerWave = MegaMoeImpl::WaveGroups(p.aic, paired_gmm1_jobs, gmm2_tiles, 1U);
     } else {
         // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
         const uint64_t gmm1_tiles = CeilDiv<uint64_t>(t.hiddenDim, 256U);
@@ -309,7 +314,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
-                         shared_experts, platform_);
+                         shared_experts, platform_, w8a8_training);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     if (w8a8_training) {
         if (max_recv_tokens != 0) {

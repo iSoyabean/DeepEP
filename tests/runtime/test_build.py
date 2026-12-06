@@ -59,6 +59,88 @@ def test_shmem_metadata_identity(build, tmp_path, dynamic):
             build.validate_shmem_sdk(tmp_path, expected)
 
 
+def test_shmem_release_identity_and_header(build, tmp_path):
+    import hashlib
+
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    header = "host/shmem_host_def.h"
+    base, updated = b"old SHMEM header", b"new SHMEM header"
+    release = {"kind": "deepep-release", "sha256": "a" * 64}
+    expected = {
+        "revision": "pinned",
+        "header_sha256_lf": {header: digest(base)},
+        "release_patch": {"sha256": release["sha256"], "header_sha256_lf": {header: digest(updated)}},
+    }
+    host = tmp_path / "include" / header
+    library = tmp_path / "lib/libshmem.so"
+    for path, content in ((host, base), (library, b"libshmem")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+    manifest = tmp_path / "deepep-sdk.json"
+
+    def record(identity):
+        manifest.write_text(json.dumps({
+            "revision": "pinned",
+            "build": {"source_patches": identity},
+            "sha256": {"include/" + header: digest(host.read_bytes()), "lib/libshmem.so": digest(library.read_bytes())},
+        }))
+
+    record([])
+    assert build.validate_shmem_sdk(tmp_path, expected)["revision"] == "pinned"
+    with pytest.raises(RuntimeError, match="lacks the locked dual-QP patch"):
+        build.validate_shmem_sdk(tmp_path, expected, require_release_patch=True)
+    record([release])
+    with pytest.raises(RuntimeError, match="public API differs"):
+        build.validate_shmem_sdk(tmp_path, expected, require_release_patch=True)
+    host.write_bytes(updated)
+    record([release])
+    assert build.validate_shmem_sdk(tmp_path, expected, require_release_patch=True)["build"]["source_patches"] == [release]
+    record([{**release, "sha256": "b" * 64}])
+    with pytest.raises(RuntimeError, match="release patch differs"):
+        build.validate_shmem_sdk(tmp_path, expected, require_release_patch=True)
+
+
+def test_locked_shmem_source_staging_keeps_original_and_json_cache(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    builder = load(ROOT / "scripts/build_shmem.py")
+    parent = tmp_path / "parent"
+    source = parent / "third-party/shmem"
+    source.mkdir(parents=True)
+
+    def git(cwd, *args):
+        return subprocess.check_output(["git", "-C", str(cwd), *args])
+
+    git(parent, "init", "-q")
+    git(source, "init", "-q")
+    (source / ".gitignore").write_text("3rdparty/\ninstall/\n", newline="\n")
+    original = source / "test.cpp"
+    original.write_text("base\n", newline="\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=DeepEP test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    revision = git(source, "rev-parse", "HEAD").decode().strip()
+    original.write_text("patched\n", newline="\n")
+    patch = git(source, "diff", "--binary")
+    original.write_text("base\n", newline="\n")
+    cache = source / "3rdparty/json/single_include/nlohmann/json.hpp"
+    cache.parent.mkdir(parents=True)
+    cache.write_text("// cached header")
+    assert git(source, "status", "--porcelain") == b""
+
+    with builder.shmem_build_source(source, revision, patch, []) as staged:
+        assert (staged / original.name).read_text() == "patched\n"
+        assert (staged / cache.relative_to(source)).read_text() == cache.read_text()
+        assert git(staged, "rev-parse", "HEAD").decode().strip() == revision
+        assert original.read_text() == "base\n"
+        (staged / "install").mkdir()
+        (staged / "install/sdk").write_text("new SDK")
+        builder.publish_install(staged, source)
+    assert not staged.exists()
+    assert (source / "install/sdk").read_text() == "new SDK"
+    assert git(source, "status", "--porcelain") == b""
+
+
 @pytest.mark.parametrize(
     "old", ["backends/clos/buffer.py", "backends/pod/elastic.py", "_clos_adapter.py", "_card_adapter.py"]
 )

@@ -77,19 +77,7 @@ else
         exit 1
     fi
     echo "Building locked SHMEM ${SHMEM_COMMIT} for Ascend950"
-    (
-        cd -- "${SHMEM_DIR}"
-        # The upstream script does not enable errexit itself.
-        bash -e -o pipefail scripts/build.sh -soc_type Ascend950
-    )
-    # Only attest a successful build from the clean, locked source tree.
-    ACTUAL_SHMEM_COMMIT=$(git -C "${SHMEM_DIR}" rev-parse HEAD)
-    SHMEM_WORKTREE_STATUS=$(git -C "${SHMEM_DIR}" status --porcelain --untracked-files=normal)
-    if [[ "${ACTUAL_SHMEM_COMMIT}" != "${SHMEM_COMMIT}" || -n "${SHMEM_WORKTREE_STATUS}" ]]; then
-        echo "error: SHMEM source changed during the build; SDK identity was not recorded" >&2
-        exit 1
-    fi
-    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --revision "${SHMEM_COMMIT}"
+    "${PYTHON}" "${SCRIPT_DIR}/build_shmem.py" --source "${SHMEM_DIR}"
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
 fi
 

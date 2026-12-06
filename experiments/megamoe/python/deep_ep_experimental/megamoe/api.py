@@ -57,6 +57,7 @@ class _MegaRuntime(Runtime):
         self._megamoe_train = bf16 or w8a8_training
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
+        self._megamoe_udma_port_weighted_qps = w8a8_training and udma_qps > 0
         self._use_caller_stream = bf16 or w8a8_training
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 

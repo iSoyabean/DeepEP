@@ -34,7 +34,7 @@ env \
 - `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER` 只供单算子测试 wheel 使用。整网沿用框架正常的流和调度，跳过 `--kernel-benchmark device` 的测试入口。
 - 需要在整网定位 BF16 或 W8A8 训练入核偏差时，启动前为所有 EP rank 设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`，在前反向 kernel 发射前把 SHMEM barrier 加到同一计算流。此开关默认关闭，正式 wheel 可直接使用。启用时各 rank 必须按相同顺序调用算子。
 - `build.sh` 会构建并安装 `dist/build-*/ascend_deepep-*.whl`，以日志里的 `[BUILD] Installed` 为准。脚本默认开启 Timer，正式构建需按上面的命令显式设为 `OFF`。
-- 脚本按依赖锁准备 **SHMEM `89b76a2`** 和 **CATLASS `2b4bd7c`**。选择外部 SDK 时，`SHMEM_ROOT` 和 `CATLASS_ROOT` 指向同一锁定版本的依赖。训练进程统一加载 wheel 自带的 SHMEM。
+- 脚本按依赖锁准备 **SHMEM `89b76a2` 及双 QP 补丁**和 **CATLASS `2b4bd7c`**。升级时重新构建 SHMEM SDK 和 wheel。选择外部 SDK 时，`SHMEM_ROOT` 须指向含同一锁定补丁的 SDK，`CATLASS_ROOT` 指向锁定版本。训练进程统一加载 wheel 自带的 SHMEM。
 
 ## 2. 确认训练 worker 加载的 wheel
 
@@ -62,8 +62,9 @@ assert all(value == (2 if name in ('DATA_STAGES', 'SCALE_K_BLOCKS') else 0)
            for name, value in build['w8a8_tuning'].items())
 assert hasattr(C, 'training_udma_qps')
 assert not hasattr(C, '_set_bench_launch_barrier') and not C.timer_enabled
-assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 14)
+assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 31)
 assert info['shmem']['revision'] == '89b76a211a5229c55f14b86c3f90499c56d98885'
+assert any(patch['kind'] == 'deepep-release' for patch in info['shmem']['source_patches'])
 assert build['catlass'] == '2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1'
 
 print('MegaMoE:', C.__file__)
@@ -80,13 +81,13 @@ PY
 | 训练类型 | 默认 mask | 前向 Dispatch X | 前向 Combine Y | 反向重传 X | 反向 Dispatch dY | 反向 Combine dX |
 |---|---:|---|---|---|---|---|
 | BF16 | 19 | UDMA | UDMA | MTE | MTE | UDMA |
-| W8A8 | 14 | MTE | UDMA | UDMA | UDMA | MTE |
+| W8A8 | 31 | UDMA | UDMA | UDMA | UDMA | UDMA |
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
 
-P1 W8A8 EP64 跑分入口也默认用 mask 14。柜 9 P1 同输入的前向 kernel P50 从 8.040 ms 降到 6.775 ms，MFU 从 58.43% 升到 69.34%，512 项输出摘要一致。
+P1 W8A8 EP64 跑分入口也默认用 mask 31。训练实例自动按双端实际可用端口分配独占 QP。例如 32 个 QP、6 口和 2 口的双 CLOS 拓扑会分成 24 和 8。其他拓扑沿用 SHMEM 原路由。
 
-### W8A8 反向 dY 跨机分流
+### W8A8 反向 dY 行量分配
 
 `SymmBuffer(backward_dispatch_qp_weights="auto")` 在 SHMEM 建链后自动读取本进程选中的物理 QP 路由，并为反向计划保留权重。只在已设置 `ranks_per_node`、EP 大于本地 QP 数、dY 走 UDMA、`gmm1_save_type="mxfp8"` 且 `dispatch_bf16=False` 时生效。同节点 dY 仍均分。
 
