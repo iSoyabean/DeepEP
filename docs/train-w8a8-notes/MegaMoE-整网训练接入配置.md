@@ -32,6 +32,7 @@ env \
 ```
 
 - `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER` 只供单算子测试 wheel 使用。整网沿用框架正常的流和调度，跳过 `--kernel-benchmark device` 的测试入口。
+- 需要在整网定位 BF16 或 W8A8 训练入核偏差时，启动前为所有 EP rank 设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`，在前反向 kernel 发射前把 SHMEM barrier 加到同一计算流。此开关默认关闭，正式 wheel 可直接使用。启用时各 rank 必须按相同顺序调用算子。
 - `build.sh` 会构建并安装 `dist/build-*/ascend_deepep-*.whl`，以日志里的 `[BUILD] Installed` 为准。脚本默认开启 Timer，正式构建需按上面的命令显式设为 `OFF`。
 - 脚本按依赖锁准备 **SHMEM `89b76a2`** 和 **CATLASS `2b4bd7c`**。选择外部 SDK 时，`SHMEM_ROOT` 和 `CATLASS_ROOT` 指向同一锁定版本的依赖。训练进程统一加载 wheel 自带的 SHMEM。
 
@@ -82,6 +83,20 @@ PY
 | W8A8 | 12 | MTE | MTE | UDMA | UDMA | MTE |
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
+
+### W8A8 反向 dY 跨机分流
+
+`SymmBuffer(backward_dispatch_qp_weights="auto")` 在 SHMEM 建链后自动读取本进程选中的物理 QP 路由，并为反向计划保留权重。只在已设置 `ranks_per_node`、EP 大于本地 QP 数、dY 走 UDMA、`gmm1_save_type="mxfp8"` 且 `dispatch_bf16=False` 时生效。同节点 dY 仍均分。
+
+在各节点启动训练进程前，给锁定版本的 SHMEM 配置本机独立日志目录。框架侧传 `"auto"` 即可，独立验证入口用 `--backward-dispatch-qp-weights auto`。
+
+```bash
+export SHMEM_LOG_LEVEL=INFO
+export SHMEM_LOG_TO_STDOUT=0
+export SHMEM_LOG_PATH="$(mktemp -d)"
+```
+
+自动模式按端口数估算平面相对带宽，再均分给使用该平面的 QP。因此端口数只能作为初始权重，实际吞吐仍需验证。缺少路由记录、同一 rank 的跨机 peer 映射不一致、权重全等或配置不适用时，该 rank 沿用原调度。开启 Python INFO 日志可查看本 rank 是否获得权重。也可以直接传入按物理 QP 编号排列的已核验权重，长度为 `training_udma_qps()`。省略参数时沿用原调度。
 
 要复现已测的 P1 训练路径，使用下列运行参数。整网按模型实际 shape、保存策略和路由负载配容量。
 

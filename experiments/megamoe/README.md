@@ -426,7 +426,9 @@ python -m pytest experiments/megamoe/tests -q
 
 BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
 
-正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。需要对齐设备启动时，用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建测试 wheel，再在验证脚本中指定 `--kernel-benchmark device`。只有此采样模式会在计算流上紧邻 kernel 发射前插入设备 barrier。各 rank 的 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
+正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。启动训练前，所有 EP rank 可统一设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`（也接受 `ON`），在 BF16 和 W8A8 训练前后向的计算流上紧邻 kernel 发射前插入设备 barrier。该运行时选项默认关闭，任何构建都可使用。启用时，各 rank 必须按相同顺序调用算子。
+
+验证脚本的 `--kernel-benchmark device` 会在采样阶段启用同一个 barrier，并通过 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。该脚本选项使用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建的测试 wheel。做 host/device 对照时，请取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`。加 `--timer` 时以相同方式另采一对前反向。
 
 W8A8 训练示例（8 卡）：
 

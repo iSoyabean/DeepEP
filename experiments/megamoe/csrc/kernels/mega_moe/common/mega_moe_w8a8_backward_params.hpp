@@ -25,8 +25,9 @@ struct TrainParams {
     uint64_t pipeline;
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;
+    uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
 };
-static_assert(sizeof(TrainParams) == 496 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 504 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

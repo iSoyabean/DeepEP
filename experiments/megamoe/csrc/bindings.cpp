@@ -83,10 +83,10 @@ PYBIND11_MODULE(_C, module)
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"), py::arg("replay") = false);
     py::class_<W8A8BackwardPlan>(module, "W8A8BackwardPlan")
         .def(py::init<uintptr_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const torch::Tensor&,
-                      uint64_t, int64_t>(),
+                      uint64_t, int64_t, const std::vector<int64_t>&>(),
              py::arg("address"), py::arg("bytes"), py::arg("max_tokens"), py::arg("hidden"), py::arg("ffn"),
              py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("like"), py::arg("ffts"),
-             py::arg("ranks_per_node") = 0)
+             py::arg("ranks_per_node") = 0, py::arg("dispatch_qp_weights") = std::vector<int64_t>{})
         .def("backward", &W8A8BackwardPlan::backward, py::arg("dy"), py::arg("packed_p"), py::arg("dispatch"),
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
