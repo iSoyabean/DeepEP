@@ -13,7 +13,7 @@ Set P1_SHARED_DIR to a directory writable and visible on all eight nodes.
 Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
-Optional: PYTHON, P1_UDMA_MASK (overrides the wheel default), P1_TRACE_RANKS (default 0-7).
+Optional: PYTHON, P1_UDMA_MASK (default 14), P1_TRACE_RANKS (default 0-7).
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -53,10 +53,8 @@ if [[ $action == run ]]; then
     [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65530 )) || die "Invalid MASTER_PORT"
     run_id=${P1_RUN_ID:?Set the same new P1_RUN_ID on all nodes}
     [[ $run_id =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Invalid P1_RUN_ID"
-    mask=${P1_UDMA_MASK:-}
-    if [[ -n $mask ]]; then
-        [[ $mask =~ ^(0|[1-9][0-9]?)$ ]] && (( mask <= 31 )) || die "P1_UDMA_MASK must be an integer in 0..31"
-    fi
+    mask=${P1_UDMA_MASK:-14}
+    [[ $mask =~ ^(0|[1-9][0-9]?)$ ]] && (( mask <= 31 )) || die "P1_UDMA_MASK must be an integer in 0..31"
     iface=$(ip -o -4 addr show | awk -v addr="$local_ip" 'index($4,addr"/")==1 {sub(/@.*/,"",$2); print $2; exit}')
     [[ -n $iface ]] || die "LOCAL_IPV4 $local_ip is not configured on this node"
 fi
@@ -113,7 +111,7 @@ export SHMEM_UDMA_CONNECT_TIMEOUT_MS="${SHMEM_UDMA_CONNECT_TIMEOUT_MS:-300000}"
 export TORCH_GLOO_LAZY_INIT="${TORCH_GLOO_LAZY_INIT:-1}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export P1_DEEPEP_REPO="$repo"
-printf 'commit=%s\nmask=%s\nmaster=%s\nport=%s\n' "$commit" "${mask:-wheel-default}" "$master" "$port" > "$node_out/config.txt"
+printf 'commit=%s\nmask=%s\nmaster=%s\nport=%s\n' "$commit" "$mask" "$master" "$port" > "$node_out/config.txt"
 
 for mode in perf timer; do
     make_env "$local_work/$mode"
@@ -167,20 +165,18 @@ args=(
     --topk-weight-dtype bf16 --topk-weight-values bf16-rounded
     --swiglu-limit 10 --routed-scaling-factor 2.5 --skip precision
 )
-if [[ -n $mask ]]; then
-    stages=(forward-dispatch forward-combine backward-redispatch backward-dispatch backward-combine)
-    for i in "${!stages[@]}"; do
-        engine=mte
-        if (( mask & (1 << i) )); then engine=udma; fi
-        args+=("--${stages[i]}" "$engine")
-    done
-fi
+stages=(forward-dispatch forward-combine backward-redispatch backward-dispatch backward-combine)
+for i in "${!stages[@]}"; do
+    engine=mte
+    if (( mask & (1 << i) )); then engine=udma; fi
+    args+=("--${stages[i]}" "$engine")
+done
 
 launch() {
     local phase=$1 mode=$2 phase_port=$3
     shift 3
     export DEEPEP_SHMEM_ENDPOINT="tcp://$master:$((phase_port + 1))"
-    printf 'EP64 %s: node=%s mask=%s output=%s\n' "$phase" "$node_rank" "${mask:-wheel-default}" "$run/$phase"
+    printf 'EP64 %s: node=%s mask=%s output=%s\n' "$phase" "$node_rank" "$mask" "$run/$phase"
     "$local_work/$mode/bin/python" -m torch.distributed.run \
         --nnodes=8 --nproc-per-node=8 --node-rank="$node_rank" \
         --master-addr="$master" --master-port="$phase_port" --max-restarts=0 \
@@ -200,12 +196,9 @@ from pathlib import Path
 from statistics import median
 import sys
 
-import torch_npu
-from deep_ep_experimental.megamoe import _C
-
 root = Path(sys.argv[1])
 ideal = 6 * 4096 * 7168 * 2560 * 9 / (864 * 1e9)
-expected_mask = int(sys.argv[3]) if sys.argv[3] else _C.w8a8_default_udma_stages
+expected_mask = int(sys.argv[3])
 summary = dict(commit=sys.argv[2], ep=64, udma_mask=expected_mask,
                peak_tflops_per_rank=864, samples=12, ideal_forward_ms=ideal)
 expected_ranks = list(range(64))

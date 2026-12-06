@@ -84,6 +84,8 @@ PY
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
 
+P1 W8A8 EP64 跑分入口默认用 mask 14。整网复用这组配置时，传 `forward_combine="udma"`，其余四段沿用上表的 W8A8 配置。柜 9 P1 同输入的前向 kernel P50 从 8.040 ms 降到 6.775 ms，MFU 从 58.43% 升到 69.34%，512 项输出摘要一致。
+
 ### W8A8 反向 dY 跨机分流
 
 `SymmBuffer(backward_dispatch_qp_weights="auto")` 在 SHMEM 建链后自动读取本进程选中的物理 QP 路由，并为反向计划保留权重。只在已设置 `ranks_per_node`、EP 大于本地 QP 数、dY 走 UDMA、`gmm1_save_type="mxfp8"` 且 `dispatch_bf16=False` 时生效。同节点 dY 仍均分。

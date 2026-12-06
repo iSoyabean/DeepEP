@@ -1,6 +1,6 @@
 # P1 W8A8 EP64 跑分与打点
 
-用 8 台 Ascend 950、每台 8 张卡。脚本固定 P1（1T）均衡输入，每卡 `M4096/H7168/F2560/TopK8`，8 个路由专家加 1 个共享专家，前反向融合共享专家，权重用 2D MXFP8，反向由算子重传 X。脚本沿用 wheel 的默认通信配置。当前 W8A8 训练默认 mask 12，反向 X 重传和 dY Dispatch 用 UDMA，其余三段用 MTE。可用 `P1_UDMA_MASK` 显式覆盖。
+用 8 台 Ascend 950、每台 8 张卡。脚本固定 P1（1T）均衡输入，每卡 `M4096/H7168/F2560/TopK8`，8 个路由专家加 1 个共享专家，前反向融合共享专家，权重用 2D MXFP8，反向由算子重传 X。此脚本默认使用 mask 14。前向 X Dispatch 和反向 dX Combine 用 MTE，前向 Y Combine、反向 X 重传及 dY Dispatch 用 UDMA。可用 `P1_UDMA_MASK` 覆盖，例如传 `12` 可复现前向全 MTE 的基线。
 
 ## 1. 在节点 0 放好已编译的 wheel
 
