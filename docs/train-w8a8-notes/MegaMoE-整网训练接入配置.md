@@ -62,7 +62,7 @@ assert all(value == (2 if name in ('DATA_STAGES', 'SCALE_K_BLOCKS') else 0)
            for name, value in build['w8a8_tuning'].items())
 assert hasattr(C, 'training_udma_qps')
 assert not hasattr(C, '_set_bench_launch_barrier') and not C.timer_enabled
-assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 12)
+assert (C.bf16_default_udma_stages, C.w8a8_default_udma_stages) == (19, 14)
 assert info['shmem']['revision'] == '89b76a211a5229c55f14b86c3f90499c56d98885'
 assert build['catlass'] == '2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1'
 
@@ -80,11 +80,11 @@ PY
 | 训练类型 | 默认 mask | 前向 Dispatch X | 前向 Combine Y | 反向重传 X | 反向 Dispatch dY | 反向 Combine dX |
 |---|---:|---|---|---|---|---|
 | BF16 | 19 | UDMA | UDMA | MTE | MTE | UDMA |
-| W8A8 | 12 | MTE | MTE | UDMA | UDMA | MTE |
+| W8A8 | 14 | MTE | UDMA | UDMA | UDMA | MTE |
 
 以上是远端传输。`DEEPEP_MEGAMOE_UDMA=OFF` 的构建对应全 MTE。
 
-P1 W8A8 EP64 跑分入口默认用 mask 14。整网复用这组配置时，传 `forward_combine="udma"`，其余四段沿用上表的 W8A8 配置。柜 9 P1 同输入的前向 kernel P50 从 8.040 ms 降到 6.775 ms，MFU 从 58.43% 升到 69.34%，512 项输出摘要一致。
+P1 W8A8 EP64 跑分入口也默认用 mask 14。柜 9 P1 同输入的前向 kernel P50 从 8.040 ms 降到 6.775 ms，MFU 从 58.43% 升到 69.34%，512 项输出摘要一致。
 
 ### W8A8 反向 dY 跨机分流
 

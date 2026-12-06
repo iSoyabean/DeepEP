@@ -51,10 +51,10 @@ def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
 @pytest.mark.parametrize(
     "world, udma, stage_override, expected_mask",
     [
-        (32, True, None, 12),
-        (64, True, None, 12),
+        (32, True, None, 14),
+        (64, True, None, 14),
         (64, False, None, 0),
-        (64, True, "udma", 13),
+        (64, True, "udma", 15),
     ],
 )
 def test_w8a8_training_transport_default(backend, world, udma, stage_override, expected_mask):
@@ -65,7 +65,7 @@ def test_w8a8_training_transport_default(backend, world, udma, stage_override, e
     backend.dist.all_gather_object = gather
     backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
-    backend.ext.w8a8_default_udma_stages = 12
+    backend.ext.w8a8_default_udma_stages = 14
     if udma:
         backend.ext.training_udma_qps = Mock(return_value=32)
 
@@ -88,7 +88,7 @@ def w8a8_ep64(backend):
     backend.dist.all_gather_object = Mock(side_effect=gather)
     backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
-    backend.ext.w8a8_default_udma_stages = 12
+    backend.ext.w8a8_default_udma_stages = 14
     backend.ext.training_udma_qps = Mock(return_value=32)
     backend.ext.W8A8BackwardPlan = Mock()
 

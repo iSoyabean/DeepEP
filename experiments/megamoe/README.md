@@ -269,7 +269,7 @@ BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8（mask 12） | MTE | MTE | UDMA | UDMA | MTE |
+| W8A8（mask 14） | MTE | UDMA | UDMA | UDMA | MTE |
 | BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。前向 Y 和反向 dX 都以完整 token 行发送，MTE 和 UDMA 使用相同的就绪条件。W8A8 反向按 256 行及尾组发布就绪。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
