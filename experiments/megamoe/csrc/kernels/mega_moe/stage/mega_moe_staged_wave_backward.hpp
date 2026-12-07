@@ -139,18 +139,31 @@ struct StagedBackwardWavePlan {
     }
 
     // Dispatch and SwiGLUGrad partition the canonical rows between AIVs.
-    template <class Visit>
+    // Weighted Dispatch assigns contiguous logical lanes to each team.
+    template <bool ContiguousLanes = false, class Visit>
     MEGAMOE_BWD_WAVE_HD inline void ForEach(uint32_t lane, Visit visit) const
     {
         for (uint32_t begin = 0; begin < tiles;) {
             const uint32_t count = SliceTiles(begin);
             const uint32_t teams = count < cores ? count : cores;
-            const uint32_t team = lane % teams;
+            uint32_t team = lane % teams;
+            uint32_t member = lane / teams;
+            if constexpr (ContiguousLanes) {
+                const uint32_t base = cores / teams, extra = cores % teams;
+                const uint32_t leadingLanes = extra * (base + 1U);
+                if (lane < leadingLanes) {
+                    team = lane / (base + 1U);
+                    member = lane % (base + 1U);
+                } else {
+                    team = extra + (lane - leadingLanes) / base;
+                    member = (lane - leadingLanes) % base;
+                }
+            }
             const uint32_t owners = 1U + (cores - 1U - team) / teams;
             for (uint32_t slot = team; slot < count; slot += teams) {
                 const uint32_t tile = (pivot + TileOffset(begin + slot)) % tiles;
                 const uint32_t row = tile * tileM;
-                visit(row, rows - row < tileM ? rows - row : tileM, lane / teams, owners);
+                visit(row, rows - row < tileM ? rows - row : tileM, member, owners);
             }
             begin += count;
         }

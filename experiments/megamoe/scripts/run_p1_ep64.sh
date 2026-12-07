@@ -13,7 +13,7 @@ Set P1_SHARED_DIR to a directory writable and visible on all eight nodes.
 Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
-Optional: PYTHON, P1_UDMA_MASK (default 16), P1_TRACE_RANKS (default 0-7).
+Optional: PYTHON, P1_UDMA_MASK (default 31), P1_TRACE_RANKS (default 0-7).
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -53,7 +53,7 @@ if [[ $action == run ]]; then
     [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65530 )) || die "Invalid MASTER_PORT"
     run_id=${P1_RUN_ID:?Set the same new P1_RUN_ID on all nodes}
     [[ $run_id =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Invalid P1_RUN_ID"
-    mask=${P1_UDMA_MASK:-16}
+    mask=${P1_UDMA_MASK:-31}
     [[ $mask =~ ^(0|[1-9][0-9]?)$ ]] && (( mask <= 31 )) || die "P1_UDMA_MASK must be an integer in 0..31"
     iface=$(ip -o -4 addr show | awk -v addr="$local_ip" 'index($4,addr"/")==1 {sub(/@.*/,"",$2); print $2; exit}')
     [[ -n $iface ]] || die "LOCAL_IPV4 $local_ip is not configured on this node"
@@ -131,8 +131,8 @@ if bool(_C.timer_enabled) != (mode == "timer"):
     raise RuntimeError(f"Wrong Timer setting for {mode}")
 if not callable(getattr(_C, "_set_bench_launch_barrier", None)):
     raise RuntimeError("Build with DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON")
-if not hasattr(_C, "training_udma_qps") or int(_C.w8a8_default_udma_stages) != 16:
-    raise RuntimeError("Expected a UDMA-capable train-w8a8 wheel with default mask 16")
+if not hasattr(_C, "training_udma_qps") or not _C.w8a8_default_udma_stages:
+    raise RuntimeError("Expected a UDMA-capable W8A8 wheel")
 if torch.npu.device_count() != 8:
     raise RuntimeError("Expected exactly eight visible NPUs per node")
 print(f"Python {sys.version.split()[0]}, torch {torch.__version__}, torch_npu {torch_npu.__version__}")
@@ -198,7 +198,8 @@ import sys
 
 root = Path(sys.argv[1])
 ideal = 6 * 4096 * 7168 * 2560 * 9 / (864 * 1e9)
-summary = dict(commit=sys.argv[2], ep=64, udma_mask=int(sys.argv[3]),
+expected_mask = int(sys.argv[3])
+summary = dict(commit=sys.argv[2], ep=64, udma_mask=expected_mask,
                peak_tflops_per_rank=864, samples=12, ideal_forward_ms=ideal)
 expected_ranks = list(range(64))
 for phase in ("kernel", "event", "capture"):
@@ -206,6 +207,9 @@ for phase in ("kernel", "event", "capture"):
     ranks = report["ranks"]
     if report["ep"] != 64 or not report["passed"] or sorted(r["rank"] for r in ranks) != expected_ranks:
         raise RuntimeError(f"{phase}: incomplete or failed EP64 run")
+    masks = {r["udma_stages"] for r in ranks}
+    if masks != {expected_mask}:
+        raise RuntimeError(f"{phase}: ranks used transport masks {masks}, expected {expected_mask}")
     if phase == "capture":
         if not all(r.get("timer_exact") is True for r in ranks):
             raise RuntimeError("Timer changed the results or exactness is missing")

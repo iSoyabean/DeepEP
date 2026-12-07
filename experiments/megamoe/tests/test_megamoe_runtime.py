@@ -31,6 +31,7 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "bf16-urma-28",
         "w8a8-urma-36",
         "urma-mismatch",
+        "w8a8-dual-qp-mismatch",
     ],
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
@@ -41,8 +42,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible_devices)
     created = []
 
-    def create(*args, bf16=False, udma_qps=0):
-        created.append((*args, bf16, udma_qps))
+    def create(*args, bf16=False, udma_qps=0, udma_port_weighted_qps=False):
+        created.append((*args, bf16, udma_qps, udma_port_weighted_qps))
         return SimpleNamespace(close=lambda: None)
 
     def core_runtime(*args):
@@ -80,6 +81,8 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
             peer[-1] ^= 16  # Peer enabled debug_collectives.
         elif case == "urma-mismatch":
             peer[-1] ^= 64
+        elif case == "w8a8-dual-qp-mismatch":
+            peer[-1] ^= 1 << 15
         elif case == "engine":
             peer[7] = 1
         return [local, peer]
@@ -108,13 +111,16 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "engine": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
         "urma-mismatch": "runtime engines",
+        "w8a8-dual-qp-mismatch": "runtime engines",
     }
     bf16 = case.startswith("bf16")
     w8a8 = case.startswith("w8a8")
-    qps = {"bf16-urma-28": 28, "bf16-urma": 32, "w8a8-urma": 32, "w8a8-urma-36": 36}.get(case, 0)
+    qps = {
+        "bf16-urma-28": 28, "bf16-urma": 32, "w8a8-urma": 32, "w8a8-urma-36": 36, "w8a8-dual-qp-mismatch": 32,
+    }.get(case, 0)
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
-            _MegaRuntime(group, 2 << 20, bf16=bf16)
+            _MegaRuntime(group, 2 << 20, bf16=bf16, w8a8_training=w8a8, udma_qps=qps)
         assert not created
     else:
         capacity = (1 << 30) + (2 << 20) if w8a8 else 2 << 20
@@ -122,7 +128,7 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         try:
             assert len(created) == 1
             assert created[0][:3] == (0, 2, capacity)
-            assert created[0][-2:] == (bf16 or w8a8, qps)
+            assert created[0][-3:] == (bf16 or w8a8, qps, w8a8 and bool(qps))
             assert (runtime.stream is caller) == (bf16 or w8a8)
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):

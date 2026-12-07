@@ -3,9 +3,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
-#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
 #include "bench_launch_barrier.hpp"
-#endif
 #include "shared_bf16.hpp"
 
 #include <algorithm>
@@ -419,9 +417,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                      bool(local.args.mxW2.data), save_gate_up, !save_dispatched_x,
                      dispatch_bf16, fp32_topk, flexbal)) launch = &mega_moe_w8a8_training_forward_tuned_do;
 #endif
-#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
     deepep::megamoe::bench::AlignLaunch(stream.stream());
-#endif
     launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1),
            ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch),
            ptr(saved.scales), ptr(saved.routes), ptr(saved.gate_up), ptr(staging),
@@ -525,9 +521,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     const uint32_t block_dim = platform_.aic;
-#ifdef DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER
-    deepep::megamoe::bench::AlignLaunch(stream.stream());
-#endif
+    deepep::megamoe::bench::AlignLaunch(stream.stream(), weight_before_gmm2_);
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),

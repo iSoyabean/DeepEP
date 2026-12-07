@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+import os
 from unittest.mock import Mock
 
 import numpy as np
@@ -45,6 +46,146 @@ def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
         assert backend.ext.W8A8BackwardPlan.call_args.args[-1] == ranks_per_node
     finally:
         buffer.destroy()
+
+
+@pytest.mark.parametrize(
+    "world, udma, stage_override, expected_mask",
+    [
+        (32, True, None, 31),
+        (64, True, None, 31),
+        (64, False, None, 0),
+        (64, True, "mte", 30),
+    ],
+)
+def test_w8a8_training_transport_default(backend, world, udma, stage_override, expected_mask):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_default_udma_stages = 31
+    if udma:
+        backend.ext.training_udma_qps = Mock(return_value=32)
+
+    buffer = api.SymmBuffer(
+        backend.buffer.group, world * 8, 17, 8, 7168, 2560, mma_type="fp8xfp8", need_grad=True,
+        forward_dispatch=stage_override, save_dispatched_x=False,
+    )
+    try:
+        assert buffer._udma_stages == expected_mask
+    finally:
+        buffer.destroy()
+
+
+@pytest.fixture
+def w8a8_ep64(backend):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * 64
+
+    backend.dist.get_world_size = lambda _: 64
+    backend.dist.all_gather_object = Mock(side_effect=gather)
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_default_udma_stages = 31
+    backend.ext.training_udma_qps = Mock(return_value=32)
+    backend.ext.W8A8BackwardPlan = Mock()
+
+    def buffer(**overrides):
+        options = dict(mma_type="fp8xfp8", need_grad=True, ranks_per_node=8, save_dispatched_x=False)
+        options.update(overrides)
+        return api.SymmBuffer(backend.buffer.group, 64 * 4, 17, 8, 7168, 2560, **options)
+
+    return buffer
+
+
+def test_w8a8_backward_dispatch_qp_weights_are_rank_local(backend, w8a8_ep64):
+    signatures = []
+    for qp_weights in (None, (3, 1) * 16, (1, 3) * 16):
+        backend.dist.all_gather_object.reset_mock()
+        options = {} if qp_weights is None else {"backward_dispatch_qp_weights": qp_weights}
+        buffer = w8a8_ep64(**options)
+        try:
+            configuration = backend.dist.all_gather_object.call_args_list[0].args[1]
+            assert configuration[0] is None
+            signatures.append(configuration[1])
+            buffer._runtime.world_size = 64
+            buffer._prepare_w8a8_backward(buffer.x)
+            expected = {} if qp_weights is None else {"dispatch_qp_weights": qp_weights}
+            assert backend.ext.W8A8BackwardPlan.call_args.kwargs == expected
+        finally:
+            buffer.destroy()
+    assert signatures[0] == signatures[1] == signatures[2]
+
+
+def _qp_route(peer, qp, plane, ports):
+    return (
+        f'UDMA route selected, myRank 0, targetRank {peer}, routeIdx {qp}, '
+        f'netType 1, netLayer 1, netInstanceId "pod", planeId "{plane}", portCount {ports},\n'
+    ).encode()
+
+
+@pytest.mark.parametrize("capture, expected", [
+    ("complete", (3, 1) * 16),
+    ("uneven", (63,) * 8 + (11,) * 21 + (63,) * 3),
+    ("conflict", ()),
+    ("missing", ()),
+    ("equal", ()),
+    ("port-weighted", ()),
+])
+def test_auto_qp_weights_use_only_current_runtime_routes(backend, w8a8_ep64, monkeypatch, tmp_path, capture, expected):
+    monkeypatch.setenv("SHMEM_LOG_PATH", str(tmp_path))
+    monkeypatch.setenv("SHMEM_LOG_TO_STDOUT", "0")
+    log = tmp_path / f"aclshmem_{os.getpid()}_20261206000000.log"
+    log.write_bytes(_qp_route(8, 0, "old", 99))
+    runtime = api._MegaRuntime
+
+    class Runtime(runtime):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.rank, self.world_size = 0, 64
+            with log.open("ab") as output:
+                for peer in range(8, 64):
+                    for qp in range(32):
+                        if capture == "missing" and (peer, qp) == (63, 31):
+                            continue
+                        if capture == "port-weighted":
+                            narrow = qp % 4 == 3
+                        else:
+                            narrow = (8 <= qp < 29) if capture == "uneven" else qp % 2
+                        ports = 2 if narrow or capture == "equal" else 6
+                        output.write(_qp_route(peer, qp, int(narrow), ports))
+                if capture == "conflict":
+                    output.write(_qp_route(8, 0, "conflict", 1))
+
+    monkeypatch.setattr(api, "_MegaRuntime", Runtime)
+    buffer = w8a8_ep64(backward_dispatch_qp_weights="auto")
+    try:
+        buffer._prepare_w8a8_backward(buffer.x)
+        assert backend.ext.W8A8BackwardPlan.call_args.kwargs == (
+            {"dispatch_qp_weights": expected} if expected else {}
+        )
+    finally:
+        buffer.destroy()
+
+
+@pytest.mark.parametrize(
+    "qp_weights, overrides, message",
+    [
+        ((3, 1), {}, "one weight per local QP"),
+        ((3, 1) * 16, {"backward_dispatch": "mte"}, "UDMA dY Dispatch"),
+        ((3, 1) * 16, {"ranks_per_node": 0}, "multi-node EP group"),
+        ((0,) * 32, {}, "backward_dispatch_qp_weights entry"),
+        ((256,) * 32, {}, "backward_dispatch_qp_weights entry"),
+        ((True,) * 32, {}, "backward_dispatch_qp_weights entry"),
+    ],
+)
+def test_w8a8_backward_dispatch_qp_weights_validation(backend, w8a8_ep64, qp_weights, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        w8a8_ep64(backward_dispatch_qp_weights=qp_weights, **overrides)
+    backend.ext.W8A8BackwardPlan.assert_not_called()
+    backend.ext.w8a8_training_buffer_size.assert_not_called()
 
 
 def test_output_and_stats_aliases_rejected_before_launch(backend):

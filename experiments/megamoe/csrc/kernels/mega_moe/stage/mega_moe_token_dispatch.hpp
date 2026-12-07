@@ -589,16 +589,17 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
  */
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced = false>
-__aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+__aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
                                           const BlockJobContext& blockJob, const MoeSyncWorkspaceLayout& syncLayout,
                                           const Params& params, GM_ADDR* winRankAddr,
-                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range)
+                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range,
+                                          uint32_t localOffset = 0, uint32_t localLimit = UINT32_MAX)
 {
     if constexpr (g_coreType == AIC) {
-        return;
+        return false;
     }
     if (GetSubBlockIdx() != 1U || blockJob.totalJobs == 0U) {
-        return;
+        return false;
     }
 
     // maxOutputSize 是 Dispatch workspace 的硬边界，先统一裁剪再做分核。
@@ -607,18 +608,20 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
     uint32_t dispatchGlobalRowEnd = static_cast<uint32_t>(
         range.end.globalTokenIndex < context.maxOutputSize ? range.end.globalTokenIndex : context.maxOutputSize);
     if (dispatchGlobalRowEnd <= dispatchGlobalRowBegin) {
-        return;
+        return false;
     }
 
     uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
     // 对整个输入范围一次连续均分；按全局起点轮转首 owner，避免余数长期集中在低编号 AIV1。
     WorkRange ownedRange =
         GetRotatedBalancedTokenRange(dispatchRowCount, blockJob.jobIndex, blockJob.totalJobs, dispatchGlobalRowBegin);
-    if (ownedRange.count == 0U) {
-        return;
+    if (localOffset >= ownedRange.count) {
+        return false;
     }
-    uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start;
-    uint32_t coreGlobalRowEnd = coreGlobalRowBegin + ownedRange.count;
+    const uint32_t remaining = ownedRange.count - localOffset;
+    const uint32_t localRows = remaining < localLimit ? remaining : localLimit;
+    const uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start + localOffset;
+    const uint32_t coreGlobalRowEnd = coreGlobalRowBegin + localRows;
 
     // end 位于专家内部时需要包含该专家；恰好位于专家边界时 end.expertIdx 已指向下一专家。
     uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
@@ -668,6 +671,7 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
             }
         }
     }
+    return localRows < remaining;
 }
 
 template <typename ActivationType>

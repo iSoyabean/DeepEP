@@ -5,7 +5,7 @@
 template <uint32_t TileRows, uint32_t TileColumns>
 __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t inputScale, uint64_t output,
                                                         uint64_t outputScale, uint32_t width, uint32_t worker,
-                                                        uint32_t workers, uint32_t expert, bool gradient)
+                                                        uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
 {
     if (!workers || worker >= workers) return;
     constexpr bool wide = TileColumns > 128;
@@ -19,7 +19,7 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
     static_assert(tileElements <= scaleOffset && scaleOffset + TileRows * 32 <= decodedOffset);
     static_assert(quantOffset <= Layout::gateData && Layout::totalBytes <= Catlass::Arch::Ascend950::UB_SIZE);
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout, !wide> tokenQuant;
-    const bool prefetch = gradient && a.admission;
+    const bool prefetch = gradient && a.admission && !waitReplay;
     LocalTensor<int8_t> data{TPosition::VECIN, 0, tileElements};
     // Short per-row scale DMA occupies one 32-byte UB block per row.
     LocalTensor<int8_t> scales{TPosition::VECIN, scaleOffset, TileRows * 32};
@@ -61,11 +61,20 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
         };
+        uint32_t readyGroup = UINT32_MAX;
         if (prefetch && worker < tasks) load(worker);
         for (uint32_t task = worker; task < tasks; task += workers) {
             const uint32_t feature = (task % bands) * TileColumns, token = (task / bands) * TileRows;
             const uint32_t depth = pad - token < TileRows ? pad - token : TileRows;
             const uint32_t columns = width - feature < TileColumns ? width - feature : TileColumns;
+            if (waitReplay && readyGroup != token / 256) {
+                readyGroup = token / 256;
+                const uint32_t remaining = rows - readyGroup * 256;
+                WaitReplayRows(e, readyGroup, remaining < 256 ? remaining : 256);
+            }
+            MegaMoeTrainTimerPassiveScope timer(waitReplay && task == worker ? timer_ : nullptr,
+                                                MegaMoeTrainTimer::AIV_BW_DISPATCH, e, token, TileRows, feature,
+                                                TileRows, TileColumns, 0, 0, 0x2053);
             SyncFunc<HardEvent::MTE3_V>();
             if (!prefetch) load(task);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
@@ -95,14 +104,14 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
 
 __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output,
                                                    uint64_t outputScale, uint32_t width, uint32_t worker,
-                                                   uint32_t workers, uint32_t expert, bool gradient)
+                                                   uint32_t workers, uint32_t expert, bool gradient, bool waitReplay)
 {
     // Widen the feature panel without shortening the token-axis stores.
     // Both variants preserve the original 32-token MX scale groups.
     if (gradient && a.admission && expert < a.experts && width % 256 == 0 &&
         uint64_t(width / 256) * ((uint64_t(Rows(expert)) + 127U) / 128U) >= workers) {
-        RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert, gradient);
+        RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert, gradient, waitReplay);
     } else {
-        RequantizeTokenTiles<128, 128>(input, inputScale, output, outputScale, width, worker, workers, expert, gradient);
+        RequantizeTokenTiles<128, 128>(input, inputScale, output, outputScale, width, worker, workers, expert, gradient, waitReplay);
     }
 }

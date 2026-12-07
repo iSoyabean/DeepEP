@@ -39,10 +39,17 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, uint32_t megamoe_udma_qps)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, uint32_t megamoe_udma_qps,
+                 bool udma_port_weighted_qps)
 {
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
+    if (udma_port_weighted_qps && (!megamoe_train || !megamoe_udma_qps))
+        throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
+#ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+    if (udma_port_weighted_qps)
+        throw std::runtime_error("W8A8 UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
+#endif
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");
@@ -109,7 +116,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_udma_qps;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_udma_qps << ':'
+           << udma_port_weighted_qps;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
@@ -118,6 +126,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (megamoe_udma_qps) {
             // Each Dispatch producer owns its QP across all peers, including shared Clos queues.
             attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+            if (udma_port_weighted_qps) attr.runtime_config.udma_port_weighted_qps = ACLSHMEM_CONFIG_ENABLED;
+#endif
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, megamoe_udma_qps), "aclshmemx_set_qp_num");
         }
         if (udma && first) {

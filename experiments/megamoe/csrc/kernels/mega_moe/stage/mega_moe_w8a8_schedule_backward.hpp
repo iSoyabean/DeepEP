@@ -113,6 +113,63 @@ __aicore__ inline void FusedTrain::FenceReturnedDxDp()
     DataSyncBarrier<MemDsbT::ALL>();
 }
 
+__aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
+{
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
+    return a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+           a.world <= 128 && (a.udmaStages & stages) == stages;
+#else
+    return false;
+#endif
+}
+
+__aicore__ inline void FusedTrain::WaitReplaySource(uint32_t rank)
+{
+    if (rank == a.rank || !PeerwiseSourceReady()) return;
+    auto& cached = sourceReady_[rank / 32];
+    const uint32_t bit = 1U << (rank % 32);
+    if (cached & bit) return;
+    auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(rank) * 64));
+    while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
+    }
+    cached |= bit;
+}
+
+__aicore__ inline bool FusedTrain::UsesReplayRowReady(uint32_t expert) const
+{
+    return PeerwiseSourceReady() && (Rows(expert) + 255) / 256 <= 2 * VCores();
+}
+
+__aicore__ inline uint64_t FusedTrain::ReplayRowsReadyAddress(uint32_t expert, uint32_t group) const
+{
+    // Both counter bands are idle in saved-Gate/Up backward.
+    return FlagAddress(group < VCores() ? G1_SEQUENCE : ACTIVATION_DONE, expert, group % VCores());
+}
+
+__aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t first, uint32_t count)
+{
+    if (!UsesReplayRowReady(expert)) return;
+    while (count) {
+        const uint32_t available = 256 - first % 256;
+        const uint32_t rows = count < available ? count : available;
+        auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, first / 256));
+        AscendC::AtomicAdd(counter, static_cast<int32_t>(rows));
+        first += rows;
+        count -= rows;
+    }
+}
+
+__aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count)
+{
+    auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, group));
+    while (ReadGmByPassDCache(counter) < static_cast<int32_t>(count)) {
+        const uint64_t begin = GetSystemCycle();
+        while (GetSystemCycle() - begin < 64) {
+        }
+    }
+}
+
 // All Vector lanes finish publishing source dY/X and send their usual notifications.
 // Only AIV1 subsequently reads peer payloads. An AIV0 may start local activation
 // immediately after notifying, without participating in the AIV1 completion check.
@@ -125,7 +182,7 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
         auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.rank) * 64));
         WriteGmByPassDCache(signal, int32_t(a.generation));
     }
-    if (VCore() % 2 == 0) return;
+    if (VCore() % 2 == 0 || PeerwiseSourceReady()) return;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
     for (uint32_t rank = worker; rank < a.world; rank += workers) {
         auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(rank) * 64));
@@ -182,6 +239,10 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     SyncFunc<HardEvent::MTE3_MTE2>();
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const auto qpPlan = a.dispatchQpPlan;
+    const uint32_t lane = qpPlan ? uint32_t(I32(qpPlan, worker)) : worker;
+#endif
     uint32_t precedingTiles = 0;
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
@@ -189,6 +250,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
         if (a.saveMode == kSaveMxFp8) {
             if (!m) continue;
             const auto plan = LoadWavePlan(e, m, precedingTiles);
+            const uint32_t base = Begin(e);
             const auto transfer = [&](uint32_t row, uint32_t first, uint32_t count, bool remote) __aicore__ {
                 if (timer_) timer_->SetWave(plan.WaveId(row));
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, first, count);
@@ -197,6 +259,45 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                     reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / plan.tileM)),
                     static_cast<int32_t>(count));
             };
+            const auto transferBand = [&](uint32_t row, uint32_t first, uint32_t count, uint32_t member,
+                                          uint32_t owners) __aicore__ {
+                const auto band = MegaMoeImpl::GetBalancedTokenRange(count, member, owners);
+                if (!band.count) return;
+                first += band.start;
+                const uint32_t last = first + band.count - 1U;
+                const bool remote = uint32_t(I32(a.maps, uint64_t(base + first) * a.mapStride)) != a.rank ||
+                                    uint32_t(I32(a.maps, uint64_t(base + last) * a.mapStride)) != a.rank;
+                transfer(row, first, band.count, remote);
+            };
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (qpPlan) {
+                const uint32_t nodeFirst = a.rank / a.ranksPerNode * a.ranksPerNode;
+                const uint32_t localBegin = SourceRow(e, nodeFirst);
+                const uint32_t localEnd = SourceRow(e, nodeFirst + a.ranksPerNode);
+                plan.ForEach<true>(lane, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
+                    const uint32_t teamFirst = lane - member;
+                    const uint32_t prefix = uint32_t(I32(qpPlan, workers + teamFirst));
+                    const uint32_t before = uint32_t(I32(qpPlan, workers + lane)) - prefix;
+                    const uint32_t after = uint32_t(I32(qpPlan, workers + lane + 1U)) - prefix;
+                    const uint32_t total = uint32_t(I32(qpPlan, workers + teamFirst + owners)) - prefix;
+                    const auto transferRemote = [&](uint32_t first, uint32_t count) __aicore__ {
+                        const uint32_t from = count * before / total;
+                        const uint32_t to = count * after / total;
+                        if (to > from) transfer(row, first + from, to - from, true);
+                    };
+                    const uint32_t end = row + rows;
+                    if (localBegin == localEnd || end <= localBegin || row >= localEnd) {
+                        transferRemote(row, rows);
+                        return;
+                    }
+                    const uint32_t localFirst = row > localBegin ? row : localBegin;
+                    const uint32_t localLast = end < localEnd ? end : localEnd;
+                    transferRemote(row, localFirst - row);
+                    transferBand(row, localFirst, localLast - localFirst, member, owners);
+                    transferRemote(localLast, end - localLast);
+                });
+            } else
+#endif
             if (a.world <= workers) {
                 // Keep a source-local span per lane when each peer has dedicated AIVs.
                 // Within that span service the same canonical tile order as dHp.
@@ -222,13 +323,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                 }
             } else {
                 plan.ForEach(worker, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
-                    const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, member, owners);
-                    if (!band.count) return;
-                    const uint32_t first = row + band.start, last = first + band.count - 1;
-                    const uint32_t base = Begin(e);
-                    const bool remote = uint32_t(I32(a.maps, uint64_t(base + first) * a.mapStride)) != a.rank ||
-                                        uint32_t(I32(a.maps, uint64_t(base + last) * a.mapStride)) != a.rank;
-                    transfer(row, first, band.count, remote);
+                    transferBand(row, row, rows, member, owners);
                 });
             }
             if (timer_) timer_->SetWave(-1);
@@ -384,7 +479,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
             while (ReadGmByPassDCache(counters + 1) < columns) {
                 if (!wait) return false;
             }
-            SendDxRows(expert, row + band.start, band.count);
+            SendDxRows(expert, row + band.start, band.count, wait);
         }
         ++sequence;
         return true;
@@ -559,6 +654,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                         a.shared.mxDy.data && !a.dispatchBf16;
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
+    ReplayWindow prefetched;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool primeExpert =
         sub && replayPerExpert && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
@@ -584,39 +680,45 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             continue;
         }
         uint32_t sequence = 0;
-        ReplayWindow window;
+        ReplayWindow window = prefetched;
+        prefetched = {};
 #ifdef DEEPEP_MEGAMOE_UDMA
         const bool early = primeExpert && m;
 #else
         constexpr bool early = false;
 #endif
-        const auto publishReplay = [&]() __aicore__ {
-            MegaMoeTrainTimerPassiveScope ready(early ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m,
+        const auto publishReplay = [&](uint32_t replayVisit, uint32_t expert, uint32_t rows) __aicore__ {
+            MegaMoeTrainTimerPassiveScope ready(early ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH, expert, 0, rows,
                                                 UINT32_MAX, 256, 256, 0, 0, 0x2052);
-            PublishFlag(REPLAY_READY, 0, worker, visit + 1);
+            PublishFlag(REPLAY_READY, 0, worker, replayVisit + 1);
         };
 #ifdef DEEPEP_MEGAMOE_UDMA
-        const auto finishWindow = [&]() __aicore__ {
+        const auto finishReplay = [&](uint32_t replayVisit, uint32_t expert, ReplayWindow& read) __aicore__ {
             {
-                MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, window.first,
-                                                     window.end - window.first, UINT32_MAX, 256, 256, 0, 0, 0x2051,
-                                                     window.source);
-                aclshmemx_udma_qp_quiet(window.source, worker);
+                MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, expert, read.first,
+                                                      read.end - read.first, UINT32_MAX, 256, 256, 0, 0, 0x2051,
+                                                      read.source);
+                aclshmemx_udma_qp_quiet(read.source, worker);
             }
-            window.pending = false;
-            if (!window.more) publishReplay();
+            read.pending = false;
+            PublishReplayRows(expert, read.first, read.end - read.first);
+            if (!read.more) publishReplay(replayVisit, expert, Rows(expert));
+        };
+        const auto finishWindow = [&]() __aicore__ {
+            finishReplay(visit, e, window);
             // Preserve sends normally checked after each replay batch, once its GET no longer owns the QP.
             for (uint32_t i = 0; i < window.deferredDxChecks && combineExpert < visit; ++i) {
                 if (!SendNextDx(combineExpert, combineSequence, false)) break;
             }
         };
-        if (early) {
+        if (early && !window.started) {
             ReplaySourceRows<true>(worker, workers, e, true, visit, &combineExpert, &combineSequence, &window);
-            if (!window.pending && !window.more) publishReplay();
+            if (!window.pending && !window.more) publishReplay(visit, e, m);
         }
 #endif
         const auto consume = [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t columns) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
+            const bool overlapNext = prefetched.pending;
             if (window.pending && ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                                       FlagAddress(DB_SEQUENCE, e, worker))) < static_cast<int32_t>(sequence + 1))
                 finishWindow();
@@ -626,6 +728,17 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             ConsumeGradientTile(e, row + sub * 128, remaining < 128 ? remaining : 128, col, columns);
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();
+            // Follow the visit order while addressing each expert's canonical GM rows.
+            const uint32_t nextVisit = visit + 1;
+            if (nextVisit < a.experts) {
+                const uint32_t nextExpert = BackwardExpert(nextVisit);
+                if (overlapNext) finishReplay(nextVisit, nextExpert, prefetched);
+                if (early && !window.more && !prefetched.started && PeerwiseSourceReady() && Rows(nextExpert)) {
+                    prefetched.started = true;
+                    ReplaySourceRows<true>(worker, workers, nextExpert, true, nextVisit, nullptr, nullptr, &prefetched);
+                    if (!prefetched.pending && !prefetched.more) publishReplay(nextVisit, nextExpert, Rows(nextExpert));
+                }
+            }
 #endif
         };
         if (a.saveMode == kSaveMxFp8 && m) {
@@ -660,7 +773,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 // The column-tile Combine lane can use the replay window to return dX.
                 // AIV1 prepares token-axis dY after publishing its replay in this path.
                 if (!prepareDyOnReplayLane) PrepareDExpert(e);
-                WaitWorkers(REPLAY_READY, 0, workers, visit + 1);
+                if (!UsesReplayRowReady(e)) WaitWorkers(REPLAY_READY, 0, workers, visit + 1);
             }
             PrepareXExpert(e, false);
         } else {
@@ -673,7 +786,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                                          UINT32_MAX, 256, 256, 0, 0, 0x2000);
                     ReplaySourceRows(worker, workers, e, true, visit, &combineExpert, &combineSequence, early ? &window : nullptr);
                 }
-                if (!early || window.more) publishReplay();
+                if (!early || window.more) publishReplay(visit, e, m);
                 if (prepareDyOnReplayLane) PrepareDExpert(e);
             } else {
                 PrepareDExpert(e);
@@ -898,7 +1011,8 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
         TokenQuantRange(a.replayRows, a.xt, a.sxt, a.hidden, worker, workers, e);
     } else if (!a.tokenXProvided) {
         // Original three-tensor callback supplies only H-axis X.
-        RequantizeToken(a.xq, a.sx, a.xt, a.sxt, a.hidden, worker, workers, e);
+        RequantizeToken(a.xq, a.sx, a.xt, a.sxt, a.hidden, worker, workers, e, false,
+                        !forward && UsesReplayRowReady(e));
     }
     // Includes MTE3 completion, including empty/idle workers. Existing flag
     // space is per expert; backward entry clears forward's control state.

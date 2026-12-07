@@ -71,6 +71,11 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     uint32_t lastSource = 0xffffffffU;
     uint64_t remoteBase = 0;
     const uint32_t mapBatch = kDispatchMapElements / a.mapStride;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const bool paceGets = remote && (a.udmaStages & MegaMoeTransport::BackwardDispatch);
+#else
+    constexpr bool paceGets = false;
+#endif
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
         SyncFunc<HardEvent::S_MTE2>();
@@ -79,11 +84,17 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
         if (!a.dispatchBf16) {
-            const uint64_t offset = uint64_t(first + mapBegin) * a.hidden;
             if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
-            // One completion per peer covers the matching data and scale before dHp sees ready.
-            FetchRows<false>(maps, count, peer.xq, q + offset, a.hidden);
-            FetchRows(maps, count, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
+            // Bound the outstanding GETs on each peer/QP. Data and scale both
+            // land in their final planes before the existing dHp ready signal.
+            const uint32_t window = paceGets ? 32 : count;
+            for (uint32_t done = 0; done < count; done += window) {
+                const uint32_t n = count - done < window ? count - done : window;
+                const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;
+                const auto records = maps[done * a.mapStride];
+                FetchRows<false>(records, n, peer.xq, q + offset, a.hidden);
+                FetchRows(records, n, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
+            }
             continue;
         }
 #ifdef DEEPEP_MEGAMOE_UDMA

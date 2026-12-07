@@ -119,7 +119,7 @@ class W8A8BackwardPlan {
 public:
     W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn, int64_t topk,
                      int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts,
-                     int64_t ranks_per_node = 0);
+                     int64_t ranks_per_node = 0, const std::vector<int64_t>& dispatch_qp_weights = {});
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
@@ -148,6 +148,7 @@ private:
     int64_t window_bytes_ = 0;
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;
+    torch::Tensor dispatch_qp_plan_;
     uint64_t ffts_;
 };
 

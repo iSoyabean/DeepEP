@@ -269,7 +269,7 @@ BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8 | MTE | MTE | MTE | MTE | UDMA |
+| W8A8（mask 14） | MTE | UDMA | UDMA | UDMA | MTE |
 | BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。普通 W8A8 训练以完整 token 行发送 Y 和 dX，反向按 256 行及尾组发布就绪。FlexBal 的物理专家使用 MTE Combine 时，前向 Y 和反向 dX 会在列块就绪后发送，对应的 UDMA Combine 使用整行。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
@@ -426,7 +426,9 @@ python -m pytest experiments/megamoe/tests -q
 
 BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和对应的反向分别采样，进入每个阶段前先等各卡完成上一阶段。两种模式都统计 profiler 中融合 kernel 的 Duration，每轮取最慢 rank，再计算 P50。
 
-正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。需要对齐设备启动时，用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建测试 wheel，再在验证脚本中指定 `--kernel-benchmark device`。只有此采样模式会在计算流上紧邻 kernel 发射前插入设备 barrier。各 rank 的 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。加 `--timer` 时以相同方式另采一对前反向。
+正式 wheel 默认以 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=OFF` 构建。启动训练前，所有 EP rank 可统一设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`（也接受 `ON`），在 BF16 和 W8A8 训练前后向的计算流上紧邻 kernel 发射前插入设备 barrier。该运行时选项默认关闭，任何构建都可使用。启用时，各 rank 必须按相同顺序调用算子。
+
+验证脚本的 `--kernel-benchmark device` 会在采样阶段启用同一个 barrier，并通过 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。该脚本选项使用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建的测试 wheel。做 host/device 对照时，请取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`。加 `--timer` 时以相同方式另采一对前反向。
 
 W8A8 训练示例（8 卡）：
 

@@ -18,7 +18,7 @@ __aicore__ inline void FusedTrain::RetireDxPut()
 }
 #endif
 
-__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows)
+__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain)
 {
     const uint32_t start = Begin(expert) + row;
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
@@ -51,9 +51,44 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             const auto dst = Peer(target, peer.result);
             MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + first,
                                                 end - first, UINT32_MAX, 256, 256, 0, 0, target == a.rank ? 0x4232 : 0x4233, target);
-            for (uint32_t i = first; i < end; ++i)
-                Copy(reinterpret_cast<uint64_t>(dst) + slot(i) * rowBytes,
-                     reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
+            constexpr uint32_t slotBytes = 16 * 1024;
+            const bool crossNode = a.ranksPerNode && target / a.ranksPerNode != a.rank / a.ranksPerNode;
+            if (drain && crossNode && end - first > 1 && rowBytes <= slotBytes && rowBytes % 32 == 0) {
+                GlobalTensor<uint8_t> input, output;
+                input.SetGlobalBuffer(src);
+                output.SetGlobalBuffer(dst);
+                input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                const DataCopyExtParams copyParams{1, rowBytes, 0, 0, 0};
+                const DataCopyPadExtParams<uint8_t> padding{false, 0, 0, 0};
+
+                // Borrow UB [0, 32 KiB) only for this peer segment. Finish
+                // accesses by the previous stage before queuing the first load.
+                SyncFunc<HardEvent::S_MTE2>();
+                SyncFunc<HardEvent::V_MTE2>();
+                SyncFunc<HardEvent::MTE3_MTE2>();
+                for (uint32_t i = first; i < end; ++i) {
+                    const uint32_t rowInSegment = i - first;
+                    const uint32_t buffer = rowInSegment % 2;
+                    const auto event = buffer ? EVENT_ID1 : EVENT_ID0;
+                    LocalTensor<uint8_t> rowUb{TPosition::VECIN, buffer * slotBytes, slotBytes};
+                    if (rowInSegment >= 2) WaitFlag<HardEvent::MTE3_MTE2>(event);
+                    DataCopyPad(rowUb, input[uint64_t(i) * rowBytes], copyParams, padding);
+                    SetFlag<HardEvent::MTE2_MTE3>(event);
+                    WaitFlag<HardEvent::MTE2_MTE3>(event);
+                    DataCopyPad(output[slot(i) * rowBytes], rowUb, copyParams);
+                    SetFlag<HardEvent::MTE3_MTE2>(event);
+                }
+                // Both slots were used. Consume both events before releasing
+                // the UB to replay or activation, and retain actual send completion.
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+                SyncFunc<HardEvent::MTE3_S>();
+            } else {
+                for (uint32_t i = first; i < end; ++i)
+                    Copy(reinterpret_cast<uint64_t>(dst) + slot(i) * rowBytes,
+                         reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
+            }
         }
         first = end;
     }
