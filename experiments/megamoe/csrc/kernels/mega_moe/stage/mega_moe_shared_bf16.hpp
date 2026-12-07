@@ -308,7 +308,7 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.recompute) Projections(s, resource);
-    Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+    Matmul<Row, Row, true, true, false, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)

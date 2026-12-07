@@ -1173,7 +1173,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     // GmOutput selects GM dHp for saved Gate/Up or a row-owned recompute epilogue. Otherwise the dual
     // target copier selects a paired AIV UB slot through Fixpipe subBlockId;
     // the AIC keeps one BlockMmad instance and L1/L0 event state machine.
-    BackwardGroupMatmulParam<RowMajor, WeightLayout, GmOutput ? 0U : DUAL_AIV_TARGET, GmOutput, GmOutput> gmm2Params;
+    BackwardGroupMatmulParam<RowMajor, WeightLayout, GmOutput ? 0U : DUAL_AIV_TARGET, GmOutput, GmOutput, GmOutput> gmm2Params;
     cumMRows_ = 0;
     preOffset_ = 0;
     // P1 GEMM produces dHp, not dh: canonical dHp = dO @ W2 is
@@ -1282,7 +1282,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
                 precedingTiles += plan.tiles;
                 const uint32_t columns = (n_ / 2 + L1_TILE_N - 1U) / L1_TILE_N;
-                startBlockIdx = (startBlockIdx + uint64_t(plan.tiles) * columns) % blockNum_;
+                const uint64_t stepTiles = (g_coreType == AscendC::AIC) ? ((static_cast<uint64_t>(rows) + 255ULL) / 256ULL)
+                                                                        : static_cast<uint64_t>(plan.tiles);
+                startBlockIdx = (startBlockIdx + stepTiles * columns) % blockNum_;
             } else {
                 GMM2GradSwiGLUGradGM(
                     gmm2Params, epilogueOp_, problemShape_, gmmAddrInfo,
