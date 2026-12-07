@@ -14,6 +14,8 @@ using Arch = Catlass::Arch::Ascend950;
 using Policy = MegaMoeBF16ForwardCatlassImpl::DispatchPolicy;
 using L1 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<256>>;
 using L0 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<64>>;
+using WideL1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
+using WideL0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
 using Swizzle = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 
 static constexpr Reg::DivSpecificMode kDivMode{Reg::MaskMergeMode::ZEROING, true};
@@ -41,19 +43,23 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL
 
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
-template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false>
+template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false,
+          bool WideM = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
                               const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr,
                               __gm__ int32_t* rowReady = nullptr)
 {
+    using L1Shape = std::conditional_t<WideM, WideL1, L1>;
+    using L0Shape = std::conditional_t<WideM, WideL0, L0>;
     using MM =
-        Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
+        Catlass::Gemm::Block::BlockMmadTla<Policy, L1Shape, L0Shape, bfloat16_t, bfloat16_t, bfloat16_t, void,
+                                           Copy<LA, LB>>;
     MM mm(resource);
     auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
-    constexpr uint32_t tileM = MegaMoeImpl::kSharedDownRows;
+    constexpr uint32_t tileM = WideM ? 256U : MegaMoeImpl::kSharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kSharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
     uint32_t readyChunk = UINT32_MAX;
@@ -317,13 +323,13 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
 
 __aicore__ inline void BackwardSharedDx(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
-    Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+    Matmul<Row, Row, false, true, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
 
 __aicore__ inline void BackwardSharedWeightGrads(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
-    Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
-    Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    Matmul<Col, Row, true, false, false, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    Matmul<Col, Row, false, true, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
 }
 
 __aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR sharedSync,
