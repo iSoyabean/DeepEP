@@ -109,6 +109,15 @@ public:
         }
         DataSyncBarrier<MemDsbT::ALL>();
     }
+    __aicore__ inline void AicBarrier(uint32_t slot)
+    {
+        auto* flag = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (10U + slot) * INT_CACHELINE;
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(flag, int32_t(1));
+        while (ReadGmByPassDCache(flag) < static_cast<int32_t>(blockNum_)) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
     __aicore__ inline void Aiv0CrossRankSync(uint32_t barrierSlot)
     {
         auto* arrivals = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.ptrBase);
@@ -1354,10 +1363,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     epilogueDw1Expert_ = -1;
     bool hasPendingDx = false;
     uint32_t pendingDxExpert = 0;
+    uint32_t dxDoneCount = 0;
     int64_t pendingDxRows = 0;
     int64_t pendingDxRowBase = 0;
     int64_t epilogueDw1Rows = 0;
     int64_t epilogueDw1RowBase = 0;
+    bool epilogueDw1IsSharedHome = false;
     vecSetSyncCom_ = 0;
     gmm2PingPongIdx_ = 0;
     cumMRows_ = 0;
@@ -1418,8 +1429,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
 
             // GM dX aliases dO, whereas the independent UB ring has no dO readers.
             if (!ring) AtomicAdd(doReleased, int32_t(1));
-            const bool earlyDw1 =
-                gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx));
+            // Only compute remote replica dW1 early in P2 so Owner's cross-rank Reduce
+            // receives remote partials immediately; Owner's own SharedHome dW1 runs in P3
+            // (prioritized before regular Home) so Owner's dX/Combine is never delayed.
+            const bool earlyDw1 = gradients_.map && (expertIdx >= gradients_.home);
             if (earlyDw1) {
                 BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
                 auto dwShape = problemShape_;
@@ -1430,10 +1443,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx, rowBase);
                 GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
                 PipeBarrier<PIPE_ALL>();
-            } else if (!ring && epilogueDw1Expert_ < 0) {
-                epilogueDw1Expert_ = static_cast<int32_t>(expertIdx);
-                epilogueDw1Rows = rows;
-                epilogueDw1RowBase = rowBase;
+            } else if (!ring) {
+                const bool isSharedHome = gradients_.map && gradients_.SharedHome(expertIdx);
+                if (epilogueDw1Expert_ < 0 || (isSharedHome && !epilogueDw1IsSharedHome)) {
+                    epilogueDw1Expert_ = static_cast<int32_t>(expertIdx);
+                    epilogueDw1Rows = rows;
+                    epilogueDw1RowBase = rowBase;
+                    epilogueDw1IsSharedHome = isSharedHome;
+                }
             }
             if (!ring) {
                 // Stagger GM dX by 1 expert: dW2[expertIdx] already hid the 32-core
@@ -1463,6 +1480,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                         dxParams, params_, dxShape, dxAddr,
                         bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                         pendingDxExpert, pendingDxReady);
+                    ++dxDoneCount;
+                    // Re-align all 32 AIC cores once mid-P2 to prevent L2-cache straggler snowballs.
+                    if (dxDoneCount == 4U) {
+                        AicBarrier(0U);
+                    }
                 }
                 hasPendingDx = true;
                 pendingDxExpert = expertIdx;
@@ -1530,6 +1552,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 dxParams, params_, dxShape, dxAddr,
                 bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                 pendingDxExpert, pendingDxReady);
+            AicBarrier(1U);
         }
     }
 }
@@ -1542,31 +1565,34 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
     Bf16GMMAddrInfo gmmAddrInfo{};
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> gmm1Params;
-    cumMRows_ = 0;
-    preOffset_ = 0;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
-        if (!UpdateGroupParams(expertIdx)) {
-            continue;
+    const uint32_t passes = gradients_.map ? 2U : 1U;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
+            if (gradients_.map) {
+                const bool isSharedHome = gradients_.SharedHome(expertIdx);
+                // Pass 0: SharedHome experts FIRST so Owner's AIV1 Reduce finishes early.
+                // Pass 1: Regular Home experts LAST to cushion AIV1 Reduce tail.
+                if ((pass == 0U) != isSharedHome) continue;
+            }
+            int64_t rowBase = 0;
+            const int64_t me = ExpertRows(expertIdx, rowBase);
+            if (me <= 0) continue;
+            if ((gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
+                 expertIdx >= gradients_.home) ||
+                static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
+                continue;
+            }
+            if constexpr (TransW) {
+                Get<M_VALUE>(problemShape_) = n_;
+                Get<N_VALUE>(problemShape_) = k_;
+            } else {
+                Get<M_VALUE>(problemShape_) = k_;
+                Get<N_VALUE>(problemShape_) = n_;
+            }
+            Get<K_VALUE>(problemShape_) = me;
+            UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW1, expertIdx, rowBase);
+            GMM1DW(gmm1Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
         }
-        if ((gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
-             (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) ||
-            static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
-            cumMRows_ += Get<M_VALUE>(problemShape_);  // Already delivered before dX.
-            continue;
-        }
-        // Save Me before remapping GEMM dimensions; address bookkeeping still uses token rows.
-        const int64_t me = Get<M_VALUE>(problemShape_);
-        if constexpr (TransW) {
-            Get<M_VALUE>(problemShape_) = n_;
-            Get<N_VALUE>(problemShape_) = k_;
-        } else {
-            Get<M_VALUE>(problemShape_) = k_;
-            Get<N_VALUE>(problemShape_) = n_;
-        }
-        Get<K_VALUE>(problemShape_) = me;
-        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW1, expertIdx);
-        GMM1DW(gmm1Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
-        cumMRows_ += me;
     }
 }
 
