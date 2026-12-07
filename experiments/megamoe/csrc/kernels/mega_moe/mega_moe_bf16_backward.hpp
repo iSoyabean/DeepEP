@@ -386,6 +386,7 @@ private:
             scheduledCount_ = count;
             staggeredReplicaSchedule_ = true;
             dynamicReplicaSchedule_ = true;
+            usePerExpertBorrow_ = true;
             return;
         }
         bool used[64] = {};
@@ -566,6 +567,7 @@ private:
     int32_t vecSetSyncCom_ = 0;
     uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
+    uint32_t borrowedDw2PerExpert_[64] = {};
     int64_t cumMRows_ = 0;
     int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
@@ -574,6 +576,7 @@ private:
     bool w1PreRestored_ = false;
     bool staggeredReplicaSchedule_ = false;
     bool dynamicReplicaSchedule_ = false;
+    bool usePerExpertBorrow_ = false;
     uint32_t scheduledCount_ = 0;
     uint32_t shimEnd_ = 0;
     mutable uint8_t scheduleOrder_[64] = {};
@@ -828,8 +831,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
     int32_t ping = 0;
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-    plan.ForEach(blockIdx_, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
-        const auto band = GetBalancedTokenRange(rows, member, owners);
+    plan.ForEach((blockIdx_ + expert * 7U) % blockNum_,
+                 [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
+                     const uint32_t rotated = (member + expert + plan.WaveId(row)) % owners;
+                     const auto band = GetBalancedTokenRange(rows, rotated, owners);
         if (!band.count) return;
         if (timer_) {
             timer_->SetWave(plan.WaveId(row));
@@ -1202,7 +1207,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 // Each AIC takes a prefix of its own P2 output tiles, preserving the complete expert K.
                 auto borrow = [&](__gm__ int32_t* priority, uint32_t arrivals) __aicore__ {
                     if constexpr (g_coreType == AscendC::AIC) {
-                        if (dynamicReplicaSchedule_) return false;
                         while (donorVisit < visit) {
                             uint32_t donor;
                             if (!SelectExpert(donorVisit, donor)) {
@@ -1224,9 +1228,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                                  static_cast<uint32_t>(rows)},
                                 Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
                             const uint32_t total = sched.GetCoreLoops();
-                            const uint32_t offset = (gmm2Params.blockIdx + blockNum_ - donorStart) % blockNum_;
+                            const uint32_t curStart = usePerExpertBorrow_ ? ((donor * 16U) % blockNum_) : donorStart;
+                            const uint32_t curDone = usePerExpertBorrow_ ? borrowedDw2PerExpert_[donor] : donorDone;
+                            const uint32_t offset = (gmm2Params.blockIdx + blockNum_ - curStart) % blockNum_;
                             const uint32_t owned = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
-                            if (donorDone == owned) {
+                            if (curDone == owned) {
                                 ++donorVisit;
                                 donorDone = 0;
                                 donorStart = (donorStart + total) % blockNum_;
@@ -1240,14 +1246,18 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             UpdateGlobalBuffer(addr, BW_PHASE_DW2, donor, donorBase);
                             using DhpMmad = typename decltype(gmm2Params)::BlockMmad;
                             gmm2Params.blockMmad.~DhpMmad();
-                            uint32_t start = donorStart, completed = 0;
+                            uint32_t start = curStart, completed = 0;
                             {
                                 BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true> dw;
-                                GMM2DW(dw, shape, addr, start, donor, donorDone, 1, priority, arrivals, &completed);
+                                GMM2DW(dw, shape, addr, start, donor, curDone, 1, priority, arrivals, &completed);
                             }
                             new (&gmm2Params.blockMmad) DhpMmad(gmm2Params.resource);
-                            donorDone += completed;
-                            borrowedDw2Tiles_ += completed;
+                            if (usePerExpertBorrow_) {
+                                borrowedDw2PerExpert_[donor] += completed;
+                            } else {
+                                donorDone += completed;
+                                borrowedDw2Tiles_ += completed;
+                            }
                             return completed != 0;
                         }
                     }
@@ -1376,17 +1386,24 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW2, expertIdx);
                 uint32_t skip = 0;
-                if (borrowedDw2Tiles_ != 0) {
-                    const uint32_t mm = Get<M_VALUE>(dwShape), nn = Get<N_VALUE>(dwShape);
-                    BlockScheduler sched({mm, nn, static_cast<uint32_t>(rows)},
-                                         Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
-                    const uint32_t total = sched.GetCoreLoops();
-                    const uint32_t offset = (dw2Params.blockIdx + blockNum_ - dw2StartBlockIdx) % blockNum_;
-                    const uint32_t local = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
-                    skip = borrowedDw2Tiles_ < local ? borrowedDw2Tiles_ : local;
-                    borrowedDw2Tiles_ -= skip;
+                if (usePerExpertBorrow_) {
+                    uint32_t start = (expertIdx * 16U) % blockNum_;
+                    skip = borrowedDw2PerExpert_[expertIdx];
+                    borrowedDw2PerExpert_[expertIdx] = 0;
+                    GMM2DW(dw2Params, dwShape, dwAddr, start, expertIdx, skip);
+                } else {
+                    if (borrowedDw2Tiles_ != 0) {
+                        const uint32_t mm = Get<M_VALUE>(dwShape), nn = Get<N_VALUE>(dwShape);
+                        BlockScheduler sched({mm, nn, static_cast<uint32_t>(rows)},
+                                             Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+                        const uint32_t total = sched.GetCoreLoops();
+                        const uint32_t offset = (dw2Params.blockIdx + blockNum_ - dw2StartBlockIdx) % blockNum_;
+                        const uint32_t local = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
+                        skip = borrowedDw2Tiles_ < local ? borrowedDw2Tiles_ : local;
+                        borrowedDw2Tiles_ -= skip;
+                    }
+                    GMM2DW(dw2Params, dwShape, dwAddr, dw2StartBlockIdx, expertIdx, skip);
                 }
-                GMM2DW(dw2Params, dwShape, dwAddr, dw2StartBlockIdx, expertIdx, skip);
                 PipeBarrier<PIPE_ALL>();  // retire this core's dO reads and dW2 writes
             }
 
@@ -2151,9 +2168,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                                 } else if (lead <= 0) {
                                     panels = 2U;
                                 } else if (lead == 1) {
-                                    panels = 6U;
+                                    panels = 4U;
                                 } else {
-                                    panels = 8U;
+                                    panels = 5U;
                                 }
                                 WriteGmByPassDCache(W2StepSlot(visit), static_cast<int32_t>(panels) + 1);
                             }
