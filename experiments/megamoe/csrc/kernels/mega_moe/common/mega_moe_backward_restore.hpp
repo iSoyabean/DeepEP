@@ -347,6 +347,33 @@ struct W2PanelStepper {
         }
     }
 
+    __aicore__ inline bool IsSlotDoneLocal(uint32_t physSlot) const
+    {
+        if (!enabled || physSlot < home) return true;
+        const uint32_t s = physSlot - home;
+        return s >= replicas || slot > s;
+    }
+
+    __aicore__ inline bool IsSlotReadyAllWorkers(uint32_t physSlot) const
+    {
+        if (!enabled || physSlot < home) return true;
+        const uint32_t s = physSlot - home;
+        if (s >= replicas) return true;
+        const uint32_t lastPanel = w2Panels - 1U;
+        for (uint32_t w = 0U; w < workers; ++w) {
+            if (AscendC::ReadGmByPassDCache(
+                    PanelFlag(readyBase, s, 1U, lastPanel, w1Panels, w2Panels, w, workers)) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    __aicore__ inline uint32_t RemainingPanels() const
+    {
+        return Pending() ? ((replicas - slot) * w2Panels - panel) : 0U;
+    }
+
     __aicore__ inline void Drain()
     {
         if (Pending()) StepPanels(replicas * w2Panels);

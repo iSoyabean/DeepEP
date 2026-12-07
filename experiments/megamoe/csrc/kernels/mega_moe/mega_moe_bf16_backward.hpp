@@ -295,6 +295,22 @@ private:
         if (!UseStagedWave(0) || aivCoreIdx_ >= expertPerRank_) return;
         const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
+        if (dynamicReplicaSchedule_) {
+            uint32_t nonempty = 0;
+            for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
+                int64_t base;
+                const int64_t rows = ExpertRows(expert, base);
+                if (rows <= 0) continue;
+                if (expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(nonempty)) {
+                    const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
+                    AtomicAdd(WaveChunkSlot(expert),
+                              static_cast<int32_t>(plan.SelectChunkTiles(prefix, worldSize_, expertPerRank_, expert,
+                                                                         params_.tilingData->dispatchRanksPerNode)));
+                }
+                ++nonempty;
+            }
+            return;
+        }
         uint32_t nonempty = 0;
         for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
             uint32_t expert;
@@ -333,15 +349,43 @@ private:
         return params_.tilingData->replaySourceX && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
 
-    // Build 3-bucket schedule (Home shim -> Replica/SharedHome -> Remaining Home)
-    // when in-kernel backward replica restore runs without a fused shared expert.
+    __aicore__ inline __gm__ int32_t* DynamicOrderSlot(uint32_t visit) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrDynamicSchedule) + visit * INT_CACHELINE;
+    }
+    __aicore__ inline __gm__ int32_t* W2StepSlot(uint32_t visit) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrDynamicSchedule) + (64U + visit) * INT_CACHELINE;
+    }
+    __aicore__ inline __gm__ int32_t* AicDoneSlot() const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrDynamicSchedule) + 128U * INT_CACHELINE;
+    }
+
+    // Build dynamic ready-expert schedule (for saved modes: runtime-decided by AIV0 core 0
+    // based on actual W2 readiness and live AIC watermark, zero hardcoded BW constants)
+    // or fallback static 3-bucket schedule (for save=none).
     __aicore__ inline void InitStaggeredReplicaSchedule()
     {
         staggeredReplicaSchedule_ = false;
+        dynamicReplicaSchedule_ = false;
         scheduledCount_ = 0;
         shimEnd_ = 0;
         if (w2PreRestored_ || params_.tilingData->restoreReplicasInKernel == 0U ||
             bwWs_.ptrRestoreReady == nullptr || gradients_.map == nullptr || expertPerRank_ > 64U) {
+            return;
+        }
+        if (bwWs_.ptrDynamicSchedule != nullptr && savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
+            uint32_t count = 0;
+            for (uint32_t e = 0U; e < expertPerRank_; ++e) {
+                int64_t base = 0;
+                if (ExpertRows(e, base) > 0) {
+                    scheduleOrder_[count++] = 0xFF;
+                }
+            }
+            scheduledCount_ = count;
+            staggeredReplicaSchedule_ = true;
+            dynamicReplicaSchedule_ = true;
             return;
         }
         bool used[64] = {};
@@ -349,7 +393,7 @@ private:
         int64_t shimRows = 0;
         constexpr uint32_t kMaxShimExperts = 3U;
         constexpr int64_t kShimMinRows = 10240;
-        // Bucket 0: 1-2 non-empty home experts (preferring non-SharedHome first) as a compute shim to hide W2 fetch.
+        // Bucket 0: non-empty home experts (preferring non-SharedHome first) as a compute shim to hide W2 fetch.
         for (uint32_t pass = 0U; pass < 2U && count < kMaxShimExperts && shimRows < kShimMinRows; ++pass) {
             for (uint32_t e = 0U; e < gradients_.home && e < expertPerRank_; ++e) {
                 if (used[e]) continue;
@@ -395,6 +439,13 @@ private:
     {
         if (staggeredReplicaSchedule_) {
             if (visit >= scheduledCount_) return false;
+            if (dynamicReplicaSchedule_ && scheduleOrder_[visit] == 0xFF) {
+                int32_t encoded = 0;
+                do {
+                    encoded = ReadGmByPassDCache(DynamicOrderSlot(visit));
+                } while (encoded == 0);
+                scheduleOrder_[visit] = static_cast<uint8_t>(encoded - 1);
+            }
             expert = scheduleOrder_[visit];
             return true;
         }
@@ -522,9 +573,10 @@ private:
     bool w2PreRestored_ = false;
     bool w1PreRestored_ = false;
     bool staggeredReplicaSchedule_ = false;
+    bool dynamicReplicaSchedule_ = false;
     uint32_t scheduledCount_ = 0;
     uint32_t shimEnd_ = 0;
-    uint8_t scheduleOrder_[64] = {};
+    mutable uint8_t scheduleOrder_[64] = {};
     GM_ADDR gradWeight1GmAddr_{nullptr};
     GM_ADDR gradWeight2GmAddr_{nullptr};
     GM_ADDR gradTopkWeightsGmAddr_{nullptr};
@@ -1216,6 +1268,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                     expertIdx, expertRowBase, dispatchFlag, dispatchTarget,
                     reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDHpReady) + expertIdx * INT_CACHELINE);
             }
+            if constexpr (g_coreType == AscendC::AIC) {
+                if (dynamicReplicaSchedule_ && blockIdx_ == 0) {
+                    WriteGmByPassDCache(AicDoneSlot(), static_cast<int32_t>(visit + 1));
+                }
+            }
             if constexpr (g_coreType == AscendC::AIV) {
                 // Idle AIVs must also publish completion after dZ/Hp/partial stores retire.
                 PipeBarrier<PIPE_ALL>();
@@ -1899,20 +1956,36 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                         const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
                         uint32_t nonempty = 0;
-                        for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
-                            uint32_t expert;
-                            if (!SelectExpert(visit, expert)) continue;
-                            int64_t base;
-                            const int64_t rows = ExpertRows(expert, base);
-                            if (rows <= 0) continue;
-                            if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
-                                const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
-                                AtomicAdd(WaveChunkSlot(expert),
-                                          static_cast<int32_t>(plan.SelectChunkTiles(
-                                              prefix, worldSize_, expertPerRank_, expert,
-                                              params_.tilingData->dispatchRanksPerNode)));
+                        if (dynamicReplicaSchedule_) {
+                            for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
+                                int64_t base;
+                                const int64_t rows = ExpertRows(expert, base);
+                                if (rows <= 0) continue;
+                                if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
+                                    const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
+                                    AtomicAdd(WaveChunkSlot(expert),
+                                              static_cast<int32_t>(plan.SelectChunkTiles(
+                                                  prefix, worldSize_, expertPerRank_, expert,
+                                                  params_.tilingData->dispatchRanksPerNode)));
+                                }
+                                ++nonempty;
                             }
-                            ++nonempty;
+                        } else {
+                            for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+                                uint32_t expert;
+                                if (!SelectExpert(visit, expert)) continue;
+                                int64_t base;
+                                const int64_t rows = ExpertRows(expert, base);
+                                if (rows <= 0) continue;
+                                if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
+                                    const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
+                                    AtomicAdd(WaveChunkSlot(expert),
+                                              static_cast<int32_t>(plan.SelectChunkTiles(
+                                                  prefix, worldSize_, expertPerRank_, expert,
+                                                  params_.tilingData->dispatchRanksPerNode)));
+                                }
+                                ++nonempty;
+                            }
                         }
                     }
                     {
@@ -1994,12 +2067,65 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 const uint32_t w2StepBudget = (shimEnd_ > 0U)
                                                   ? ((w2PanelsTotal + shimEnd_) / (shimEnd_ + 1U))
                                                   : w2PanelsTotal;
+                // Dynamic ready-expert pools on AIV0 core 0 (zero hardcoded BW constants):
+                // - priorityPool: Replica + SharedHome experts (selected immediately once W2 is 100% ready on all 32 workers)
+                // - homePool: regular Home experts (automatically serve as dynamic compute shims while W2 is in flight)
+                uint8_t priorityPool[64] = {};
+                uint8_t homePool[64] = {};
+                bool priorityDone[64] = {};
+                uint32_t priorityCount = 0U;
+                uint32_t homeCount = 0U;
+                uint32_t homeCursor = 0U;
+                if (dynamicReplicaSchedule_ && blockIdx_ == 0U) {
+                    for (uint32_t e = 0U; e < expertPerRank_; ++e) {
+                        int64_t base = 0;
+                        if (ExpertRows(e, base) <= 0) continue;
+                        if (e >= gradients_.home || gradients_.SharedHome(e)) {
+                            priorityPool[priorityCount++] = static_cast<uint8_t>(e);
+                        } else {
+                            homePool[homeCount++] = static_cast<uint8_t>(e);
+                        }
+                    }
+                }
                 cumMRows_ = 0;
                 preOffset_ = 0;
                 uint32_t nonemptyOrdinal = 0;
                 uint32_t precedingTiles = 0;
                 for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
-                    if (staggeredReplicaSchedule_ && visit == shimEnd_) {
+                    if (dynamicReplicaSchedule_ && blockIdx_ == 0U) {
+                        int32_t chosen = -1;
+                        // 1. Prefer any pending SharedHome or W2-ready Replica expert.
+                        // Also reserve at least half of Home experts for Bucket 2 (to hide Owner's
+                        // cross-rank gradients_.Reduce) once AIV0 core 0 has already finished W2 for e.
+                        const uint32_t minTailHomes = homeCount / 2U;
+                        const bool hitTailReserve = (homeCount - homeCursor) <= minTailHomes;
+                        for (uint32_t i = 0U; i < priorityCount; ++i) {
+                            if (priorityDone[i]) continue;
+                            const uint32_t e = priorityPool[i];
+                            if (e < gradients_.home || w2Stepper.IsSlotReadyAllWorkers(e) ||
+                                (hitTailReserve && w2Stepper.IsSlotDoneLocal(e))) {
+                                chosen = static_cast<int32_t>(e);
+                                priorityDone[i] = true;
+                                break;
+                            }
+                        }
+                        // 2. Otherwise pick the next Home expert as an automatic dynamic shim.
+                        if (chosen < 0 && homeCursor < homeCount) {
+                            chosen = static_cast<int32_t>(homePool[homeCursor++]);
+                        }
+                        // 3. Fallback if all Home experts are exhausted: pick the next pending replica.
+                        if (chosen < 0) {
+                            for (uint32_t i = 0U; i < priorityCount; ++i) {
+                                if (!priorityDone[i]) {
+                                    chosen = static_cast<int32_t>(priorityPool[i]);
+                                    priorityDone[i] = true;
+                                    break;
+                                }
+                            }
+                        }
+                        WriteGmByPassDCache(DynamicOrderSlot(visit), chosen + 1);
+                    }
+                    if (!dynamicReplicaSchedule_ && staggeredReplicaSchedule_ && visit == shimEnd_) {
                         runP0Restore();
                     }
                     uint32_t expertIdx;
@@ -2016,11 +2142,30 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     ++nonemptyOrdinal;
                     cumMRows_ += Get<M_VALUE>(problemShape_);
                     if (useInterleavedW2 && w2Stepper.Pending()) {
-                        if (visit < shimEnd_) {
+                        if (dynamicReplicaSchedule_) {
+                            if (blockIdx_ == 0U) {
+                                const int32_t aicDone = ReadGmByPassDCache(AicDoneSlot());
+                                const int32_t lead = static_cast<int32_t>(visit + 1U) - aicDone;
+                                uint32_t panels = 0U;
+                                if (homeCursor >= homeCount) {
+                                    panels = w2Stepper.RemainingPanels();
+                                } else if (lead <= 0) {
+                                    panels = 2U;
+                                } else if (lead == 1) {
+                                    panels = 6U;
+                                } else {
+                                    panels = 8U;
+                                }
+                                WriteGmByPassDCache(W2StepSlot(visit), static_cast<int32_t>(panels) + 1);
+                            }
+                            int32_t encodedStep = 0;
+                            do {
+                                encodedStep = ReadGmByPassDCache(W2StepSlot(visit));
+                            } while (encodedStep == 0);
+                            w2Stepper.StepPanels(static_cast<uint32_t>(encodedStep - 1));
+                        } else if (visit < shimEnd_) {
                             w2Stepper.StepPanels(w2StepBudget);
                         } else {
-                            // Finish remaining tail panels right after dispatching the first replica expert
-                            // (its early panels 0..20 are already ready so AIC runs without waiting).
                             w2Stepper.Drain();
                         }
                     }
