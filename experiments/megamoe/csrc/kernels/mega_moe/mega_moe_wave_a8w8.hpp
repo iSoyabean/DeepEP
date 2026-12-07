@@ -169,6 +169,7 @@ private:
     __aicore__ inline void DispatchAndSendReadyRows();
     __aicore__ inline void PullForwardReplica(uint32_t matrix, uint32_t firstRow = 0,
                                               uint32_t limitRow = UINT32_MAX);
+    __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave);
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
@@ -760,6 +761,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!more) break;
             if (sentWaves < producedWaves) send(false);
         }
+        PullWaveReplicaW1(range, producedWaves);
         produced = range.end;
         ++producedWaves;
         if (sentWaves < producedWaves) send(false);
@@ -781,6 +783,28 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullFor
                   tokenDispatchScratch_.copyTmpBaseAddr, false, matrix,
                   tokenDispatchConfig_.slotBytes < 16384U ? tokenDispatchConfig_.slotBytes : 16384U,
                   firstRow, limitRow);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWaveReplicaW1(
+    const ExpertTokenRange& range, uint32_t wave)
+{
+    if (replica_.desc) {
+        const uint32_t f = params_.tilingData->hiddenDim / 2;
+        const bool staged = shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush();
+        if (staged && nextW1Row_ < f) {
+            // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
+            // Finish all stripes as soon as a wave reaches the replica half so
+            // no ready-flag consumer can depend on a future dispatch wave.
+            const bool reachesReplica = range.end.expertIdx >=
+                                        static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+            const uint32_t limit = reachesReplica || f - nextW1Row_ < 512 ? f : nextW1Row_ + 512;
+            PullForwardReplica(0, nextW1Row_, limit);
+            nextW1Row_ = limit;
+        } else if (!staged && wave == 0) {
+            PullForwardReplica(0);
+        }
+    }
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -806,22 +830,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
                        CombineQuantMode == COMBINE_NO_QUANT>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
-    if (replica_.desc) {
-        const uint32_t f = params_.tilingData->hiddenDim / 2;
-        const bool staged = shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush();
-        if (staged && nextW1Row_ < f) {
-            // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
-            // Finish all stripes as soon as a wave reaches the replica half so
-            // no ready-flag consumer can depend on a future dispatch wave.
-            const bool reachesReplica = dispatchRange.end.expertIdx >=
-                                        static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
-            const uint32_t limit = reachesReplica || f - nextW1Row_ < 512 ? f : nextW1Row_ + 512;
-            PullForwardReplica(0, nextW1Row_, limit);
-            nextW1Row_ = limit;
-        } else if (!staged && wave == 0) {
-            PullForwardReplica(0);
-        }
-    }
+    PullWaveReplicaW1(dispatchRange, wave);
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
     dispatchPosition = dispatchRange.end;
     return dispatchPosition;
