@@ -365,16 +365,18 @@ __aicore__ inline void RunDeferredSharedDx(const SharedBF16Args& s, GM_ADDR shar
 {
     if constexpr (g_coreType == AIC) {
         auto* aiv1Done = reinterpret_cast<__gm__ int32_t*>(sharedSync) + MegaMoeImpl::INT_CACHELINE;
+        auto* sharedDxDone = reinterpret_cast<__gm__ int32_t*>(sharedSync) + 15U * MegaMoeImpl::INT_CACHELINE;
         const int32_t target = static_cast<int32_t>(GetBlockNum());
         while (ReadGmByPassDCache(aiv1Done) < target) {
         }
         DataSyncBarrier<MemDsbT::ALL>();
         {
-            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DX, true);
             Catlass::Arch::Resource<Arch> resource;
             BackwardSharedDx(s, resource);
         }
         PipeBarrier<PIPE_ALL>();
+        AtomicAdd(sharedDxDone, int32_t(1));
     }
 }
 

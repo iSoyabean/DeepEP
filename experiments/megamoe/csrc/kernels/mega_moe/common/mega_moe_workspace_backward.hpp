@@ -70,7 +70,7 @@ struct BackwardWorkspaceLayout {
         hDoneOffset = offset;
         offset += AlignUp(4, 32);
         sharedSyncOffset = AlignUp(offset, 64);
-        offset = sharedSyncOffset + 7 * 64;
+        offset = sharedSyncOffset + 16 * 64;
         dynamicScheduleOffset = offset;
         offset = dynamicScheduleOffset + 129 * 64;
         dhpReadyOffset = offset;

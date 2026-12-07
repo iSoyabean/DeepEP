@@ -481,13 +481,13 @@ private:
 
     __aicore__ inline void UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo, uint32_t phase, uint32_t expertIdx,
                                               int64_t rowBase = -1);
-    __aicore__ inline void UnpermuteBackward();
+    __aicore__ inline void UnpermuteBackward(bool aiv0Only = false);
     __aicore__ inline void ReduceDpPartialBatch(uint16_t batchRows, uint16_t partialTiles, uint16_t partialStride);
-    __aicore__ inline void ReduceAndRouteTopkGrad();
+    __aicore__ inline void ReduceAndRouteTopkGrad(bool aiv0Only = false);
     __aicore__ inline void CopyTopkGradBatch(uint64_t packedRow, uint64_t remoteRow, uint32_t rank, uint32_t rows,
                                              uint32_t partialTiles, uint32_t partialStride, uint32_t expert,
                                              uint32_t expertRow);
-    __aicore__ inline void UnpermuteTopkGrad();
+    __aicore__ inline void UnpermuteTopkGrad(bool aiv0Only = false);
     __aicore__ inline void CrossRankSyncInWorldSize();
     __aicore__ inline void PublishDy();
 
@@ -1600,14 +1600,24 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward()
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool aiv0Only)
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
     int32_t coreLen, coreOffset;
-    MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
+    if (aiv0Only) {
+        const int32_t total = static_cast<int32_t>(m_);
+        const int32_t cores = static_cast<int32_t>(blockNum_);
+        const int32_t id = static_cast<int32_t>(blockIdx_);
+        const int32_t base = total / cores;
+        const int32_t rem = total % cores;
+        coreLen = base + (id < rem ? 1 : 0);
+        coreOffset = id * base + (id < rem ? id : rem);
+    } else {
+        MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
+    }
     const auto sharedDx = params_.tilingData->shared.dx;
     if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true>(
                         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD,
@@ -1780,12 +1790,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyTopkGradBatch(uint6
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad()
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(bool aiv0Only)
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
     if constexpr (g_coreType == AscendC::AIC) {
         return;
     }
+    const uint32_t workerIdx = aiv0Only ? blockIdx_ : aivCoreIdx_;
+    const uint32_t workerNum = aiv0Only ? blockNum_ : blockAivNum_;
     const int32_t f = static_cast<int32_t>(n_ / SWIGLU_N_HALF);
     const int32_t partialTiles = static_cast<int32_t>(MegaMoeBF16Impl::BackwardTopkPartialCount(savedGateUpMode_, f));
     const int32_t partialCapacity = static_cast<int32_t>(BW_TOPK_PARTIAL_UB_BYTES / sizeof(float));
@@ -1823,10 +1835,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
                 const uint32_t source = transfer.sourceRank;
                 const uint32_t rows = counts.Get(source);
                 const uint32_t blocks = (rows + rowsPerBlock - 1U) / rowsPerBlock;
-                const uint32_t quotient = blocks / blockAivNum_, extra = blocks % blockAivNum_;
+                const uint32_t quotient = blocks / workerNum, extra = blocks % workerNum;
                 const uint32_t ownBegin =
-                    (aivCoreIdx_ * quotient + (aivCoreIdx_ < extra ? aivCoreIdx_ : extra)) * rowsPerBlock;
-                const uint32_t limit = ownBegin + (quotient + (aivCoreIdx_ < extra ? 1U : 0U)) * rowsPerBlock;
+                    (workerIdx * quotient + (workerIdx < extra ? workerIdx : extra)) * rowsPerBlock;
+                const uint32_t limit = ownBegin + (quotient + (workerIdx < extra ? 1U : 0U)) * rowsPerBlock;
                 const uint32_t ownEnd = limit < rows ? limit : rows;
                 const uint32_t ordinalEnd = transfer.sourceOrdinalBegin + transfer.rowCount;
                 const uint32_t begin = ownBegin > transfer.sourceOrdinalBegin ? ownBegin : transfer.sourceOrdinalBegin;
@@ -1845,7 +1857,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
     }
     int64_t previousGroupEnd = 0;
     int64_t expertBase = 0;
-    int32_t logicalCore = static_cast<int32_t>(aivCoreIdx_);
+    int32_t logicalCore = static_cast<int32_t>(workerIdx);
     for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
         const int64_t groupEnd = static_cast<int32_t>(groupList_.GetValue(expert));
         int64_t expertRows = groupListType_ == 0 ? groupEnd - previousGroupEnd : groupEnd;
@@ -1869,8 +1881,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
             constexpr int32_t rowsPerBlock = ALIGN_32 / static_cast<int32_t>(sizeof(TopkWeightT));
             const int32_t ownershipBlocks = static_cast<int32_t>(
                 Ops::Base::CeilDiv(static_cast<uint32_t>(rankRows), static_cast<uint32_t>(rowsPerBlock)));
-            const int32_t blocksPerCore = ownershipBlocks / static_cast<int32_t>(blockAivNum_);
-            const int32_t extraBlocks = ownershipBlocks % static_cast<int32_t>(blockAivNum_);
+            const int32_t blocksPerCore = ownershipBlocks / static_cast<int32_t>(workerNum);
+            const int32_t extraBlocks = ownershipBlocks % static_cast<int32_t>(workerNum);
             const int32_t coreBlocks = blocksPerCore + (logicalCore < extraBlocks ? 1 : 0);
             const int64_t coreBlockBegin = static_cast<int64_t>(logicalCore) * blocksPerCore +
                                            (logicalCore < extraBlocks ? logicalCore : extraBlocks);
@@ -1895,7 +1907,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
             // Continue distributing remainder blocks across peer and expert boundaries.
             logicalCore -= extraBlocks;
             if (logicalCore < 0) {
-                logicalCore += static_cast<int32_t>(blockAivNum_);
+                logicalCore += static_cast<int32_t>(workerNum);
             }
             rankRowBegin += rankRows;
         }
@@ -1904,7 +1916,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
+__aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad(bool aiv0Only)
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_TOPK_UNPERMUTE);
     if constexpr (g_coreType == AscendC::AIC) {
@@ -1912,7 +1924,17 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad()
     }
     int32_t coreLen = 0;
     int32_t coreOffset = 0;
-    MegaMoeImpl::TilingByCore(static_cast<int32_t>(m_ * topK_), coreLen, coreOffset, 1);
+    if (aiv0Only) {
+        const int32_t total = static_cast<int32_t>(m_ * topK_);
+        const int32_t cores = static_cast<int32_t>(blockNum_);
+        const int32_t id = static_cast<int32_t>(blockIdx_);
+        const int32_t base = total / cores;
+        const int32_t rem = total % cores;
+        coreLen = base + (id < rem ? 1 : 0);
+        coreOffset = id * base + (id < rem ? id : rem);
+    } else {
+        MegaMoeImpl::TilingByCore(static_cast<int32_t>(m_ * topK_), coreLen, coreOffset, 1);
+    }
     __gm__ int32_t* routeToPacked = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expandedRowIdxGather);
     using GradientBits = std::conditional_t<std::is_same_v<TopkWeightT, float>, uint32_t, uint16_t>;
     __gm__ GradientBits* routedDp = reinterpret_cast<__gm__ GradientBits*>(params_.peermemInfo.ptrTopkGrad);
@@ -2357,15 +2379,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         AtomicAdd((__gm__ int32_t*)bwFlagAiv1Ready_, int32_t(1));
         AtomicAdd((__gm__ int32_t*)bwFlagHDone_, int32_t(1));
     }
-    if constexpr (g_coreType == AscendC::AIC) {
-        if (deferredSharedGrads) {
-            // Compute shared dX right after P1 DHP (s.dz was written to GM by AIV1
-            // during early P1). This hides AIV1's SwiGLUGrad tail before P2 dW2 and
-            // guarantees shared dX is ready in GM long before P5 UnpermuteBackward.
-            MegaMoeSharedBF16::RunDeferredSharedDx(params_.tilingData->shared, bwWs_.ptrSharedSync, timer_);
-        }
-    }
-
     if (dynamicReplicaSchedule_) {
         // Decouple P2/P3 from P1's dynamic W2-driven order: all experts' dZ/Hp/X are
         // now in GM, so P2 (dW2 + early Replica/SharedHome dW1 + dX) and P3 (remaining
@@ -2441,6 +2454,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // ---- P3 dW1 / save=none P4 dW2 (AIC), overlapped with P5 (AIV) ----
     // Saved-mode dW2 has already run per expert immediately before P2 dX.
     if constexpr (g_coreType == AscendC::AIC) {
+        if (deferredSharedGrads) {
+            // Compute shared dX right after P2 (dW2/early dW1/dX) instead of P1 tail so
+            // Replica E8's dW2/dW1 start ~800 us earlier; publishes sharedDxDone for AIV0 P5.
+            MegaMoeSharedBF16::RunDeferredSharedDx(params_.tilingData->shared, bwWs_.ptrSharedSync, timer_);
+        }
         if (params_.tilingData->transW) {
             GMM1DWPhase<true>();
         } else {
@@ -2469,48 +2487,87 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     }
 
     if constexpr (g_coreType == AscendC::AIV) {
-        // AICs write non-empty experts' weight gradients. Use all paired
-        // AIVs for the empty-expert zero fill so no single core clears a
-        // complete weight plane and the writes overlap the AIC GEMMs.
-        ClearEmptyExpertGradWeights();
-        // Every AIV0 may still be sending dX tiles into a peer's ptrD while
-        // its paired AIV1 has finished its P1 epilogue and empty-expert clear.
-        // Do not publish cross-rank completion until all local AIV pipelines
-        // are drained and every local AIV has reached this point; otherwise a peer can start
-        // dX unpermute from a partially-written ptrD.
+        if (gradients_.map != nullptr) {
+            // Decouple AIV0 (Combine -> Unpermute -> dP -> TopK Unpermute) from AIV1
+            // (gradients_.Reduce): AIV0 completes P5 immediately under P3 AIC_BW_DW1 via
+            // 32-core Aiv0CrossRankSync instead of blocking behind Owner's dW1 reduction.
+            if (subBlockIdx_ == 0) {
+                PipeBarrier<PIPE_ALL>();
+                Aiv0CrossRankSync(5U);
+                if (deferredSharedGrads) {
+                    auto* sharedDxDone =
+                        reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + 15U * INT_CACHELINE;
+                    while (ReadGmByPassDCache(sharedDxDone) < static_cast<int32_t>(blockNum_)) {
+                    }
+                    DataSyncBarrier<MemDsbT::ALL>();
+                }
+                UnpermuteBackward(true);
+                Aiv0CrossRankSync(6U);
 
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
-        CrossRankSyncInWorldSize();
+                TPipe topkGradPipe;
+                TopkGradBuffInit(&topkGradPipe);
+                ReduceAndRouteTopkGrad(true);
+                PipeBarrier<PIPE_ALL>();
+                topkGradPipe.Destroy();
+                Aiv0CrossRankSync(7U);
 
-        // P5: unpermute dX.
-        UnpermuteBackward();
-        SyncAll<true>();
+                UnpermuteTopkGrad(true);
+                PipeBarrier<PIPE_ALL>();
+            } else {
+                // Keep AIV1's cross-rank sync counter aligned with AIV0's 3 barriers (5U, 6U, 7U).
+                AdvanceAiv1SyncCounter(3);
+            }
+            ClearEmptyExpertGradWeights();
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            ResetTokenPerExpert();
+            SyncAll<true>();
+            CrossRankSyncInWorldSize();
+        } else {
+            // AICs write non-empty experts' weight gradients. Use all paired
+            // AIVs for the empty-expert zero fill so no single core clears a
+            // complete weight plane and the writes overlap the AIC GEMMs.
+            ClearEmptyExpertGradWeights();
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            CrossRankSyncInWorldSize();
 
-        // Finish the dX phase on all ranks before starting the dP exchange.
-        CrossRankSyncInWorldSize();
+            if (deferredSharedGrads) {
+                auto* sharedDxDone =
+                    reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + 15U * INT_CACHELINE;
+                while (ReadGmByPassDCache(sharedDxDone) < static_cast<int32_t>(blockNum_)) {
+                }
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
+            // P5: unpermute dX.
+            UnpermuteBackward();
+            SyncAll<true>();
 
-        TPipe topkGradPipe;
-        TopkGradBuffInit(&topkGradPipe);
+            // Finish the dX phase on all ranks before starting the dP exchange.
+            CrossRankSyncInWorldSize();
 
-        ReduceAndRouteTopkGrad();
-        PipeBarrier<PIPE_ALL>();
-        topkGradPipe.Destroy();
-        SyncAll<true>();
+            TPipe topkGradPipe;
+            TopkGradBuffInit(&topkGradPipe);
 
-        // Finish remote dP writes before the source ranks restore TopK order.
+            ReduceAndRouteTopkGrad();
+            PipeBarrier<PIPE_ALL>();
+            topkGradPipe.Destroy();
+            SyncAll<true>();
 
-        CrossRankSyncInWorldSize();
+            // Finish remote dP writes before the source ranks restore TopK order.
 
-        UnpermuteTopkGrad();
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+            CrossRankSyncInWorldSize();
 
-        // The exit barrier protects the next forward from this rank's count-table reset.
+            UnpermuteTopkGrad();
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
 
-        ResetTokenPerExpert();
-        SyncAll<true>();
-        CrossRankSyncInWorldSize();
+            // The exit barrier protects the next forward from this rank's count-table reset.
+
+            ResetTokenPerExpert();
+            SyncAll<true>();
+            CrossRankSyncInWorldSize();
+        }
     }
 }
 
