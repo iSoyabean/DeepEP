@@ -1202,6 +1202,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 // Each AIC takes a prefix of its own P2 output tiles, preserving the complete expert K.
                 auto borrow = [&](__gm__ int32_t* priority, uint32_t arrivals) __aicore__ {
                     if constexpr (g_coreType == AscendC::AIC) {
+                        if (dynamicReplicaSchedule_) return false;
                         while (donorVisit < visit) {
                             uint32_t donor;
                             if (!SelectExpert(donorVisit, donor)) {
@@ -2094,16 +2095,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
                     if (dynamicReplicaSchedule_ && blockIdx_ == 0U) {
                         int32_t chosen = -1;
-                        // 1. Prefer any pending SharedHome or W2-ready Replica expert.
-                        // Also reserve at least half of Home experts for Bucket 2 (to hide Owner's
-                        // cross-rank gradients_.Reduce) once AIV0 core 0 has already finished W2 for e.
-                        const uint32_t minTailHomes = homeCount / 2U;
-                        const bool hitTailReserve = (homeCount - homeCursor) <= minTailHomes;
+                        // 1. Prefer any pending SharedHome or W2-prefix-ready Replica expert.
+                        // Paired with AIC ReadyOperandCopy, 75% panel prefix across all 32 workers
+                        // avoids waiting for 100% completion while ensuring the tail panels finish
+                        // during this replica's dO dispatch + early K-loop.
                         for (uint32_t i = 0U; i < priorityCount; ++i) {
                             if (priorityDone[i]) continue;
                             const uint32_t e = priorityPool[i];
-                            if (e < gradients_.home || w2Stepper.IsSlotReadyAllWorkers(e) ||
-                                (hitTailReserve && w2Stepper.IsSlotDoneLocal(e))) {
+                            if (e < gradients_.home || w2Stepper.IsSlotPrefixReadyAllWorkers(e)) {
                                 chosen = static_cast<int32_t>(e);
                                 priorityDone[i] = true;
                                 break;
@@ -2258,6 +2257,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             // guarantees shared dX is ready in GM long before P5 UnpermuteBackward.
             MegaMoeSharedBF16::RunDeferredSharedDx(params_.tilingData->shared, bwWs_.ptrSharedSync, timer_);
         }
+    }
+
+    if (dynamicReplicaSchedule_) {
+        // Decouple P2/P3 from P1's dynamic W2-driven order: all experts' dZ/Hp/X are
+        // now in GM, so P2 (dW2 + early Replica/SharedHome dW1 + dX) and P3 (remaining
+        // Home dW1) always run Replica/SharedHome FIRST -> regular Home tail, completely
+        // hiding Owner's cross-rank gradients_.Reduce() regardless of P1 order.
+        staggeredReplicaSchedule_ = false;
+        dynamicReplicaSchedule_ = false;
+        prioritizeReplicas_ = true;
     }
 
     // ---- P2: packed dX GEMM + Combine (AIC + AIV0) ----

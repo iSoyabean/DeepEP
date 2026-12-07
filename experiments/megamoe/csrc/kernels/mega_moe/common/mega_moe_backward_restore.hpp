@@ -347,11 +347,22 @@ struct W2PanelStepper {
         }
     }
 
-    __aicore__ inline bool IsSlotDoneLocal(uint32_t physSlot) const
+    __aicore__ inline bool IsSlotPrefixReadyAllWorkers(uint32_t physSlot) const
     {
         if (!enabled || physSlot < home) return true;
         const uint32_t s = physSlot - home;
-        return s >= replicas || slot > s;
+        if (s >= replicas) return true;
+        // 75% panel prefix across all 32 AIV0 workers: once even the slowest worker
+        // reaches panel ~21/28, the remaining ~6 panels finish while AIV0 dispatches
+        // this replica's dO and AIC computes its early K-loop panels.
+        const uint32_t targetPanel = (w2Panels > 1U) ? ((w2Panels * 3U) / 4U - 1U) : 0U;
+        for (uint32_t w = 0U; w < workers; ++w) {
+            if (AscendC::ReadGmByPassDCache(
+                    PanelFlag(readyBase, s, 1U, targetPanel, w1Panels, w2Panels, w, workers)) == 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     __aicore__ inline bool IsSlotReadyAllWorkers(uint32_t physSlot) const
