@@ -568,6 +568,7 @@ private:
     uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     uint32_t borrowedDw2PerExpert_[64] = {};
+    int32_t epilogueDw1Expert_ = -1;
     int64_t cumMRows_ = 0;
     int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
@@ -1350,6 +1351,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     uint32_t dxStartBlockIdx = 0;
     uint32_t dw2StartBlockIdx = 0, earlyDw1Start = 0;
     const bool ring = UseDxRing();
+    epilogueDw1Expert_ = -1;
+    bool hasPendingDx = false;
+    uint32_t pendingDxExpert = 0;
+    int64_t pendingDxRows = 0;
+    int64_t pendingDxRowBase = 0;
+    int64_t epilogueDw1Rows = 0;
+    int64_t epilogueDw1RowBase = 0;
     vecSetSyncCom_ = 0;
     gmm2PingPongIdx_ = 0;
     cumMRows_ = 0;
@@ -1363,6 +1371,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         auto* doReleased = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expertIdx * INT_CACHELINE;
         auto* dxReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expertIdx * INT_CACHELINE;
         const int64_t rows = Get<M_VALUE>(problemShape_);
+        const int64_t rowBase = cumMRows_;
         if (timer_ != nullptr) {
             timer_->SetSlice(expertIdx, 0, rows);
             timer_->SetTaskContext(-1, 2U);
@@ -1384,7 +1393,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Get<N_VALUE>(dwShape) = TransW ? n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF : k_;
                 Get<K_VALUE>(dwShape) = rows;
                 Bf16GMMAddrInfo dwAddr{};
-                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW2, expertIdx);
+                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW2, expertIdx, rowBase);
                 uint32_t skip = 0;
                 if (usePerExpertBorrow_) {
                     uint32_t start = (expertIdx * 16U) % blockNum_;
@@ -1409,28 +1418,62 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
 
             // GM dX aliases dO, whereas the independent UB ring has no dO readers.
             if (!ring) AtomicAdd(doReleased, int32_t(1));
-            if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
+            const bool earlyDw1 =
+                gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx));
+            if (earlyDw1) {
                 BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
                 auto dwShape = problemShape_;
                 Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
                 Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
                 Get<K_VALUE>(dwShape) = rows;
                 Bf16GMMAddrInfo dwAddr{};
-                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx);
+                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx, rowBase);
                 GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
                 PipeBarrier<PIPE_ALL>();
+            } else if (!ring && epilogueDw1Expert_ < 0) {
+                epilogueDw1Expert_ = static_cast<int32_t>(expertIdx);
+                epilogueDw1Rows = rows;
+                epilogueDw1RowBase = rowBase;
             }
             if (!ring) {
-                if (timer_ != nullptr) {
-                    timer_->SetSlice(expertIdx, 0, rows);
+                // Stagger GM dX by 1 expert: dW2[expertIdx] already hid the 32-core
+                // doReleased barrier for pendingDxExpert, eliminating AIC_BW_DO_REUSE_WAIT.
+                if (hasPendingDx) {
+                    auto* pendingDoReleased =
+                        reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) +
+                        pendingDxExpert * INT_CACHELINE;
+                    auto* pendingDxReady =
+                        reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) +
+                        pendingDxExpert * INT_CACHELINE;
+                    if (timer_ != nullptr) {
+                        timer_->SetSlice(pendingDxExpert, 0, pendingDxRows);
+                        timer_->SetTaskContext(-1, 2U);
+                    }
+                    {
+                        MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DO_REUSE_WAIT);
+                        while (ReadGmByPassDCache(pendingDoReleased) < static_cast<int32_t>(blockNum_)) {
+                        }
+                    }
+                    auto dxShape = problemShape_;
+                    Get<M_VALUE>(dxShape) = pendingDxRows;
+                    Bf16GMMAddrInfo dxAddr{};
+                    UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, pendingDxExpert, pendingDxRowBase);
+                    BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true> dxParams;
+                    GMM1GradCombineGM<WeightLayout>(
+                        dxParams, params_, dxShape, dxAddr,
+                        bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                        pendingDxExpert, pendingDxReady);
                 }
-                MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DO_REUSE_WAIT);
-                while (ReadGmByPassDCache(doReleased) < static_cast<int32_t>(blockNum_)) {
-                }
+                hasPendingDx = true;
+                pendingDxExpert = expertIdx;
+                pendingDxRows = rows;
+                pendingDxRowBase = rowBase;
+                cumMRows_ += rows;
+                continue;
             }
         }
         Bf16GMMAddrInfo dxAddr{};
-        UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, expertIdx);
+        UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, expertIdx, rowBase);
         if (ring) {
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, false, true> dxParams;
             GMM1GradCombine<0>(dxParams, params_, problemShape_, dxAddr, dxStartBlockIdx, vecSetSyncCom_,
@@ -1438,10 +1481,56 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         } else {
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true> dxParams;
             GMM1GradCombineGM<WeightLayout>(dxParams, params_, problemShape_, dxAddr,
-                                           bwWs_.ptrDX + cumMRows_ * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                                           bwWs_.ptrDX + rowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                                            expertIdx, dxReady);
         }
         cumMRows_ += rows;
+    }
+    if constexpr (g_coreType == AscendC::AIC) {
+        if (!ring && hasPendingDx) {
+            // Tuck 1 ordinary Home expert's dW1 before the final dX so even the last
+            // expert's doReleased barrier is hidden (P3 GMM1DWPhase skips epilogueDw1Expert_).
+            if (epilogueDw1Expert_ >= 0) {
+                const uint32_t dw1Expert = static_cast<uint32_t>(epilogueDw1Expert_);
+                if (timer_ != nullptr) {
+                    timer_->SetSlice(dw1Expert, 0, epilogueDw1Rows);
+                    timer_->SetTaskContext(-1, 2U);
+                }
+                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
+                auto dwShape = problemShape_;
+                Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
+                Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
+                Get<K_VALUE>(dwShape) = epilogueDw1Rows;
+                Bf16GMMAddrInfo dwAddr{};
+                UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, dw1Expert, epilogueDw1RowBase);
+                GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, dw1Expert);
+                PipeBarrier<PIPE_ALL>();
+            }
+            auto* pendingDoReleased =
+                reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) +
+                pendingDxExpert * INT_CACHELINE;
+            auto* pendingDxReady =
+                reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) +
+                pendingDxExpert * INT_CACHELINE;
+            if (timer_ != nullptr) {
+                timer_->SetSlice(pendingDxExpert, 0, pendingDxRows);
+                timer_->SetTaskContext(-1, 2U);
+            }
+            {
+                MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DO_REUSE_WAIT);
+                while (ReadGmByPassDCache(pendingDoReleased) < static_cast<int32_t>(blockNum_)) {
+                }
+            }
+            auto dxShape = problemShape_;
+            Get<M_VALUE>(dxShape) = pendingDxRows;
+            Bf16GMMAddrInfo dxAddr{};
+            UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, pendingDxExpert, pendingDxRowBase);
+            BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true> dxParams;
+            GMM1GradCombineGM<WeightLayout>(
+                dxParams, params_, dxShape, dxAddr,
+                bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                pendingDxExpert, pendingDxReady);
+        }
     }
 }
 
@@ -1459,8 +1548,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
         if (!UpdateGroupParams(expertIdx)) {
             continue;
         }
-        if (gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
-            (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) {
+        if ((gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
+             (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) ||
+            static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
             cumMRows_ += Get<M_VALUE>(problemShape_);  // Already delivered before dX.
             continue;
         }
