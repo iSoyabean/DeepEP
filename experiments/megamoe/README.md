@@ -263,18 +263,18 @@ bash experiments/megamoe/scripts/build.sh
 python -m pip show ascend-deepep
 ```
 
-`build.sh` 默认开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_TIMER`，自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器，`DEEPEP_MEGAMOE_TIMER=OFF` 可关闭设备打点。已激活 Conda 时，脚本优先使用该环境的运行库。
+`build.sh` 默认开启 MegaMoE 和 UDMA，按发布配置关闭设备打点。脚本自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器。需要采集设备打点时设置 `DEEPEP_MEGAMOE_TIMER=ON`。已激活 Conda 时，脚本优先使用该环境的运行库。
 
 BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8（mask 14） | MTE | UDMA | UDMA | UDMA | MTE |
+| W8A8（mask 31） | UDMA | UDMA | UDMA | UDMA | UDMA |
 | BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。前向 Y 和反向 dX 都以完整 token 行发送，MTE 和 UDMA 使用相同的就绪条件。W8A8 反向按 256 行及尾组发布就绪。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
 
-构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。例如，W8A8 传入 `forward_dispatch="udma"` 即可将前向 Dispatch X 切到 UDMA。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
+构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。W8A8 训练的 GMM 流水和专家轮转随默认 kernel 启用，UDMA Forward Combine 在同一个 kernel 内按 EP 自动选路，覆盖 EP64 和 EP128。默认权重梯度为 BF16，框架按需显式选择 FP32 写回。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
 
 已有 SDK 可通过 `SHMEM_ROOT`、`CATLASS_ROOT` 指定。仓内子模块须与[依赖锁文件](../../dependencies.lock.json)一致，且工作区干净。需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。wheel 位于 `dist/build-*/`，运行前按脚本输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 
@@ -289,7 +289,7 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 ## 3. 多机测试
 
-`SymmBuffer` 的 `ranks_per_node` 默认为 `0`。同一 EP 组内，各机的 rank 数相同且按机器连续编号时，可填每机参与该组的 rank 数，例如 `8`。
+仓内 W8A8 训练入口从 `torchrun` 的 `LOCAL_WORLD_SIZE` 获取每机的 rank 数。每机 8 rank、按机器连续编号、EP≥32 且有 32 个 AIC 时，训练 kernel 自动交错逻辑 UDMA 队列。直接构造 `SymmBuffer` 的框架可传入自身 EP 组的 `ranks_per_node`，省略时使用 `0`。
 
 各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
 
