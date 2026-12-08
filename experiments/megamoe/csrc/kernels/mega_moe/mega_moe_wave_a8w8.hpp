@@ -167,9 +167,14 @@ private:
     __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
     __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin);
     __aicore__ inline void DispatchAndSendReadyRows();
+    __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
+    __aicore__ inline void ReplicaWindows(GM_ADDR* windows) const;
+    __aicore__ inline uint32_t ReplicaCopyBytes() const;
+    __aicore__ inline bool TryPublishForwardReplicaReady(uint32_t matrix, uint32_t rows);
     __aicore__ inline void PullForwardReplica(uint32_t matrix, uint32_t firstRow = 0,
                                               uint32_t limitRow = UINT32_MAX);
-    __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave);
+    __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave,
+                                            bool chunkedDispatch = false);
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
@@ -761,7 +766,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!more) break;
             if (sentWaves < producedWaves) send(false);
         }
-        PullWaveReplicaW1(range, producedWaves);
+        // The last dispatch turn has retired its transfers before W1 reuses the UB.
+        PullWaveReplicaW1(range, producedWaves, true);
         produced = range.end;
         ++producedWaves;
         if (sentWaves < producedWaves) send(false);
@@ -771,28 +777,68 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullForwardReplica(uint32_t matrix,
-                                                                                      uint32_t firstRow, uint32_t limitRow)
+__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesStagedUdmaReplicaPull() const
 {
-    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+    const auto* tiling = params_.tilingData;
+    return TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+           tiling->udmaStages == MegaMoeTransport::kW8A8Default && worldSize_ == 8 &&
+           tiling->bs == 4096 && tiling->topK == 8 && k_ == 7168 && tiling->hiddenDim == 5120 &&
+           tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
+           params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
+           replica_.desc && replica_.desc[MegaMoeBalance::kReplicaCache] &&
+           replica_.desc[MegaMoeBalance::kHomeExperts] == 8 && !replica_.OwnerPush();
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ReplicaWindows(GM_ADDR* windows) const
+{
     for (uint32_t r = 0; r < worldSize_; ++r)
         windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ReplicaCopyBytes() const
+{
+    return tokenDispatchConfig_.slotBytes < 16384U ? tokenDispatchConfig_.slotBytes : 16384U;
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::TryPublishForwardReplicaReady(
+    uint32_t matrix, uint32_t rows)
+{
+    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+    ReplicaWindows(windows);
+    return replica_.TryPublishForwardReady(windows, replica_.desc[MegaMoeBalance::kBaseOffset],
+                                           rankId_, matrix, rows, ReplicaCopyBytes());
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullForwardReplica(
+    uint32_t matrix, uint32_t firstRow, uint32_t limitRow)
+{
+    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+    ReplicaWindows(windows);
     const auto& w = moeWeightTensorListAddrs_;
     replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
                   params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
-                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix,
-                  tokenDispatchConfig_.slotBytes < 16384U ? tokenDispatchConfig_.slotBytes : 16384U,
-                  firstRow, limitRow);
+                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix, ReplicaCopyBytes(), firstRow, limitRow);
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWaveReplicaW1(
-    const ExpertTokenRange& range, uint32_t wave)
+    const ExpertTokenRange& range, uint32_t wave, bool chunkedDispatch)
 {
     if (replica_.desc) {
         const uint32_t f = params_.tilingData->hiddenDim / 2;
-        const bool staged = shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush();
-        if (staged && nextW1Row_ < f) {
+        if (nextW1Row_ >= f) return;
+        const bool stagedUdma = chunkedDispatch && UsesStagedUdmaReplicaPull();
+        const bool stagedMte = shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush();
+        const bool staged = stagedMte || stagedUdma;
+        if (stagedUdma && wave == 0 && TryPublishForwardReplicaReady(0, f)) {
+            nextW1Row_ = f;
+            return;
+        }
+        if (staged) {
             // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
             // Finish all stripes as soon as a wave reaches the replica half so
             // no ready-flag consumer can depend on a future dispatch wave.
