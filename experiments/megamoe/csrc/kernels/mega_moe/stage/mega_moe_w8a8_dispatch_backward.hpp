@@ -95,6 +95,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 FetchRows<false>(records, n, peer.xq, q + offset, a.hidden);
                 FetchRows(records, n, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
             }
+            // UDMA quiet covers fetched rows. Route probabilities were stored by MTE3.
+            if (paceGets && a.routeWeightsFromMaps) SyncFunc<HardEvent::MTE3_S>();
             continue;
         }
 #ifdef DEEPEP_MEGAMOE_UDMA
