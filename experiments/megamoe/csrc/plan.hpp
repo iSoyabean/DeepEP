@@ -125,7 +125,7 @@ public:
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
-        bool transpose_weight_grad);
+        bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out);
 
 private:
     PlatformInfo platform_;

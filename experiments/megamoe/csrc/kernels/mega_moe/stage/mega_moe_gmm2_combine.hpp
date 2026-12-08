@@ -26,6 +26,7 @@
 #include "lib/matmul_intf.h"
 #include "tensor_api/tensor.h"
 #include "adv_api/reduce/reduce.h"
+#include "../common/mega_moe_forward_combine_peers.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_transport.hpp"
@@ -443,7 +444,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                                              const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,
                                              const Params& params, GM_ADDR gmm2OutGlobal, uint32_t tokenStart,
                                              uint32_t tokenCount, uint32_t metaInfoUbTokenOffset, uint32_t& rowSequence,
-                                             uint64_t* asyncUrmaPeerMask = nullptr)
+                                             ForwardCombinePendingPeers* asyncUrmaPeers = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -463,47 +464,52 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
             (params.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
             const auto dst = GetRankWinAddrWithOffset(g_winRankAddr_, common.rankId, gmRemoteBaseOffset);
             const uint32_t rowBytes = bufferConfig.rowBytes;
-            const bool deferQuiet = (asyncUrmaPeerMask != nullptr) && (common.worldSize <= 64U);
+            const uint32_t qp = ForwardUdmaQueueForOwner(params, GetBlockIdx() / GetTaskRation());
             auto records = scratch.metaInfoTensor[metaInfoUbTokenOffset * META_INFO_SIZE];
-            for (uint32_t i = 0; i < tokenCount;) {
-                const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
-                if (route.dstRankId == common.rankId) {
-                    const uint32_t slot = rowSequence % rowBufferCount;
-                    auto record = records[i * META_INFO_SIZE];
-                    if (rowSequence >= rowBufferCount)
-                        SendWaveCombineToken<CombineMode, true>(common, bufferConfig, scratch, params, gmm2OutGm,
-                                                                gmRemoteBaseOffset, tokenStart + i, record, slot);
-                    else
-                        SendWaveCombineToken<CombineMode, false>(common, bufferConfig, scratch, params, gmm2OutGm,
-                                                                 gmRemoteBaseOffset, tokenStart + i, record, slot);
-                    ++rowSequence;
-                    ++i;
-                    continue;
-                }
-                uint32_t end = i + 1;
-                while (end < tokenCount &&
-                       CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
-                    ++end;
-                if (deferQuiet) {
-                    MegaMoeUrma::PutForwardRows<false>(
+            const auto sendRows = [&](auto waitForCompletion, auto widePeers) __aicore__ {
+                constexpr bool wait = decltype(waitForCompletion)::value;
+                for (uint32_t i = 0; i < tokenCount;) {
+                    const auto route = CombineImpl::LoadCombineTokenRoute(records, i);
+                    if (route.dstRankId == common.rankId) {
+                        const uint32_t slot = rowSequence % rowBufferCount;
+                        auto record = records[i * META_INFO_SIZE];
+                        if (rowSequence >= rowBufferCount)
+                            SendWaveCombineToken<CombineMode, true>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                    gmRemoteBaseOffset, tokenStart + i, record, slot);
+                        else
+                            SendWaveCombineToken<CombineMode, false>(common, bufferConfig, scratch, params, gmm2OutGm,
+                                                                     gmRemoteBaseOffset, tokenStart + i, record, slot);
+                        ++rowSequence;
+                        ++i;
+                        continue;
+                    }
+                    uint32_t end = i + 1;
+                    while (end < tokenCount &&
+                           CombineImpl::LoadCombineTokenRoute(records, end).dstRankId == route.dstRankId)
+                        ++end;
+                    if constexpr (wait) {
+                        DrainCombineRowBuffers(rowSequence, rowBufferCount);
+                    }
+                    MegaMoeUrma::PutForwardRows<wait>(
                         dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
-                        route.dstRankId, GetBlockIdx() / GetTaskRation(),
+                        route.dstRankId, qp,
                         [&](uint32_t j) __aicore__ {
                             return CombineImpl::GetCombineDstRowIndex(
                                 CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                         });
-                    *asyncUrmaPeerMask |= (1ULL << route.dstRankId);
-                } else {
-                    DrainCombineRowBuffers(rowSequence, rowBufferCount);
-                    MegaMoeUrma::PutForwardRows<true>(
-                        dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, end - i, rowBytes,
-                        route.dstRankId, GetBlockIdx() / GetTaskRation(),
-                        [&](uint32_t j) __aicore__ {
-                            return CombineImpl::GetCombineDstRowIndex(
-                                CombineImpl::LoadCombineTokenRoute(records, i + j), params);
-                        });
+                    if constexpr (!wait) {
+                        asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);
+                    }
+                    i = end;
                 }
-                i = end;
+            };
+            // Select the send mode once for the metadata slice.
+            if (asyncUrmaPeers == nullptr || !ForwardCombinePendingPeers::CanDefer(common.worldSize)) {
+                sendRows(std::true_type{}, std::false_type{});
+            } else if (common.worldSize <= ForwardCombinePendingPeers::kWordBits) {
+                sendRows(std::false_type{}, std::false_type{});
+            } else {
+                sendRows(std::false_type{}, std::true_type{});
             }
             return;
         }

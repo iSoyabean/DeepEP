@@ -146,7 +146,7 @@ public:
         (void)p; (void)nextJob; (void)explicitM; (void)explicitN; (void)weightOrder; (void)cacheScaleB; (void)prefetchA;
 #endif
     }
-    template <bool TransposeWeightGrad = false>
+    template <bool TransposeWeightGrad = false, class Result = Output>
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
@@ -154,12 +154,12 @@ public:
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
-        AscendC::GlobalTensor<Output> gc;
+        AscendC::GlobalTensor<Result> gc;
         ga.SetGlobalBuffer((__gm__ Data*)(TransposeWeightGrad ? p.ptrB : p.ptrA));
         gb.SetGlobalBuffer((__gm__ Data*)(TransposeWeightGrad ? p.ptrA : p.ptrB));
         sa.SetGlobalBuffer((__gm__ Scale*)(TransposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(TransposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
-        gc.SetGlobalBuffer((__gm__ Output*)p.ptrC);
+        gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
         // Cache scales in L2 whenever reused across multiple tiles (>256 along orthogonal dim).
         ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -181,7 +181,8 @@ public:
         auto bs = tla::MakeTensor(
             sb, TransposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Col, true>(sk, m) : p.layoutMxScaleB,
             Catlass::Arch::PositionGM{});
-        auto c = tla::MakeTensor(gc, TransposeWeightGrad ? tla::MakeLayout<Output, Row>(n, m) : p.layoutC,
+        auto c = tla::MakeTensor(gc,
+                                 tla::MakeLayout<Result, Row>(TransposeWeightGrad ? n : m, TransposeWeightGrad ? m : n),
                                  Catlass::Arch::PositionGM{});
         Scheduler scheduler(p.problemShape, Catlass::MatrixCoord{256U, 256U});
 #if !DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
@@ -234,35 +235,42 @@ public:
         }
         if (singleJob == 0xffffffffU && syncEnd) AscendC::PipeBarrier<PIPE_ALL>();
     }
-    __aicore__ inline void RunWeight(const Gemm::Params& p, bool transposed, uint32_t job = 0xffffffffU,
+    __aicore__ inline void RunWeight(const Gemm::Params& p, bool transposed, bool fp32, uint32_t job = 0xffffffffU,
                                      uint32_t lastJob = 0xffffffffU, bool weightOrder = false)
     {
-        if (transposed) {
+        if (fp32) {
+            if (transposed) {
+                Run<true, float>(p, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
+            } else {
+                Run<false, float>(p, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
+            }
+        } else if (transposed) {
             Run<true>(p, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
         } else {
             Run<false>(p, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
         }
     }
-    __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed = false)
+    __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed, bool fp32)
     {
-        RunWeight(p, transposed, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
+        RunWeight(p, transposed, fp32, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
     }
-    __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first, bool transposed = false)
+    __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32)
     {
         const uint32_t jobs = ((p.problemShape.m() + 255) / 256) * ((p.problemShape.n() + 255) / 256);
-        RunWeight(p, transposed, first, jobs, true);
+        RunWeight(p, transposed, fp32, first, jobs, true);
     }
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void PrefetchNext(const Gemm::Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
                                         bool = false, bool = false, bool = false) {}
+    template <bool TransposeWeightGrad = false, class Result = Output>
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
-    __aicore__ inline void RunWeight(const Gemm::Params&, bool = false, uint32_t = 0xffffffffU,
+    __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
                                      uint32_t = 0xffffffffU, bool = false) {}
-    __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool = false) {}
-    __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool = false) {}
+    __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool) {}
+    __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
 };
 using KernelGemm = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm, VectorNoGemm>;
 

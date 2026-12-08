@@ -336,7 +336,9 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
             const uint32_t sharedTarget = CeilDiv(H, 256U);
-            const uint32_t numGroups = (common.tokenNum + 255U) / 256U;
+            // Keep the read group aligned with the shared Down producer's ready counter.
+            const uint32_t groupRows = context.sharedDownRows;
+            const uint32_t numGroups = CeilDiv(common.tokenNum, groupRows);
             uint32_t outSlot = 0U;
             auto loadTokenChunk = [&](uint32_t tok, uint32_t cIdx) __aicore__ {
                 const uint32_t slot = cIdx & 1U;
@@ -350,8 +352,8 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
                 SetFlag<HardEvent::MTE2_V>(id);
             };
             for (uint32_t g = 0U; g < numGroups; ++g) {
-                const uint32_t gBase = g * 256U;
-                const uint32_t gCount = common.tokenNum - gBase < 256U ? common.tokenNum - gBase : 256U;
+                const uint32_t gBase = g * groupRows;
+                const uint32_t gCount = common.tokenNum - gBase < groupRows ? common.tokenNum - gBase : groupRows;
                 const WorkRange gRange =
                     TilingByJobContext(gCount, context.job.jobIndex, context.job.totalJobs, 1U);
                 if (gRange.count == 0U) continue;

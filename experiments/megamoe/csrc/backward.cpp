@@ -14,6 +14,8 @@
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
 
+#include <ATen/MemoryOverlap.h>
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -249,7 +251,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad)
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
+    bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = experts_, h = hidden_, f = ffn_, k = topk_;
@@ -331,12 +334,48 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
     auto dx = torch::empty_like(dy);
     auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
-    auto dw1 = torch::empty({e, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h}, dy.options());
-    auto dw2 = torch::empty({e, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
+    const auto dw_dtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
+    const std::array<int64_t, 3> dw1_shape{e, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h};
+    const std::array<int64_t, 3> dw2_shape{e, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f};
+    TORCH_CHECK(weight_grad_out.empty() || weight_grad_out.size() == 2,
+                "W8A8 weight_grad_out must contain both routed gradients");
+    const bool has_grad_out = !weight_grad_out.empty();
+    auto dw1 = has_grad_out ? weight_grad_out[0] : torch::empty(dw1_shape, dy.options().dtype(dw_dtype));
+    auto dw2 = has_grad_out ? weight_grad_out[1] : torch::empty(dw2_shape, dy.options().dtype(dw_dtype));
+    if (has_grad_out) {
+        check(dw1, dw1_shape, dw_dtype, "routed dW1 output");
+        check(dw2, dw2_shape, dw_dtype, "routed dW2 output");
+    }
     TrainParams a{};
     a.transposeWeightGrad = transpose_weight_grad;
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic);
+    a.fp32WeightGrad = fp32_weight_grad;
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
     a.shared = local.args;
+    if (has_grad_out || !shared.empty()) {
+        std::vector<const torch::Tensor*> outputs{&dw1, &dw2};
+        if (!shared.empty()) {
+            outputs.push_back(&shared[4]);
+            outputs.push_back(&shared[5]);
+        }
+        auto no_overlap = [](const torch::Tensor& out, const torch::Tensor& in) {
+            TORCH_CHECK(at::get_overlap_status(out, in) == at::MemOverlapStatus::No,
+                        "W8A8 gradient output buffers must not overlap inputs or one another");
+        };
+        for (size_t i = has_grad_out ? 0 : 2; i < outputs.size(); ++i) {
+            const auto& out = *outputs[i];
+            TORCH_CHECK(!out.requires_grad() && address(out) % 32 == 0,
+                        "W8A8 gradient output buffers must be 32-byte aligned and not require gradients");
+            for (size_t j = 0; j < i; ++j) no_overlap(out, *outputs[j]);
+            for (const auto* in : {&dy, &packed_p, &dispatch, &maps, &offsets}) no_overlap(out, *in);
+            if (scales) no_overlap(out, *scales);
+            for (const auto* group : {&weight_pairs, &compressed, &token_pair}) {
+                for (const auto& in : *group) no_overlap(out, in);
+            }
+            for (size_t j = 0; j < shared.size(); ++j) {
+                if (j != 4 && j != 5) no_overlap(out, shared[j]);
+            }
+        }
+    }
     a.rank = rank_;
     a.world = world_;
     a.ranksPerNode = ranks_per_node_;
@@ -407,8 +446,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     a.output = address(dx);
     a.dpOutput = address(dp);
-    a.dw1 = address(dw1);
-    a.dw2 = address(dw2);
+    a.dw1 = has_grad_out ? inputAddress(dw1) : address(dw1);
+    a.dw2 = has_grad_out ? inputAddress(dw2) : address(dw2);
     // Receive BF16 dY for token-direction quantization independently of dHp.
     if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
     // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.

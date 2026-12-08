@@ -30,6 +30,9 @@ def arguments():
         default="2d",
         help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
     )
+    parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
+    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"))
+    parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
@@ -211,7 +214,8 @@ def main():
             regression_routes(inputs, args, world)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
-        w1, w2 = (inputs[name].npu() for name in ("w1", "w2"))
+        master_dtype = torch.float32 if args.routed_master_dtype == "fp32" else torch.bfloat16
+        w1, w2 = (inputs[name].to(device=x.device, dtype=master_dtype) for name in ("w1", "w2"))
         shared_weights = ()
         if args.shared_expert != "off":
             g = torch.Generator().manual_seed(args.seed + 758)
@@ -311,6 +315,27 @@ def main():
             op.shared_backward = framework_backward
         op.prepare(args.seq)
 
+        grad_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
+        grad_destinations = ()
+        weight_options = {}
+        if args.weight_grad_dtype is not None:
+            weight_options["weight_grad_dtype"] = grad_dtype
+        if args.weight_grad_out:
+            fused_shared = operator_shared and args.shared_backward == "fused"
+            weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)
+            slab = torch.empty(sum(w.numel() for w in weights), dtype=grad_dtype, device=x.device)
+            grad_destinations = tuple(
+                dest.view(w.shape) for dest, w in zip(slab.split([w.numel() for w in weights]), weights, strict=True)
+            )
+            weight_options["weight_grad_out"] = grad_destinations
+
+        def get_gradients(output, params, grad):
+            if not grad_destinations:
+                return torch.autograd.grad(output, params, grad)
+            skip = 2 + len(grad_destinations)
+            dx, dp, *remaining = torch.autograd.grad(output, (*params[:2], *params[skip:]), grad)
+            return dx, dp, *grad_destinations, *remaining
+
         def local_mlp(local_x, local_w1, local_w2, *, reference=False):
             import torch.nn.functional as F
 
@@ -372,6 +397,7 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
+                **weight_options,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -398,7 +424,7 @@ def main():
 
         def step(with_counts=False):
             y, counts = forward(with_counts)
-            result = dict(zip(names, (y, *torch.autograd.grad(y, leaves, dy)), strict=True))
+            result = dict(zip(names, (y, *get_gradients(y, leaves, dy)), strict=True))
             if with_counts:
                 result["counts"] = counts
             return result
@@ -412,6 +438,19 @@ def main():
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
+
+        def comparable(name, value, expected):
+            # The reference wgrad GEMM writes BF16. Preserve the raw dW hash for FP32 A/B.
+            if "dw" in name and value.dtype == torch.float32 and expected.dtype == torch.bfloat16:
+                return value.to(expected.dtype)
+            return value
+
+        def matches(name, value, expected, raw_hash=None):
+            converted = comparable(name, value, expected)
+            return converted.dtype == expected.dtype and converted.shape == expected.shape and (
+                (raw_hash if raw_hash is not None and converted is value else digest(converted)) == digest(expected)
+            )
+
         def make_reference(cpu_inputs, local_x, local_dy):
             partial = run_reference(
                 cpu_inputs,
@@ -442,16 +481,15 @@ def main():
             reference = make_reference(inputs, x, dy)
             values = step(with_counts=True)
             report["output_sha256"] = {name: digest(value) for name, value in values.items()}
+            report["weight_grad_dtypes"] = {name: str(value.dtype) for name, value in values.items() if "dw" in name}
             report["bitwise_equal"] = {
-                name: value.dtype == reference[name].dtype
-                and value.shape == reference[name].shape
-                and report["output_sha256"][name] == digest(reference[name])
+                name: matches(name, value, reference[name], report["output_sha256"][name])
                 for name, value in values.items()
             }
             for name, same in report["bitwise_equal"].items():
                 if same:
                     continue
-                actual = values[name].detach().contiguous().cpu()
+                actual = comparable(name, values[name], reference[name]).detach().contiguous().cpu()
                 expected = reference[name].detach().contiguous().cpu()
                 if actual.dtype != expected.dtype or actual.shape != expected.shape:
                     report.setdefault("mismatch", {})[name] = {
@@ -499,10 +537,9 @@ def main():
                     pending.append((microbatch, output, counts, leaves, dy, expected))
                 report['reverse_microbatches'] = []
                 for microbatch, output, counts, case_leaves, grad, expected in reversed(pending):
-                    values = dict(zip(names, (output, *torch.autograd.grad(output, case_leaves, grad)), strict=True))
+                    values = dict(zip(names, (output, *get_gradients(output, case_leaves, grad)), strict=True))
                     values['counts'] = counts
-                    checks = {name: value.dtype == expected[name].dtype and value.shape == expected[name].shape
-                              and digest(value) == digest(expected[name]) for name, value in values.items()}
+                    checks = {name: matches(name, value, expected[name]) for name, value in values.items()}
                     report['reverse_microbatches'].append(dict(index=microbatch, bitwise_equal=checks,
                         output_sha256={name:digest(value) for name,value in values.items()}))
                 report['reverse_microbatches_passed'] = all(all(r['bitwise_equal'].values()) for r in report['reverse_microbatches'])
@@ -518,7 +555,7 @@ def main():
                 return forward()[0]
 
             def bench_backward(y):
-                return torch.autograd.grad(y, leaves, dy)
+                return get_gradients(y, leaves, dy)
 
             if args.skip != "performance":
                 names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
@@ -551,7 +588,7 @@ def main():
                 args,
                 report,
                 forward,
-                lambda y: torch.autograd.grad(y, leaves, dy),
+                lambda y: get_gradients(y, leaves, dy),
                 shared_weights,
                 branch,
                 report_group,
@@ -570,7 +607,7 @@ def main():
                 start.record()
                 y, _ = forward()
                 mid.record()
-                torch.autograd.grad(y, leaves, dy)
+                get_gradients(y, leaves, dy)
                 end.record()
                 end.synchronize()
                 for scope, a, b in (("forward", start, mid), ("backward", mid, end), ("complete", start, end)):

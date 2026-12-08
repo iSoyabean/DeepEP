@@ -19,6 +19,7 @@
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_combine.hpp"
+#include "common/mega_moe_udma_qp.hpp"
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "common/mega_moe_replay_peer_range.hpp"
@@ -138,6 +139,10 @@ private:
     {
         return a.topkWeightType ? 4U : 2U;
     }
+    __aicore__ inline uint32_t WeightGradBytes() const
+    {
+        return a.fp32WeightGrad ? 4U : 2U;
+    }
     __aicore__ inline uint32_t VCore() const
     {
         return GetBlockIdx();
@@ -146,6 +151,12 @@ private:
     {
         return GetBlockNum() * 2;
     }
+#ifdef DEEPEP_MEGAMOE_UDMA
+    __aicore__ inline uint32_t BackwardUdmaQueue() const
+    {
+        return MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+    }
+#endif
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
@@ -252,7 +263,7 @@ private:
     __aicore__ inline void PrepareRawRows(uint32_t worker, uint32_t workers);
     __aicore__ inline void ReplayBeforeDispatch();
     __aicore__ inline void ComputeSharedDhp();
-    __aicore__ inline void ComputeStreamedSharedGradients();
+    __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ inline void PrepareSharedGradientInputs();
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
@@ -457,7 +468,7 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 16 * 64};
             MegaMoeUrma::GetIndexedRows<16, WaitForCompletion>(
                 Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset), end - first, rowBytes, rank,
-                VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
+                BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3, sourceRow);
         } else
 #endif
         {
@@ -597,10 +608,10 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                     const uint64_t offset = begin * a.hidden;
                     RetireDxPut();
                     MegaMoeUrma::GetIndexedRows<submitRows, false>(Addr(a.xq + offset), Peer(a.rank, peer.replayX),
-                        count, a.hidden, source, VCore() / 2, scratch, EVENT_ID3, sourceToken);
+                        count, a.hidden, source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
                     MegaMoeUrma::GetIndexedRows<submitRows, !Prefetch>(Addr(a.sx + offset / 32),
                         Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden), count, a.hidden / 32,
-                        source, VCore() / 2, scratch, EVENT_ID3, sourceToken);
+                        source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
                     if constexpr (Prefetch) {
                         initial->source = source;
                         initial->first = row;

@@ -67,7 +67,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 if (source != a.rank) {
                     MegaMoeUrma::GetIndexedRows<8>(
                         Addr(raw + uint64_t(mapBegin + row) * a.hidden * 2), Peer(a.rank, peer.xq), end - row,
-                        a.hidden * 2, source, VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
+                        a.hidden * 2, source, BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
                         EVENT_ID3,
                         [&](uint32_t i) __aicore__ -> uint32_t { return maps.GetValue((row + i) * a.mapStride + 1); });
                 }

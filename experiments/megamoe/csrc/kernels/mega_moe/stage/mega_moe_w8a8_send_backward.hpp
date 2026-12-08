@@ -13,7 +13,7 @@ __aicore__ inline void FusedTrain::RetireDxPut()
                                          pendingDxRow_, pendingDxRows_, UINT32_MAX, 256, 256, 0, 0, 0x4231,
                                          pendingDxPeer_);
 #endif
-    aclshmemx_udma_qp_quiet(pendingDxPeer_, VCore() / 2);
+    aclshmemx_udma_qp_quiet(pendingDxPeer_, BackwardUdmaQueue());
     pendingDxPeer_ = -1;
 }
 #endif
@@ -56,7 +56,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, UINT32_MAX, 256, 256, 0, 0, 0x4230, target);
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result), src + uint64_t(gFirst) * rowBytes, span,
-                                                   rowBytes, target, VCore() / 2,
+                                                   rowBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
                                                    [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
                 pendingDxPeer_ = target;

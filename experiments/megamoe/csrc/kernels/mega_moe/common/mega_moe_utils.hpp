@@ -24,6 +24,7 @@
 #include "op_common/op_kernel/math_util.h"
 #include "mega_moe_constants.hpp"
 #include "mega_moe_types.hpp"
+#include "mega_moe_udma_qp.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 
 namespace MegaMoeImpl {
@@ -33,6 +34,16 @@ using namespace AscendC;
 constexpr uint8_t SYNC_AIC_AIV_MODE = 4;
 constexpr uint16_t AIC_SYNC_AIV_FLAG = 4;
 constexpr uint16_t AIV_SYNC_AIC_FLAG = 6;
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline uint32_t ForwardUdmaQueueForOwner(const Params& params, uint32_t owner)
+{
+    const auto* tiling = params.tilingData;
+    if (params.workspaceInfo.savedRoutesPtr == nullptr) return owner;
+    return TrainingUdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
+                                     tiling->dispatchRanksPerNode, GetBlockNum());
+}
+#endif
 
 __aicore__ inline void NotifyCube(uint16_t value = 0)
 {
