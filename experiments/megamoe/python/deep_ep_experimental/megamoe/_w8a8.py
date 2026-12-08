@@ -604,7 +604,13 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             raise ValueError("Cumulative stats must not alias inputs or output")
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if weight_grad_dtype is None:
-        weight_grad_dtype = torch.bfloat16
+        bf16_destination = (
+            isinstance(weight_grad_out, (tuple, list))
+            and bool(weight_grad_out)
+            and isinstance(weight_grad_out[0], torch.Tensor)
+            and weight_grad_out[0].dtype == torch.bfloat16
+        )
+        weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
     if weight_grad_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
     destinations = ()

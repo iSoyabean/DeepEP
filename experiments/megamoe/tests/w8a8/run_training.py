@@ -31,7 +31,8 @@ def arguments():
         help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
     )
     parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
-    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"))
+    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32",
+                        help="Native weight gradient dtype (defaults to fp32)")
     parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
@@ -257,7 +258,7 @@ def main():
             args.hidden,
             args.ffn,
             mma_type="fp8xfp8",
-            ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", 0)),
+            ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", "8")),
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,
@@ -317,9 +318,7 @@ def main():
 
         grad_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
         grad_destinations = ()
-        weight_options = {}
-        if args.weight_grad_dtype is not None:
-            weight_options["weight_grad_dtype"] = grad_dtype
+        weight_options = {"weight_grad_dtype": grad_dtype}
         if args.weight_grad_out:
             fused_shared = operator_shared and args.shared_backward == "fused"
             weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)

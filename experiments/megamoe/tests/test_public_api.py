@@ -25,25 +25,38 @@ def test_inference_combine_transport(backend, mma_type):
         buf = api.SymmBuffer(*args, forward_combine=engine, **kwargs)
         try:
             assert buf._udma_stages == mask
+            assert buf.ranks_per_node == 0
         finally:
             buf.destroy()
     with pytest.raises(ValueError, match="backward stages require training"):
         api.SymmBuffer(*args, backward_combine="udma", **kwargs)
 
 
-@pytest.mark.parametrize("ranks_per_node", [0, 1, 2])
-def test_w8a8_backward_plan_receives_buffer_topology(backend, ranks_per_node):
+@pytest.mark.parametrize(
+    "world,ranks_per_node,expected",
+    [(2, 0, 0), (2, 1, 1), (2, 2, 2), (8, None, 8), (32, None, 8), (64, None, 8), (128, None, 8),
+     (32, 0, 0), (32, 4, 4)],
+)
+def test_w8a8_backward_plan_receives_buffer_topology(backend, monkeypatch, world, ranks_per_node, expected):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
     backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
     backend.ext.W8A8BackwardPlan = Mock()
     group = backend.buffer.group
+    topology = {} if ranks_per_node is None else {"ranks_per_node": ranks_per_node}
     buffer = api.SymmBuffer(
-        group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True, ranks_per_node=ranks_per_node
+        group, world * 2, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True, **topology
     )
     try:
-        buffer._runtime.world_size = group.size()
+        assert buffer.ranks_per_node == expected
+        buffer._runtime.world_size = world
         buffer._prepare_w8a8_backward(buffer.x)
-        assert backend.ext.W8A8BackwardPlan.call_args.args[-1] == ranks_per_node
+        assert backend.ext.W8A8BackwardPlan.call_args.args[-1] == expected
     finally:
         buffer.destroy()
 

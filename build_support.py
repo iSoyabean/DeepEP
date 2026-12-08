@@ -328,12 +328,14 @@ def build_configuration(environment=None):
     if pipelined_unpermute not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE must be 0 or 1")
     w8a8_tuning = {}
-    for name, choices in {
-        "INDEPENDENT_SCALE": (0, 1), "DATA_STAGES": (2, 3),
-        "SCALE_K_BLOCKS": (2, 4, 8, 16), "WEIGHT_ORDER": tuple(range(9)), "FORWARD_ORDER": tuple(range(9)),
-        "PERSISTENT_WGRAD": (0, 1), "WEIGHT_PREFETCH": (0, 1),
+    for name, (default, choices) in {
+        "INDEPENDENT_SCALE": (1, (0, 1)), "DATA_STAGES": (3, (2, 3)),
+        "SCALE_K_BLOCKS": (16, (2, 4, 8, 16)), "WEIGHT_ORDER": (1, range(9)), "FORWARD_ORDER": (0, range(9)),
+        "PERSISTENT_WGRAD": (1, (0, 1)), "WEIGHT_PREFETCH": (1, (0, 1)),
     }.items():
-        value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(choices[0]))
+        if name == "WEIGHT_PREFETCH":
+            default = w8a8_tuning["INDEPENDENT_SCALE"]
+        value = env.get("DEEPEP_MEGAMOE_W8A8_" + name, str(default))
         if value not in {str(x) for x in choices}:
             raise RuntimeError("Invalid DEEPEP_MEGAMOE_W8A8_" + name)
         w8a8_tuning[name] = int(value)

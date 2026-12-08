@@ -289,15 +289,37 @@ def test_autograd_shared_save_and_native_replay(
         assert (grad == stored).all()
 
 
-@pytest.mark.parametrize("requested_dtype", [None, torch.bfloat16, torch.float32])
-def test_training_preserves_bf16_weight_grad_default(monkeypatch, requested_dtype):
+@pytest.mark.parametrize(("requested_dtype", "destination_dtype", "expected_dtype"), [
+    (None, None, torch.float32),
+    (torch.bfloat16, None, torch.bfloat16),
+    (torch.float32, None, torch.float32),
+    (None, torch.bfloat16, torch.bfloat16),
+    (None, torch.float32, torch.float32),
+    (torch.float32, torch.bfloat16, None),
+])
+def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype, destination_dtype, expected_dtype):
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     x = torch.ones(2, 64, dtype=torch.bfloat16, requires_grad=True)
     ids = torch.zeros(2, 1, dtype=torch.int32)
+    p = torch.ones(2, 1, dtype=x.dtype)
     weights = (
-        torch.empty(1, 128, 64, dtype=torch.bfloat16),
-        torch.empty(1, 64, 64, dtype=torch.bfloat16),
+        torch.ones(1, 128, 64, dtype=x.dtype, requires_grad=True),
+        torch.ones(1, 64, 64, dtype=x.dtype, requires_grad=True),
     )
+    destinations = None if destination_dtype is None else tuple(
+        torch.empty_like(weight, dtype=destination_dtype) for weight in weights
+    )
+    observed = []
+
+    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out):
+        observed.append(fp32_weight_grad)
+        native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
+        assert all(actual is expected for actual, expected in zip(weight_grad_out, destinations or (), strict=True))
+        routed = weight_grad_out or tuple(torch.empty_like(weight, dtype=native_dtype) for weight in weights)
+        for grad in routed:
+            grad.fill_(1.003)
+        return dy, torch.ones_like(p), *routed, None
+
     buffer = SimpleNamespace(
         hidden=64,
         intermediate_hidden=64,
@@ -309,18 +331,40 @@ def test_training_preserves_bf16_weight_grad_default(monkeypatch, requested_dtyp
         _lock=threading.Lock(),
         _prepare=lambda _: None,
         _runtime=SimpleNamespace(world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: None),
+        _prepare_w8a8_backward=lambda _: SimpleNamespace(backward=backward),
+        save_dispatched_x=False,
+        dispatch_rebuilder=None,
+        dispatch_bf16=False,
+        gmm1_save_type="none",
+        _udma_stages=0,
     )
-    observed = []
 
-    def apply(*args):
-        observed.append(args[-2])
-        return args[7], None
+    def launch(owner, source, ids, prob, w1, w2, out, *args):
+        routes = torch.zeros(2, 8, dtype=torch.int32)
+        routes[:, 3] = prob.flatten().float().view(torch.int32)
+        out.copy_(source)
+        state = SimpleNamespace(counts=torch.tensor([2], dtype=torch.int32), routes=routes)
+        return state, (w1, w1), SimpleNamespace(remember=lambda _: None)
 
-    monkeypatch.setattr(op.W8A8Function, "apply", staticmethod(apply))
+    monkeypatch.setattr(op, "_launch_forward", launch)
+    monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
-    op.run(torch.empty_like(x), x, ids, torch.ones(2, 1, dtype=x.dtype), *weights, buffer, None, None,
-           weight_grad_dtype=requested_dtype)
-    assert observed == [torch.bfloat16 if requested_dtype is None else requested_dtype]
+    stream = SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
+    args = (torch.empty_like(x), x, ids, p, *weights, buffer, None, None)
+    options = dict(weight_grad_dtype=requested_dtype, weight_grad_out=destinations)
+    if expected_dtype is None:
+        with pytest.raises(ValueError, match="requested dW dtype"):
+            op.run(*args, **options)
+        return
+    y, _ = op.run(*args, **options)
+    grads = torch.autograd.grad(y, weights, torch.ones_like(y), allow_unused=True)
+    assert observed == [expected_dtype == torch.float32]
+    if destinations is None:
+        assert all(grad.dtype == torch.bfloat16 for grad in grads)
+    else:
+        assert grads == (None, None)
+        assert all(grad.dtype == expected_dtype and (grad == 1.003).all() for grad in destinations)
 
 
 def test_weight_grad_out_allows_disjoint_views():

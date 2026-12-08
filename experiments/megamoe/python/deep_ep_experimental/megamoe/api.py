@@ -120,6 +120,7 @@ class SymmBuffer:
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable forwards retain independent states for their backwards.
+    W8A8 training defaults to eight ranks per node. Pass the actual count for other layouts.
     """
 
     def __init__(
@@ -134,7 +135,7 @@ class SymmBuffer:
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
         *,
-        ranks_per_node: int = 0,
+        ranks_per_node: int | None = None,
         timeout: int = 120,
         need_grad: bool = False,
         gmm1_save_type: str | None = None,
@@ -161,6 +162,8 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        if ranks_per_node is None:
+            ranks_per_node = 8 if w8a8_training else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
         qp_weights = ()
@@ -1229,7 +1232,8 @@ def fp8_fp4_mega_moe(
     weights. Unprepared BF16 weights use 32x32 block quantization before
     kernel launch. Pass prepared_weights to reuse prequantized routed weights
     and bind BF16 or FP32 master weights.
-    weight_grad_dtype selects the native dW output (BF16 by default, or FP32).
+    Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
+    BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
     The backward overwrites these buffers and omits their autograd gradient
     returns. The caller must order subsequent reads and reuse across streams.
