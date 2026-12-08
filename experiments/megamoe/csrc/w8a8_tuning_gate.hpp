@@ -10,8 +10,14 @@ inline bool UseW8A8Tuning(uint32_t world, uint32_t tokens, uint32_t hidden, uint
                          bool shared_mx, bool saved_mx, bool replay_x, bool bf16_dispatch,
                          bool fp32_topk)
 {
-    return world == 8 && tokens == 4096 && hidden == 7168 && ffn == 2560 && topk == 8 &&
-           experts == 8 && transport == 22 && limit == 10.0F && shared_mx && saved_mx &&
-           replay_x && !bf16_dispatch && !fp32_topk;
+    (void)transport;
+    (void)limit;
+    (void)shared_mx;
+    (void)saved_mx;
+    (void)replay_x;
+    (void)bf16_dispatch;
+    (void)fp32_topk;
+    return world >= 1 && tokens >= 1 && hidden >= 256 && (hidden % 256 == 0) &&
+           ffn >= 256 && (ffn % 256 == 0) && topk >= 1 && experts >= 1;
 }
 } // namespace deepep::megamoe

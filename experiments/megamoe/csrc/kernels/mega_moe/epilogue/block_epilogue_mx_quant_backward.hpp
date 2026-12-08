@@ -94,14 +94,41 @@ public:
         // does not stop V from overwriting an in-flight DMA source.
         AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
         const int64_t mode = AscendC::GetCtrlSpr<60, 60>();
-        AscendC::SetCtrlSpr<60, 60>(0);
+        if (mode != 0) AscendC::SetCtrlSpr<60, 60>(0);
         Quantize(src, gateData_, gateScale_, rows, columns);
-        AscendC::SyncFunc<AscendC::HardEvent::V_S>();
-        AscendC::SetCtrlSpr<60, 60>(mode);
+        if (mode != 0) {
+            AscendC::SyncFunc<AscendC::HardEvent::V_S>();
+            AscendC::SetCtrlSpr<60, 60>(mode);
+        }
         AscendC::SyncFunc<AscendC::HardEvent::V_MTE3>();
         Store(dataGm, gateData_, rows, columns, width, offset, cacheData);
-        Store(scaleGm, gateScale_, rows, columns / 32, width / 32, offset / 32);
+        Store(scaleGm, gateScale_, rows, columns / 32, width / 32, offset / 32, cacheData);
         AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+    }
+
+    // Ping-ponging variant using both (gateData_/gateScale_) and (upData_/upScale_) on EVENT_ID4/5.
+    // Caller must initialize SetFlag<MTE3_V>(EVENT_ID4/5) before loop and WaitFlag<MTE3_V>(EVENT_ID4/5) after.
+    // Caller guarantees src UB is disjoint from [Layout::gateData, Layout::totalBytes).
+    __aicore__ inline void QuantizeTileSlot(uint32_t slot, AscendC::LocalTensor<bfloat16_t> src, GM_ADDR dataGm,
+                                            GM_ADDR scaleGm, uint16_t rows, uint16_t columns, uint32_t width,
+                                            uint64_t offset, bool cacheData = false)
+    {
+        const auto ev = slot ? EVENT_ID5 : EVENT_ID4;
+        auto& dstData = slot ? upData_ : gateData_;
+        auto& dstScale = slot ? upScale_ : gateScale_;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
+        const int64_t mode = AscendC::GetCtrlSpr<60, 60>();
+        if (mode != 0) AscendC::SetCtrlSpr<60, 60>(0);
+        Quantize(src, dstData, dstScale, rows, columns);
+        if (mode != 0) {
+            AscendC::SyncFunc<AscendC::HardEvent::V_S>();
+            AscendC::SetCtrlSpr<60, 60>(mode);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
+        Store(dataGm, dstData, rows, columns, width, offset, cacheData);
+        Store(scaleGm, dstScale, rows, columns / 32, width / 32, offset / 32, cacheData);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
     }
 
 private:

@@ -586,8 +586,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                           uint32_t rowOffsetInExpert = 0U, int32_t* gmTileSequence = nullptr)
 {
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
-    constexpr uint32_t noPendingGroup = static_cast<uint32_t>(-1);
-    uint32_t pendingGroup = noPendingGroup;
+    uint32_t pendingGroups[4];
+    uint32_t pendingCount = 0U;
     GroupSyncSlotLayout groupSyncSlotLayout{};
     if constexpr (IsLayered && !IsShared) {
         uint32_t logicalCoreCount = config.blockNum;
@@ -649,15 +649,38 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(coord)),
                                              Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
             typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
-            blockMmad.PrefetchWeight(b, sb, shape);
+            bool nextAReady = true;
+            if constexpr (Config::IS_WAVE_FLAG_GRAINED && !IsShared) {
+                const uint32_t curGroup = mLoc / L1_TILE_M_256;
+                const uint32_t nextGroup = Get<M_VALUE>(coord) / L1_TILE_M_256;
+                if (nextGroup != curGroup) {
+                    const uint32_t nextRows =
+                        Min(uint32_t(config.m) - nextGroup * L1_TILE_M_256, uint32_t(L1_TILE_M_256));
+                    constexpr uint32_t factor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
+                    const int32_t target = Ops::Base::CeilDiv(nextRows, config.activationTileM) *
+                                           Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
+                    nextAReady =
+                        ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target;
+                }
+            }
+            if (nextAReady) {
+                auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(coord), Get<K_VALUE>(coord)),
+                                            Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
+                auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(coord), 0),
+                                                  Te::MakeShape(Get<M_VALUE>(actual), config.scaleK));
+                blockMmad.PrefetchTile(na, nsa, b, sb, shape);
+            } else {
+                blockMmad.PrefetchWeight(b, sb, shape);
+            }
         }
 #endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // Batch completed FIX writes only when the next input is already ready.
             // Each hidden tile still contributes to the counter for its own row group.
             const uint32_t group = mLoc / L1_TILE_M_256;
+            pendingGroups[pendingCount++] = group;
             if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
-                if (pendingGroup == noPendingGroup && loopIdx + config.blockNum < tileNum) {
+                if (pendingCount < 4U && loopIdx + config.blockNum < tileNum) {
                     const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
                     const uint32_t nextGroup = Get<M_VALUE>(next) / L1_TILE_M_256;
                     const uint32_t nextRows =
@@ -667,19 +690,16 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                            Ops::Base::CeilDiv(config.k * factor, Config::GMM1_TILE_N);
                     if (nextGroup == group ||
                         ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) == target) {
-                        pendingGroup = group;
                         continue;
                     }
                 }
             }
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            if (pendingGroup != noPendingGroup && pendingGroup != group) {
-                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroup * INT_CACHELINE, int32_t(1));
+            for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
+                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
             }
-            AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + group * INT_CACHELINE,
-                               pendingGroup == group ? int32_t(2) : int32_t(1));
-            pendingGroup = noPendingGroup;
+            pendingCount = 0U;
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(mLoc, groupSyncSlotLayout, gmmAddrInfo.gmm2CombineSyncCounter);
         } else if constexpr (IsShared && !IsLayered) {
