@@ -1212,10 +1212,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     uint32_t nextW2Row = 0;
     if constexpr (g_coreType == AIV) {
         if (replica_.desc && GetSubBlockIdx() == 0U) {
-            stagedW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
-                       shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages && !replica_.OwnerPush() &&
-                       params_.workspaceInfo.savedRoutesPtr != nullptr;
-            if (!stagedW2) PullForwardReplica(1);
+            const bool stagedUdmaW2 = UsesStagedUdmaReplicaPull();
+            const bool stagedMteW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+                                     shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages &&
+                                     !replica_.OwnerPush() && params_.workspaceInfo.savedRoutesPtr;
+            stagedW2 = stagedMteW2 || stagedUdmaW2;
+            if (!stagedW2) {
+                PullForwardReplica(1);
+            } else if (stagedUdmaW2 && TryPublishForwardReplicaReady(1, k_)) {
+                nextW2Row = k_;
+            }
         }
     }
     MegaMoeSharedBF16::ActivationCursor activation{shared_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
