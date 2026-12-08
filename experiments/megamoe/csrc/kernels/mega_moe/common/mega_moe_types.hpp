@@ -25,10 +25,7 @@
 #endif
 #include "../mc2_common/mc2_moe_context.hpp"
 
-template <class Schema>
-class BasicAscendTimerDevice;
 struct MegaMoeTimerSchema;
-class MegaMoeTrainTimerDevice;
 using AscendTimerDevice = BasicAscendTimerDevice<MegaMoeTimerSchema>;
 
 namespace MegaMoeSharedBF16 {
