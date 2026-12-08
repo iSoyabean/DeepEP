@@ -305,7 +305,9 @@ def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recomp
 
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared):
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared, weight_grad_dtype, weight_grad_out):
+        ctx.weight_grad_dtype = weight_grad_dtype
+        ctx.weight_grad_out = weight_grad_out
         ctx.legacy_weights, _ = _routed_weight_layout(w1, w2)
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
@@ -395,6 +397,8 @@ class W8A8Function(torch.autograd.Function):
             finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
         capture = ctx.capture
         runtime = owner._runtime
+        destinations = ctx.weight_grad_out
+        shared_destinations = destinations[2:]
         with owner._lock:
             runtime.ensure_alive()
             counts = ctx.expert_counts
@@ -440,7 +444,11 @@ class W8A8Function(torch.autograd.Function):
             if sw1 is not None and ctx.shared_backward is None:
                 if recompute_shared:
                     shared_z = source.new_empty((2, source.shape[0], sw2.shape[-1]))
-                dsw1, dsw2 = torch.empty_like(sw1), torch.empty_like(sw2)
+                if shared_destinations:
+                    dsw1, dsw2 = shared_destinations
+                else:
+                    dsw1 = torch.empty_like(sw1, dtype=ctx.weight_grad_dtype)
+                    dsw2 = torch.empty_like(sw2, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
                     forward_operands = (*_shared_operand(source), *_shared_operand(sw1)) if recompute_shared else ()
@@ -475,12 +483,21 @@ class W8A8Function(torch.autograd.Function):
                 ctx.dispatch_bf16,
                 owner._udma_stages,
                 ctx.legacy_weights,
+                fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
+                weight_grad_out=destinations[:2],
             )
+            if destinations:
+                # The kernel writes the storage outside PyTorch dispatch.
+                torch.autograd.graph.increment_version(destinations)
             if capture is not None:
                 capture.backward = timer
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None
+        if destinations:
+            dw1 = dw2 = None
+        if shared_destinations:
+            dsw1 = dsw2 = None
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None
 
 
 def validate_inputs(buffer, bs, x, ids, p):
@@ -525,7 +542,37 @@ def validate_shared(buffer, sw1, sw2, match):
     return sw1, sw2
 
 
-def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None):
+def _validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
+    if destinations is None:
+        return ()
+    if not isinstance(destinations, (tuple, list)) or (
+        len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
+    ):
+        raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
+    ranges = []
+    for value in inputs:
+        storage = value.untyped_storage()
+        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
+    for grad, weight in zip(destinations, weights):
+        if (
+            not isinstance(grad, torch.Tensor)
+            or grad.shape != weight.shape
+            or grad.device != weight.device
+            or grad.dtype != dtype
+            or not grad.is_contiguous()
+            or grad.requires_grad
+        ):
+            raise ValueError("Each weight_grad_out tensor must match the weight shape, device and requested dW dtype")
+        start = grad.data_ptr()
+        end = start + grad.numel() * grad.element_size()
+        if any(start < other_end and other_start < end for other_start, other_end in ranges):
+            raise ValueError("weight_grad_out tensors must not overlap inputs, y or each other")
+        ranges.append((start, end))
+    return tuple(destinations)
+
+
+def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
+        weight_grad_dtype=None, weight_grad_out=None):
     limit = 0.0 if activation_clamp is None else float(activation_clamp)
     if not math.isfinite(limit) or not 0 <= limit <= torch.finfo(torch.float32).max:
         raise ValueError("activation_clamp must be a finite, nonnegative FP32 value")
@@ -556,16 +603,41 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
             raise ValueError("Cumulative stats must not alias inputs or output")
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
+    if weight_grad_dtype is None:
+        bf16_destination = (
+            isinstance(weight_grad_out, (tuple, list))
+            and bool(weight_grad_out)
+            and isinstance(weight_grad_out[0], torch.Tensor)
+            and weight_grad_out[0].dtype == torch.bfloat16
+        )
+        weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
+    if weight_grad_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+    destinations = ()
+    if weight_grad_out is not None:
+        if not gradients:
+            raise ValueError("weight_grad_out requires an autograd-enabled W8A8 training call")
+        saved_inputs = (*inputs, y)
+        if prepared is not None:
+            saved_inputs += tuple(t for operand in prepared for t in (*operand.forward_pair, *operand.dgrad_pair))
+        if stats is not None:
+            saved_inputs += (stats,)
+        destinations = _validate_weight_grad_out(
+            weight_grad_out, weight_grad_dtype, (w1, w2, *shared), saved_inputs,
+            bool(shared) and getattr(buffer, "shared_backward", None) is None,
+        )
     with buffer._lock:
         runtime.ensure_alive()
         caller = runtime.use_caller_stream()
         buffer._prepare(bs)
-        # Native forward records the tensors it reads; these originals are converted in Python.
+        # Record the original weights used by the Python quantization fallback.
         if prepared is None:
             w1.record_stream(caller)
             w2.record_stream(caller)
         if gradients:
-            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared)
+            y, counts = W8A8Function.apply(
+                buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared, weight_grad_dtype, destinations
+            )
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None

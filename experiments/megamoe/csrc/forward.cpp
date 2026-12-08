@@ -1,4 +1,3 @@
-#include "w8a8_tuning_gate.hpp"
 // Copyright (c) 2026, Lu Lu
 // Modified by SimpleBright_Man 2026
 
@@ -373,17 +372,12 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
     }
     auto staging = AllocateW8ForwardStaging(tiling, options);
-    auto launch = &mega_moe_w8a8_training_forward_do;
-#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    if (UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit, bool(local.args.mxW2.data),
-                      save_gate_up, !save_dispatched_x, dispatch_bf16, fp32_topk))
-        launch = &mega_moe_w8a8_training_forward_tuned_do;
-#endif
     deepep::megamoe::bench::AlignLaunch(stream.stream());
-    launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1),
-           ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch),
-           ptr(saved.scales), ptr(saved.routes), ptr(saved.gate_up), ptr(staging),
-           reinterpret_cast<const uint8_t*>(&tiling), ffts_, ptr(saved.timer), &local.args);
+    mega_moe_w8a8_training_forward_do(
+        platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
+        ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
+        ptr(saved.routes), ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
+        ptr(saved.timer), &local.args);
     return saved;
 }
 

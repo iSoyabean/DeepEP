@@ -662,23 +662,30 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     ExpertTokenRange pending{};
     uint32_t producedWaves = 0, sentWaves = 0;
     bool haveRange = false;
-    uint64_t dirtyUrmaPeers = 0ULL;
+    ForwardCombinePendingPeers dirtyUrmaPeers{};
+    const bool useAsyncUrma = (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+                              ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
+#endif
     auto flushUrmaCombine = [&]() __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if (dirtyUrmaPeers != 0ULL) {
-            const uint32_t qp = GetBlockIdx() / GetTaskRation();
-            uint64_t mask = dirtyUrmaPeers;
+        if (wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>()) return;
+        const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+        const auto flushWord = [&](uint32_t word) __aicore__ {
+            uint64_t mask = dirtyUrmaPeers.words[word];
             while (mask != 0ULL) {
-                const uint32_t peer = static_cast<uint32_t>(__builtin_ctzll(mask));
+                const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
+                                      static_cast<uint32_t>(__builtin_ctzll(mask));
                 aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
                 mask &= (mask - 1ULL);
             }
-            dirtyUrmaPeers = 0ULL;
-        }
+            dirtyUrmaPeers.words[word] = 0ULL;
+        };
+        flushWord(0U);
+        if (wideUrmaPeers) flushWord(1U);
 #endif
     };
-    const bool useAsyncUrma =
-        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) && (commonConfig_.worldSize <= 64U);
     constexpr uint32_t maxNonblockingGroups = 2U;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
@@ -1199,16 +1206,26 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
     using PersistentMxMmad = GmmKernel::CatlassMxMatmul<
         GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, false>>;
+    using PersistentMmadContext = GmmKernel::BlockMmadContext<PersistentMxMmad>;
+    struct PersistentMmadHolder : PersistentMmadContext {
+        __aicore__ inline static void* operator new(size_t, void* address)
+        {
+            return address;
+        }
+    };
     struct EmptyMmadHolder {};
-    std::conditional_t<g_coreType == AIC, GmmKernel::BlockMmadContext<PersistentMxMmad>, EmptyMmadHolder>
-        persistentMmadHolder;
-    void* persistentMmadPtr = nullptr;
+    using MmadStorage = std::conditional_t<g_coreType == AIC, PersistentMmadHolder, EmptyMmadHolder>;
+    alignas(MmadStorage) uint8_t persistentMmadStorage[sizeof(MmadStorage)];
+    PersistentMmadHolder* persistentMmadHolder = nullptr;
     if constexpr (g_coreType == AIC) {
-        if (gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
+        // The row-major and NZ paths use their own GEMM contexts and fixed events.
+        if (!gmmExecutionConfig_.rowMajorWeight &&
+            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
-            persistentMmadPtr = &persistentMmadHolder;
+            persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
         }
     }
+    void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
     uint32_t gmm2StartBlock = startBlockIdx_;
     ExpertTokenRange pending{};
     ExpertTokenRange lastWaveRange{};
@@ -1349,6 +1366,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
     gmm1PingPongIdx_ = 0;
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    if constexpr (g_coreType == AIC) {
+        if (persistentMmadHolder != nullptr) {
+            persistentMmadHolder->~PersistentMmadHolder();
+        }
+    }
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>

@@ -22,7 +22,8 @@ struct SharedBF16Launch {
     }
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0)
+                     const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
+                     bool fp32_weight_grad = false)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
@@ -41,6 +42,15 @@ struct SharedBF16Launch {
             TORCH_CHECK(
                 tensor.device() == like.device() && tensor.scalar_type() == torch::kBFloat16 && tensor.sizes() == shape,
                 name, " must match the local BF16 shared expert");
+            inputs.RecordIfForeign(tensor);
+            return reinterpret_cast<uint64_t>(tensor.data_ptr());
+        };
+        auto grad = [&](size_t idx, at::IntArrayRef shape, const char* name) {
+            const auto& tensor = tensors[idx];
+            CheckTensor(tensor, shape.size(), name);
+            const auto dtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
+            TORCH_CHECK(tensor.device() == like.device() && tensor.scalar_type() == dtype && tensor.sizes() == shape,
+                        name, " must match the local shared expert and requested gradient dtype");
             inputs.RecordIfForeign(tensor);
             return reinterpret_cast<uint64_t>(tensor.data_ptr());
         };
@@ -63,8 +73,9 @@ struct SharedBF16Launch {
             args.dz = temp({2, m, f});
             args.dxGate = temp({m, h});
             args.dxUp = temp({m, h});
-            args.dw1 = input(4, {1, 2 * f, h}, "shared dW1");
-            args.dw2 = input(5, {1, h, f}, "shared dW2");
+            args.dw1 = grad(4, {1, 2 * f, h}, "shared dW1");
+            args.dw2 = grad(5, {1, h, f}, "shared dW2");
+            args.fp32WeightGrad = fp32_weight_grad;
         } else {
             args.output = temp({m, h});
         }

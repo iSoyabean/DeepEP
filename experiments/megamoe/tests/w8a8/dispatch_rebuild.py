@@ -125,6 +125,7 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
         h,
         f,
         mma_type="fp8xfp8",
+        ranks_per_node=0,
         need_grad=True,
         max_recv_tokens=config.capacity,
         gmm1_save_type=config.mode,

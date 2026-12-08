@@ -26,36 +26,38 @@ static constexpr Reg::CastTrait toFloat{Reg::RegLayout::ZERO, Reg::SatMode::UNKN
 static constexpr Reg::CastTrait toBF{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
                                      RoundMode::CAST_RINT};
 
-template <class LA, class LB>
-struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, bfloat16_t, Row, void> {
-    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, bfloat16_t, Row, void>;
+template <class LA, class LB, class Result>
+struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, Result, Row, void> {
+    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, Result, Row, void>;
     template <class C>
     using CopyL0CToDst = Catlass::Gemm::Tile::CopyL0CToGmTla<Arch, typename Base::TensorL0C, C,
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-template <bool CacheReads = false>
-__aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address)
+template <bool CacheReads = false, class Element = bfloat16_t>
+__aicore__ inline GlobalTensor<Element> Plane(uint64_t address)
 {
-    GlobalTensor<bfloat16_t> result;
-    result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(address));
+    GlobalTensor<Element> result;
+    result.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(address));
     if constexpr (!CacheReads) result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     return result;
 }
 
-template <class LA, class LB, bool CacheReads = false, bool PublishRows = false, bool WaitRows = false>
+template <class LA, class LB, bool CacheReads = false, bool PublishRows = false, bool WaitRows = false,
+          class Result = bfloat16_t>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k, __gm__ int32_t* rowReady = nullptr,
                               uint32_t producers = 0)
 {
     using MM =
-        Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
+        Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, Result, void, Copy<LA, LB, Result>>;
     MM mm(resource);
     auto a =
         tla::MakeTensor(Plane<CacheReads>(left), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b =
         tla::MakeTensor(Plane<CacheReads>(right), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
-    auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
+    auto c = tla::MakeTensor(Plane<false, Result>(out), tla::MakeLayout<Result, Row>(m, n),
+                             Catlass::Arch::PositionGM{});
     constexpr uint32_t tileM = MegaMoeImpl::kBf16SharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kBf16SharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
@@ -82,6 +84,16 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     PipeBarrier<PIPE_ALL>();
 }
 
+__aicore__ inline void WeightMatmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
+                                    uint32_t m, uint32_t n, uint32_t k, bool fp32)
+{
+    if (fp32) {
+        Matmul<Col, Row, true, false, false, float>(resource, left, right, out, m, n, k);
+    } else {
+        Matmul<Col, Row, true>(resource, left, right, out, m, n, k);
+    }
+}
+
 __aicore__ inline SharedMXPair Offset(SharedMXPair pair, uint64_t elements)
 {
     return {pair.data + elements, pair.scale + elements / 32};
@@ -89,12 +101,17 @@ __aicore__ inline SharedMXPair Offset(SharedMXPair pair, uint64_t elements)
 
 __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair x, SharedMXPair w, uint64_t y,
                                 uint32_t m, uint32_t n, uint32_t k, bool syncEnd = true, bool cacheScaleB = false,
-                                bool weightOrder = false)
+                                bool weightOrder = false, bool fp32 = false)
 {
-    gemm.Run(MegaMoeTrainW8A8::MakeParams(reinterpret_cast<GM_ADDR>(x.data), reinterpret_cast<GM_ADDR>(w.data),
-                                          reinterpret_cast<GM_ADDR>(x.scale), reinterpret_cast<GM_ADDR>(w.scale),
-                                          reinterpret_cast<GM_ADDR>(y), m, n, k),
-             0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+    const auto params = MegaMoeTrainW8A8::MakeParams(
+        reinterpret_cast<GM_ADDR>(x.data), reinterpret_cast<GM_ADDR>(w.data),
+        reinterpret_cast<GM_ADDR>(x.scale), reinterpret_cast<GM_ADDR>(w.scale),
+        reinterpret_cast<GM_ADDR>(y), m, n, k);
+    if (fp32) {
+        gemm.Run<false, float>(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+    } else {
+        gemm.Run(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+    }
 }
 
 __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
@@ -569,7 +586,8 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
 {
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS);
     const uint32_t pad = (s.m + 63) / 64 * 64;
-    MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, false, false, true);
+    const uint64_t dwBytes = s.fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
+    MXMatmul(gemm, s.mxDyToken, s.mxActivationToken, s.dw2, s.h, s.f, pad, false, false, true, s.fp32WeightGrad);
     if constexpr (DxAlreadyComputed) {
         if (s.f % 256U == 0U) {
             const uint32_t w = AscendC::GetBlockNum();
@@ -579,19 +597,19 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
                 reinterpret_cast<GM_ADDR>(s.mxDzToken.data), reinterpret_cast<GM_ADDR>(s.mxXToken.data),
                 reinterpret_cast<GM_ADDR>(s.mxDzToken.scale), reinterpret_cast<GM_ADDR>(s.mxXToken.scale),
                 reinterpret_cast<GM_ADDR>(s.dw1), 2U * s.f, s.h, pad);
-            gemm.RunWeightRange(dw1Params, firstDw1);
+            gemm.RunWeightRange(dw1Params, firstDw1, false, s.fp32WeightGrad);
         } else {
             for (uint32_t i = 0; i < 2; ++i) {
                 uint64_t wf = uint64_t(i) * s.h * s.f;
-                MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * 2, s.f, s.h, pad,
-                         false, false, true);
+                MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * dwBytes,
+                         s.f, s.h, pad, false, false, true, s.fp32WeightGrad);
             }
         }
     } else {
         for (uint32_t i = 0; i < 2; ++i) {
             uint64_t wf = uint64_t(i) * s.h * s.f;
-            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * 2, s.f, s.h, pad,
-                     false, false, true);
+            MXMatmul(gemm, Offset(s.mxDzToken, uint64_t(i) * s.f * pad), s.mxXToken, s.dw1 + wf * dwBytes,
+                     s.f, s.h, pad, false, false, true, s.fp32WeightGrad);
             MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate,
                      s.m, s.h, s.f, false, true, false);
         }
@@ -610,20 +628,21 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
     }
     {
         MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DW2);
-        Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+        WeightMatmul(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m, s.fp32WeightGrad);
     }
     for (uint32_t i = 0; i < 2; ++i) {
         uint64_t dz = s.dz + uint64_t(i) * s.m * s.f * 2;
-        uint64_t wOffset = uint64_t(i) * s.f * s.h * 2;
+        const uint64_t wElements = uint64_t(i) * s.f * s.h;
         {
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DW1_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DW1_GATE);
-            Matmul<Col, Row, true>(resource, dz, s.x, s.dw1 + wOffset, s.f, s.h, s.m);
+            const uint64_t dwBytes = s.fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
+            WeightMatmul(resource, dz, s.x, s.dw1 + wElements * dwBytes, s.f, s.h, s.m, s.fp32WeightGrad);
         }
         if constexpr (!DxAlreadyComputed) {
             MegaMoeTrainTimerFixedScope timer(
                 capture, i ? MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP : MegaMoeTrainTimer::AIC_BW_SHARED_DX_GATE);
-            Matmul<Row, Row, true>(resource, dz, s.w1 + wOffset, i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
+            Matmul<Row, Row, true>(resource, dz, s.w1 + wElements * sizeof(bfloat16_t), i ? s.dxUp : s.dxGate, s.m, s.h, s.f);
         }
     }
 }

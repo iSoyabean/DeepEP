@@ -139,7 +139,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - W8A8 训练的路由权重默认按 `32×32` 块量化，每块共用一个 E8M0 scale。框架可调用 `prepare_w8a8_weights(W1, W2)`，从本地 FP32/BF16 权重的 BF16 数值准备正向和转置布局，反向使用同一份 FP8 值的转置。需要逐行量化时传 `weight_quant="1d"`，正向和转置各自沿 K 每 32 个值量化。将结果作为 `prepared_weights=` 传给 `fp8_fp4_mega_moe`，同一参数版本的多个 microbatch 可复用，优化器更新后重新准备。位置参数 W1/W2 承接梯度。
 - W8A8 训练的权重准备函数直接接受 Canonical 或 Megatron 权重。两者共用正向和 dgrad 的量化操作数格式，反向按传入的 W1/W2 形状返回梯度。
 
-多机训练时，若 EP rank 按节点连续编号，每台机器在该 EP 组内有相同数量的 rank，构造 `SymmBuffer` 时将 `ranks_per_node` 设为这个数量。例如两机各 8 个 EP rank 时传 8，前向 Dispatch 和反向 Wave 会按节点交错访问源 rank。其他分组布局沿用默认值 0。
+W8A8 训练的 `ranks_per_node` 默认为 `8`。EP rank 按节点连续编号且每台机器的 rank 数相同时，可传入实际数量，EP 组大小须能被它整除。其他分组布局显式传 `0`。
 
 W8A8 训练的权重量化、前向和反向均在调用方当前 NPU 流上执行。同一 buffer 切换调用流时，新流等待上一条流已提交的工作。MXFP8 反向复用解码后的 Gate/Up；开启裁剪时，梯度沿用前向保存的裁剪掩码。
 
@@ -263,18 +263,20 @@ bash experiments/megamoe/scripts/build.sh
 python -m pip show ascend-deepep
 ```
 
-`build.sh` 默认开启 `DEEPEP_BUILD_MEGAMOE` 和 `DEEPEP_MEGAMOE_TIMER`，自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器，`DEEPEP_MEGAMOE_TIMER=OFF` 可关闭设备打点。已激活 Conda 时，脚本优先使用该环境的运行库。
+`build.sh` 默认开启 MegaMoE 和 UDMA，按发布配置关闭设备打点。脚本自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器。需要采集设备打点时设置 `DEEPEP_MEGAMOE_TIMER=ON`。已激活 Conda 时，脚本优先使用该环境的运行库。
+
+W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
 
 BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认随 MegaMoE 开启 UDMA，直接从根目录构建 wheel 时该开关默认 `OFF`。设为 `OFF` 时五段远端通信都使用 MTE。开启 UDMA 后，`SymmBuffer` 的默认选择如下。
 
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
-| W8A8（mask 14） | MTE | UDMA | UDMA | UDMA | MTE |
+| W8A8（mask 31） | UDMA | UDMA | UDMA | UDMA | UDMA |
 | BF16 | UDMA | UDMA | MTE | MTE | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。前向 Y 和反向 dX 都以完整 token 行发送，MTE 和 UDMA 使用相同的就绪条件。W8A8 反向按 256 行及尾组发布就绪。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
 
-构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。例如，W8A8 传入 `forward_dispatch="udma"` 即可将前向 Dispatch X 切到 UDMA。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
+构造 `SymmBuffer` 时，每个参数都可单独指定为 `"mte"` 或 `"udma"`，省略的阶段沿用表中的默认值。W8A8 训练的 GMM 流水和专家轮转随默认 kernel 启用，UDMA Forward Combine 在同一个 kernel 内按 EP 自动选路，覆盖 EP64 和 EP128。原生权重梯度默认用 FP32 写回。BF16 参数经 PyTorch autograd 返回的 `.grad` 遵循参数 dtype，框架可提供 `weight_grad_out` 保留 FP32 结果。前向保存 dispatched X 时，反向直接使用保存的数据。各 rank 使用相同设置。本卡数据使用本地拷贝，`dispatch_bf16` 单独控制通信数据类型。
 
 已有 SDK 可通过 `SHMEM_ROOT`、`CATLASS_ROOT` 指定。仓内子模块须与[依赖锁文件](../../dependencies.lock.json)一致，且工作区干净。需要重建仓内 SHMEM 时，停止使用该 SDK 的作业后传 `--rebuild-shmem`。wheel 位于 `dist/build-*/`，运行前按脚本输出设置 SHMEM 的 `LD_LIBRARY_PATH`。
 
@@ -289,7 +291,7 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 ## 3. 多机测试
 
-`SymmBuffer` 的 `ranks_per_node` 默认为 `0`。同一 EP 组内，各机的 rank 数相同且按机器连续编号时，可填每机参与该组的 rank 数，例如 `8`。
+仓内 W8A8 训练入口优先使用 `torchrun` 的 `LOCAL_WORLD_SIZE`，省略时使用 `8`。每机 8 rank、按机器连续编号、EP≥32 且有 32 个 AIC 时，训练 kernel 自动交错逻辑 UDMA 队列。
 
 各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
 
