@@ -272,17 +272,20 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     if constexpr (g_coreType == AIC) {
         return;
     }
+    if (common.tokenNum == 0U) {
+        return;
+    }
+    GlobalTensor<bfloat16_t> expandedX;
+    expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    GlobalTensor<bfloat16_t> output;
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
     if (tokenRange.count == 0U) {
         return;
     }
     int32_t jobLen = static_cast<int32_t>(tokenRange.count);
     int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
-    GlobalTensor<bfloat16_t> expandedX;
-    expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
-    GlobalTensor<bfloat16_t> output;
-    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
-
     constexpr TEventID outputBufferEvent = EVENT_ID0;
     SetFlag<HardEvent::MTE3_V>(outputBufferEvent);
     for (int32_t batchTokenOffset = 0; batchTokenOffset < jobLen; batchTokenOffset += bufferConfig.tokensPerBatch) {
