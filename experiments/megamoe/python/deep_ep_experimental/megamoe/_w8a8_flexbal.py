@@ -320,7 +320,16 @@ class W8A8Function(torch.autograd.Function):
                     admission_stream.wait_stream(caller)
                 else:
                     rank_control(owner, "W8A8 backward", None, ctx.sequence)
+            weight_stream = owner._weight_stream if admission_stream is not None and owner._w8a8_standalone else None
+            dgrad_planes = None
             try:
+                if weight_stream is not None:
+                    # Prepare this call's local shared weights while the caller prepares routing.
+                    weight_stream.wait_stream(caller)
+                    with torch.npu.stream(weight_stream):
+                        sw1.record_stream(weight_stream)
+                        sw2.record_stream(weight_stream)
+                        dgrad_planes = _shared_weight_planes(owner, sw1, sw2, backward=True, cacheable=False)
                 source = dispatch if shared_x is None else shared_x
                 finish_shared = None
                 if sw1 is not None and ctx.shared_backward is not None:
@@ -389,10 +398,11 @@ class W8A8Function(torch.autograd.Function):
                                 else _shared_operand
                             )
                             forward_operands = (*_shared_operand(source), *weight_operand(sw1))
-                        dgrad_planes = _shared_weight_planes(
-                            owner, sw1, sw2, backward=True,
-                            cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
-                        )
+                        if dgrad_planes is None:
+                            dgrad_planes = _shared_weight_planes(
+                                owner, sw1, sw2, backward=True,
+                                cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
+                            )
                         native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                          and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                          and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
@@ -406,6 +416,8 @@ class W8A8Function(torch.autograd.Function):
                 if capture is not None:
                     capture.begin_backward()
             except Exception as failure:
+                if weight_stream is not None:
+                    caller.wait_stream(weight_stream)
                 if admission_stream is not None:
                     with torch.npu.stream(admission_stream):
                         rank_control(owner, "W8A8 backward", str(failure), ctx.sequence)
@@ -417,6 +429,10 @@ class W8A8Function(torch.autograd.Function):
                     _publish_mx(owner, home_weights[:2], home_weights[2:], placement.mapping, admission,
                                 cacheable=True, replica_ready=replica[1])
                 caller.wait_stream(admission_stream)
+            if weight_stream is not None:
+                caller.wait_stream(weight_stream)
+                for plane in dgrad_planes:
+                    plane.record_stream(caller)
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
             balance_args = {}

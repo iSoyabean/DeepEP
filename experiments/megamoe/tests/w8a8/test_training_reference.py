@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import importlib
@@ -173,10 +174,15 @@ def test_autograd_shared_save_and_native_replay(
     mapping = torch.zeros((8, 2), dtype=torch.int32)
     placement = SimpleNamespace(uses_physical=True, mapping=mapping) if physical else None
     replica = torch.zeros(1, dtype=torch.int64)
+    admitted = physical and use_prepared and not legacy and save_shared and not framework_backward and route_mode == "mxfp8"
+    ready = torch.empty_like(replica)
+    events = []
+    shared_planes = tuple(torch.empty(1) for _ in range(4))
     rank_plan = importlib.import_module("deep_ep_experimental.megamoe._rank_plan")
     monkeypatch.setattr(rank_plan, "rank_control", lambda *args: None)
     monkeypatch.setattr(op, "_execution_weights",
-                        lambda owner, q1, q2, placement, allocations, **kwargs: (q1, q2, (replica,)))
+                        lambda owner, q1, q2, placement, allocations, **kwargs:
+                        (q1, q2, (replica, ready) if admitted else (replica,)))
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, plan, prepared):
         assert plan is placement
@@ -232,7 +238,14 @@ def test_autograd_shared_save_and_native_replay(
         assert source_replay and not token_pair
         assert scale is None and source.data_ptr() == x.data_ptr()
         assert torch.equal(maps[:, 1], route_order.int()) and offsets.tolist() == [0, m]
-        assert torch.equal(packed_p, p.detach().flatten()[route_order])
+        if admitted:
+            assert packed_p.numel() == 0 and balance_args["route_weights_from_maps"]
+            assert balance_args["admission"] is status
+            assert events == [("weight", "caller"), "prepare", "counts", "publish", ("caller", "planner"),
+                              ("caller", "weight"), *[("caller", plane.data_ptr()) for plane in shared_planes]]
+            assert [plane.data_ptr() for plane in shared[8:12]] == [plane.data_ptr() for plane in shared_planes]
+        else:
+            assert torch.equal(packed_p, p.detach().flatten()[route_order])
         assert len(weights) == (6 if route_mode == "none" else 4)
         if use_prepared:
             expected = (*prepared[0].dgrad_pair, *prepared[1].dgrad_pair)
@@ -264,7 +277,8 @@ def test_autograd_shared_save_and_native_replay(
     monkeypatch.setattr(op, "_launch_forward", launch)
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
-    stream = SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None))
+    stream = SimpleNamespace(name="caller", record_event=lambda: SimpleNamespace(synchronize=lambda: events.append("counts")),
+                             wait_stream=lambda producer: events.append(("caller", producer.name)))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
 
     def start_external(source, w1, w2, z, dy, limit):
@@ -280,7 +294,7 @@ def test_autograd_shared_save_and_native_replay(
     ) else ()
     owner = SimpleNamespace(
         _lock=threading.Lock(),
-        _runtime=SimpleNamespace(ensure_alive=lambda: None, use_caller_stream=lambda: None),
+        _runtime=SimpleNamespace(ensure_alive=lambda: None, use_caller_stream=lambda: stream),
         _prepare_w8a8_backward=lambda dy: SimpleNamespace(backward=backward),
         save_dispatched_x=False,
         dispatch_bf16=False,
@@ -294,6 +308,50 @@ def test_autograd_shared_save_and_native_replay(
         gmm1_save_type=route_mode,
         intermediate_hidden=f,
     )
+    if admitted:
+        status = torch.zeros(1, dtype=torch.int32)
+        current = stream
+        planner_stream = SimpleNamespace(name="planner", wait_stream=lambda _: None)
+        weight_stream = SimpleNamespace(name="weight", wait_stream=lambda producer: events.append(("weight", producer.name)))
+
+        @contextmanager
+        def use_stream(new_stream):
+            nonlocal current
+            previous, current = current, new_stream
+            try:
+                yield
+            finally:
+                current = previous
+
+        def prepare_shared(owner, first, second, *, backward=False, cacheable):
+            if backward:
+                assert current is weight_stream and not cacheable
+                events.append("prepare")
+            return shared_planes
+
+        def publish(owner, q1, q2, mapping, admission, *, cacheable, replica_ready):
+            assert current is planner_stream and admission is status and replica_ready is ready
+            events.append("publish")
+
+        plane_addresses = {plane.data_ptr() for plane in shared_planes}
+
+        def record(tensor, consumer):
+            if tensor.data_ptr() in plane_addresses:
+                events.append((consumer.name, tensor.data_ptr()))
+
+        plan = SimpleNamespace(backward=backward, finish_admission=lambda ok: events.append(ok))
+        owner._prepare_w8a8_backward = lambda dy: plan
+        owner._w8a8_backward_plan = plan
+        owner._balance = SimpleNamespace(rank_control=lambda *args: status)
+        owner._w8a8_standalone = owner.fuse_shared_and_redispatch = True
+        owner.shared_precision = "mxfp8"
+        owner._weight_stream, owner._planner_stream = weight_stream, planner_stream
+        monkeypatch.setattr(torch.npu, "stream", use_stream, raising=False)
+        monkeypatch.setattr(torch.Tensor, "record_stream", record)
+        monkeypatch.setattr(op, "_shared_weight_planes", prepare_shared)
+        monkeypatch.setattr(op, "_publish_mx", publish)
+        monkeypatch.setattr(op, "_shared_operand", lambda value: (value, value))
+        monkeypatch.setattr(op, "_token_operand", lambda value: (value, value))
     prepared = None
     if use_prepared:
         w1, w2 = (w.detach().float().requires_grad_() for w in (w1, w2))
