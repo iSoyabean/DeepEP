@@ -155,6 +155,14 @@ private:
         return a.udmaStages & (MegaMoeTransport::BackwardRedispatch | MegaMoeTransport::BackwardDispatch |
                                MegaMoeTransport::BackwardCombine);
     }
+    __aicore__ inline bool UsesReplicaSchedule() const
+    {
+        return !UsesBackwardUdma() ||
+               (a.udmaStages == MegaMoeTransport::kW8A8Default && a.balanceMap && a.homeWeights[0] &&
+                a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
+                a.saveMode == kSaveMxFp8 && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 &&
+                a.ffn == 2560 && a.topk == 8 && a.experts == 16);
+    }
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.

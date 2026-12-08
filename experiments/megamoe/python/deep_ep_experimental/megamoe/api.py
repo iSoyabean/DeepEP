@@ -375,7 +375,14 @@ class SymmBuffer:
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
         self._mx_replica_scratch = None
-        self._udma_replica_cache = False
+        self._udma_replica_cache = (
+            udma_stages == 31 and flexbal and fuse_shared_and_redispatch and not flexbal_owner_push
+            and size == 8 and ranks_per_node in (0, 8) and num_experts == 64 and num_topk == 8
+            and num_max_tokens_per_rank == 4096 and hidden == 7168 and intermediate_hidden == 2560
+            and w8a8_training and num_shared_experts == 1 and shared_precision == "mxfp8"
+            and save_shared_gate_up and gmm1_save_type == "mxfp8" and not variable_token_counts
+            and not save_dispatched_x and not dispatch_bf16
+        )
         self._mx_shared_weight_planes = {}
         self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None

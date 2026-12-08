@@ -509,10 +509,14 @@ class W8A8Function(torch.autograd.Function):
             caller = runtime.use_caller_stream()
             admission = None
             admission_stream = None
+            # Plan creation on the first backward still uses synchronous admission.
+            replica_pipeline = not owner._udma_stages or (
+                owner._udma_replica_cache and w1 is None and dy.shape[0] == 4096
+            )
             if placement:
                 from ._rank_plan import call_signature, check_admission, rank_control
                 if (physical and ctx.shared_mx and owner.fuse_shared_and_redispatch
-                        and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
+                        and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                         and not ctx.recompute and ctx.shared_backward is None and shared_z is not None
                         and w1 is None and owner._w8a8_backward_plan is not None):
                     admission_stream = owner._planner_stream
@@ -583,7 +587,7 @@ class W8A8Function(torch.autograd.Function):
                         )
                         shared += (*forward_operands, *_shared_operand(contiguous_dy), *dgrad_planes)
                         native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
-                                         and ctx.source_replay and not ctx.dispatch_bf16 and not owner._udma_stages
+                                         and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                          and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
                         if not native_tokens:
                             shared += (*_token_operand(source), *_token_operand(contiguous_dy))

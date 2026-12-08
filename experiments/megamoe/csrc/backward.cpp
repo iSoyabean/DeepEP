@@ -300,11 +300,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
     }
     const auto mapStride = maps.size(1);
+    const bool replicaPipeline = udma_stages && udma_stages == MegaMoeTransport::kW8A8Default &&
+                                 world_ == 8 && n == 4096 && h == 7168 && f == 2560 && k == 8 && e == 16 &&
+                                 home_weights.size() == 4 && !shared.empty() && !recompute_shared;
     TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
     TORCH_CHECK(!route_weights_from_maps ||
-                    (balance_map && source_replay && !dispatch_bf16 && !udma_stages && !recompute &&
+                    (balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) && !recompute &&
                      !shared.empty() && mapStride == MegaMoeImpl::META_INFO_SIZE),
-                "Reading route weights from metadata requires saved fused FlexBal MTE backward");
+                "Reading route weights from metadata requires saved fused FlexBal backward with supported transport");
     check(maps, {r, mapStride}, torch::kInt32, "route metadata");
     check(offsets, {e + 1}, torch::kInt32, "expert offsets");
 
@@ -382,7 +385,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     auto dw1 = torch::empty({home, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h}, dy.options());
     auto dw2 = torch::empty({home, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
-    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && !udma_stages &&
+    const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) &&
                                       !recompute && n % 64 == 0;
     // The W8A8 wave clears its shared counters with the routed pipeline below.
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant);

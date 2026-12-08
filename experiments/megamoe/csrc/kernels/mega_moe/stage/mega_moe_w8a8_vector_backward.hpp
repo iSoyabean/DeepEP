@@ -80,7 +80,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
     // Whole-row ReduceSum uses each input bank as scratch. The grouped
     // reduction instead needs its original scratch layout at 96 KiB.
-    const bool pipeline = cachedProductsFit && plan.width == f && a.balanceMap && a.admission && !UsesBackwardUdma();
+    const bool pipeline = cachedProductsFit && plan.width == f && a.balanceMap && a.admission && UsesReplicaSchedule();
     const uint32_t sendShift = pipeline ? kPipelineSendShift : 0;
     LocalTensor<float> alternate{TPosition::VECCALC, kCachedReductionOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, 134144 + sendShift, kMaxBatchRows};

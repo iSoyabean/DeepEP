@@ -391,7 +391,7 @@ __aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
 __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
 {
     const uint32_t block = GetBlockIdx();
-    if (!a.admission || !a.balanceMap || a.udmaStages || a.world != 8 || GetBlockNum() != 32 ||
+    if (!a.admission || !a.balanceMap || (a.udmaStages && !UsesReplicaSchedule()) || a.world != 8 || GetBlockNum() != 32 ||
         a.tokens != 4096 || a.hidden != 7168 || a.ffn != 2560 || a.experts != 16) {
         return block;
     }
@@ -649,7 +649,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                         bool replayPerExpert)
 {
-    const bool prepareDyOnReplayLane = !UsesWholeDxRows() && !UsesBackwardUdma();
+    const bool prepareDyOnReplayLane = UsesReplicaSchedule() && (!UsesWholeDxRows() || UsesBackwardUdma());
     const bool retireEmptyWithoutWait = replayPerExpert && prepareDyOnReplayLane && a.balanceMap && a.admission &&
                                         a.shared.mxDy.data && !a.dispatchBf16;
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
@@ -990,7 +990,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         // local dX. Service ready replica or shared-home dW1 jobs using the
         // same cursor as the opportunistic borrower and final weight phase.
         if (a.balanceMap && a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
-            !UsesBackwardUdma() && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
+            UsesReplicaSchedule() && rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
             while (priorityDw1_) {
                 if (!CanRunReadyDw1Tile() || !priorityDw1_) break;
                 RunReadyDw1Tile();
@@ -1185,7 +1185,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         replica_.Bind(Addr(a.replica));
         replica_.timer = timer_;
         const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
-                                   !UsesBackwardUdma();
+                                   UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner);
         if constexpr (g_coreType == AIV) {
@@ -1198,7 +1198,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     }
     const bool shared = a.shared.w1 != 0;
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
-    if (a.balanceMap && replayByExpert && a.shared.mxDy.data && !UsesBackwardUdma() &&
+    if (a.balanceMap && replayByExpert && a.shared.mxDy.data && UsesReplicaSchedule() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     // Physical FlexBal slots use the legacy recompute replay handshake.
     const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX && !a.balanceMap;
@@ -1225,10 +1225,19 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             RankFence(0);
         }
         const bool splitReplicaWeights =
-            a.balanceMap && replayByExpert && !UsesBackwardUdma();
+            a.balanceMap && replayByExpert && UsesReplicaSchedule();
         const auto pullWeights = [&](uint32_t matrix) __aicore__ {
             GM_ADDR windows[MegaMoeBalance::kMaxWorld];
             for (uint32_t r = 0; r < a.world; ++r) windows[r] = Peer(r, 0);
+            if (splitReplicaWeights && PeerwiseSourceReady()) {
+                // Publication on the peer's caller stream precedes its phase-0 signal.
+                // This check runs on both lanes, each with its own generation cache.
+                const uint32_t home = a.experts / 2;
+                for (uint32_t slot = home; slot < a.experts; ++slot) {
+                    const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * a.experts + slot);
+                    if (expert >= 0) WaitReplaySource(static_cast<uint32_t>(expert) / home);
+                }
+            }
             replica_.Pull(windows, a.balanceOffset, a.rank, a.hidden, a.ffn, Addr(a.w1b), Addr(a.s1b),
                           Addr(a.w2b), Addr(a.s2b), 0, true, matrix, 16384);
         };
@@ -1252,7 +1261,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         } else if (shared) {
             PrepareSharedGradientInputs();
             if (splitReplicaWeights) {
-                WaitWorkers(SOURCE_PEERS_READY, 0, GetBlockNum());
+                if (!PeerwiseSourceReady()) WaitWorkers(SOURCE_PEERS_READY, 0, GetBlockNum());
                 pullWeights(0);
             }
         }
@@ -1267,7 +1276,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // In the fused MTE path both lanes have already published every dZ/X/dY
         // input needed by the Cubes. Assign dP to the dX lane on owner ranks so
         // its sister can continuously service newly published gradient tiles.
-        const bool earlyOwner = splitOwner && replayByExpert && !UsesBackwardUdma();
+        const bool earlyOwner = splitOwner && replayByExpert && UsesReplicaSchedule();
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.
@@ -1323,7 +1332,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     } else {
         if (shared) {
             ComputeSharedDhp();
-            borrowShared_ = replayByExpert && a.shared.mxDy.data && a.balanceMap && !UsesBackwardUdma();
+            borrowShared_ = replayByExpert && a.shared.mxDy.data && a.balanceMap && UsesReplicaSchedule();
             ComputeStreamedSharedGradients();
             if (!borrowShared_) PublishFlag(SHARED_CUBE, 0, GetBlockIdx(), kSharedComplete);
         }
