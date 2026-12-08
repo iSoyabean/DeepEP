@@ -1534,11 +1534,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
     if (shared_) {
         if constexpr (g_coreType == AIC) {
-            if (!params_.tilingData->sharedGateUpPrepared) {
-                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
-                MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
-                SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-            }
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+            MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
+            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
             SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
         } else if (GetSubBlockIdx() == 1U) {
             const AivJobContext routeJob{blockIdx_, blockNum_};
@@ -1628,14 +1626,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
-    const SharedMXPair earlyX = shared_ && params_.tilingData->sharedGateUpPrepared ? shared_->mxX : SharedMXPair{};
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
     if (TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX, earlyX);
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     } else {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
-            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX, earlyX);
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     }
     if (!shared_) {
         GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,

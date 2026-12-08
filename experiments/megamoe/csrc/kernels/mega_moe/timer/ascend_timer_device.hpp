@@ -26,26 +26,30 @@ struct MegaMoeTrainTimerSchema {
     }
 };
 
-class MegaMoeTrainTimerDevice : public BasicAscendTimerDevice<MegaMoeTrainTimerSchema> {
-    using Base = BasicAscendTimerDevice<MegaMoeTrainTimerSchema>;
+using MegaMoeTrainTimerStorage = BasicAscendTimerDevice<
+    MegaMoeTrainTimerSchema, MegaMoeTrainTimer::kFirstFlexBalTiming, MegaMoeTrainTimer::kFlexBalTimings>;
+
+class MegaMoeTrainTimerDevice : public MegaMoeTrainTimerStorage {
+    using Base = MegaMoeTrainTimerStorage;
 
 public:
     __aicore__ inline void Init(GM_ADDR address)
     {
         int cores = 0, capacity = 0;
-        bool withWaves = false;
+        bool withWaves = false, withFlexBal = false;
 #ifdef DEEPEP_MEGAMOE_TIMER
         if (address != nullptr) {
             AscendC::GlobalTensor<int64_t> header;
             header.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(address));
             cores = static_cast<int>(header.GetValue(2));
             capacity = static_cast<int>(header.GetValue(3));
+            withFlexBal = header.GetValue(6) == MegaMoeTrainTimer::DYNAMIC_TYPE_COUNT;
             const auto version = header.GetValue(1);
             withWaves =
                 version == MegaMoeTrainTimer::kForwardWaveVersion || version == MegaMoeTrainTimer::kBackwardWaveVersion;
         }
 #endif
-        BasicAscendTimerDevice::Init(address, cores, capacity, withWaves);
+        Base::Init(address, cores, capacity, withWaves, withFlexBal);
     }
 
     __aicore__ inline void SetSlice(int expert, uint32_t rowStart, uint32_t rows)

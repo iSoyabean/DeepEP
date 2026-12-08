@@ -80,7 +80,7 @@ public:
                                       bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
                                       c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
-                                      c10::optional<torch::Tensor> admission, bool shared_gate_up_prepared);
+                                      c10::optional<torch::Tensor> admission);
 
     int64_t workspace_bytes() const
     {
@@ -127,10 +127,10 @@ public:
         const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer,
         const StreamAllocations& inputs, const std::vector<torch::Tensor>& shared, bool recompute_shared,
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
+        bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
-        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad,
-        c10::optional<torch::Tensor> admission, bool route_weights_from_maps, bool fp32_weight_grad,
-        const std::vector<torch::Tensor>& weight_grad_out);
+        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights,
+        c10::optional<torch::Tensor> admission, bool route_weights_from_maps);
 
     void finish_admission(bool accepted);
 
@@ -157,7 +157,7 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
                                   bool replay = false);
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
                                 int64_t topk, bool fp32_topk, bool backward, bool recompute,
-                                int64_t sharedElements = 0);
+                                int64_t sharedElements = 0, bool flexbal = false);
 
 }  // namespace deepep::megamoe
 

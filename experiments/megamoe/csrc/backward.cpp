@@ -251,10 +251,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     torch::Tensor maps, torch::Tensor offsets, const std::vector<torch::Tensor>& compressed,
     const std::vector<torch::Tensor>& weight_pairs, double limit, bool capture_timer, const StreamAllocations& inputs,
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
-    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
+    const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
+    bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad, c10::optional<torch::Tensor> admission,
-    bool route_weights_from_maps, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out)
+    const std::vector<torch::Tensor>& home_weights, c10::optional<torch::Tensor> admission, bool route_weights_from_maps)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -369,17 +369,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
-    TORCH_CHECK(!balance_map || !fp32_weight_grad, "FlexBal owner reduction requires BF16 weight gradients");
     a.transposeWeightGrad = transpose_weight_grad;
     if (admission) {
         TORCH_CHECK(balance_map.has_value(), "Backward device admission requires physical FlexBal slots");
-        check(*admission, {MegaMoeBalance::kMaxWorld}, torch::kInt32, "rank admission");
+        check(*admission, {world_}, torch::kInt32, "rank admission");
         a.admission = inputAddress(*admission);
     }
     a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
-        TORCH_CHECK(world_ == 8 && e == 2 * home && home > 0 && home <= 32 && h % 256 == 0 && f % 256 == 0,
+        TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
+                    home <= MegaMoeBalance::kMaxHomeExperts && h % 256 == 0 && f % 256 == 0,
                     "Invalid FlexBal tile dimensions");
         const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
         const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;
@@ -407,9 +407,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         n % MegaMoeImpl::kMxSharedBackwardRows == 0 && n % (2 * platform_.aic) == 0 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
     a.fp32WeightGrad = fp32_weight_grad;
-    // The W8A8 wave clears its shared counters with the routed pipeline below.
-    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant,
-                           allowRoutedQuantizedDy, fp32_weight_grad);
+    // FlexBal clears its shared counters with the routed pipeline below.
+    SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, balance_map ? 0 : platform_.aic,
+                           fp32_weight_grad, allowSharedTokenQuant, allowRoutedQuantizedDy);
     a.shared = local.args;
     if (has_grad_out || !shared.empty()) {
         std::vector<const torch::Tensor*> outputs{&dw1, &dw2};
@@ -448,7 +448,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.capacity = r;
     a.mapStride = mapStride;
     a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
-    a.generation = generation_ + 1;
+    a.generation = admission ? generation_ + 1 : ++generation_;
     a.limit = static_cast<float>(limit);
     a.topkWeightType = p_type == torch::kFloat32;
     if (stream.unwrap() != peers_stream_) {
@@ -554,18 +554,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t sharedGroupRows = a.shared.mxDy.data || routedSharedDy ? MegaMoeImpl::kMxSharedBackwardRows
                                                                          : MegaMoeImpl::kBf16SharedDownRows;
     const int64_t sharedCounters =
-        a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
+        balance_map && a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
     a.pipeline = scratch({(flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE}, torch::kInt32);
     if (sharedCounters) a.shared.waveFlags = a.pipeline + flags * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
     auto timer = capture_timer
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute,
-                                         int64_t{a.shared.m} * a.shared.f)
+                                         int64_t{a.shared.m} * a.shared.f, balance_map.has_value())
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     mega_moe_w8a8_backward_do(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
     admission_pending_ = admission.has_value();
-    if (!admission_pending_) generation_ = a.generation;
     return {dx, dp, dw1, dw2, timer};
 }
 

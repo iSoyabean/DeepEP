@@ -288,7 +288,7 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
                                 capacity,
                                 phase,
                                 FIXED_TIMING_COUNT,
-                                DYNAMIC_TYPE_COUNT,
+                                layout.dynamicTypes,
                                 kMetadataWords,
                                 maxRecv,
                                 like.size(0),

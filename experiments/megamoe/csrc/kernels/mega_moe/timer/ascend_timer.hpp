@@ -95,6 +95,10 @@ enum DynamicTimingType {
     DYNAMIC_TYPE_COUNT
 };
 
+constexpr int kFirstFlexBalTiming = AIV_BW_OWNER_DW1_WAIT;
+constexpr int kFlexBalTimings = AIV_BW_SHARED_TOKEN_QUANT - kFirstFlexBalTiming + 1;
+constexpr int kUpstreamDynamicTypes = DYNAMIC_TYPE_COUNT - kFlexBalTimings;
+
 constexpr int64_t kMagic = 0x44455054524e5431LL;  // DEPTRNT1
 constexpr int64_t kVersion = 1;
 constexpr int64_t kForwardWaveVersion = 2;
@@ -109,9 +113,10 @@ constexpr int kMaxCapacity = 16384;
 struct Layout {
     int cores;
     int capacity;
+    int dynamicTypes = kUpstreamDynamicTypes;
     constexpr int Items() const
     {
-        return FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT * capacity;
+        return FIXED_TIMING_COUNT + dynamicTypes * capacity;
     }
     constexpr int TimingStride() const
     {
@@ -119,7 +124,7 @@ struct Layout {
     }
     constexpr int CountStride() const
     {
-        return (DYNAMIC_TYPE_COUNT + 15) / 16 * 16;
+        return (dynamicTypes + 15) / 16 * 16;
     }
     constexpr int CountsOffset() const
     {
@@ -132,7 +137,7 @@ struct Layout {
     constexpr int64_t Elements(bool withWaves) const
     {
         const int64_t metadataEnd =
-            MetadataOffset() + static_cast<int64_t>(cores) * DYNAMIC_TYPE_COUNT * capacity * kMetadataWords;
+            MetadataOffset() + static_cast<int64_t>(cores) * dynamicTypes * capacity * kMetadataWords;
         return metadataEnd + (withWaves ? static_cast<int64_t>(cores) * ((Items() + 15) / 16 * 16) : 0);
     }
 };

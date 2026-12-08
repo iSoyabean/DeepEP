@@ -30,13 +30,14 @@ PYBIND11_MODULE(_C, module)
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
 #endif
     module.attr("rank_planner_window_bytes") = MegaMoeBalance::kRankWindowBytes;
+    module.def("rank_planner_window_size", &deepep::megamoe::bf16::rank_planner_window_size);
 #ifdef DEEPEP_MEGAMOE_TIMER
 #define DEEPEP_RANK_LABEL(name) #name,
     module.attr("rank_timer_marks") = std::vector<std::string>{DEEPEP_RANK_MARKS(DEEPEP_RANK_LABEL)};
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("w8a8_balance_protocol") = 3;
+    module.attr("w8a8_balance_protocol") = 4;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
     using deepep::megamoe::bf16::BalancePlan;
@@ -104,8 +105,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt,
-             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("admission") = c10::nullopt,
-             py::arg("shared_gate_up_prepared") = false)
+             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("admission") = c10::nullopt)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
@@ -130,10 +130,11 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
-             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
-             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("transpose_weight_grad") = false,
-             py::arg("admission") = c10::nullopt, py::arg("route_weights_from_maps") = false,
-             py::arg("fp32_weight_grad") = true, py::arg("weight_grad_out") = std::vector<torch::Tensor>{})
+             py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
+             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
+             py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
+             py::arg("admission") = c10::nullopt, py::arg("route_weights_from_maps") = false)
         .def("finish_admission", &W8A8BackwardPlan::finish_admission, py::arg("accepted"));
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

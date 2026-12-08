@@ -13,7 +13,7 @@ reference = importlib.import_module("experiments.megamoe.tests.w8a8.training_ref
 
 
 def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
-    from experiments.megamoe.tests.w8a8.grouped_timing import record_group_samples
+    from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import record_group_samples
 
     samples = defaultdict(list)
     for base in (0, 100):
@@ -155,7 +155,7 @@ def test_autograd_shared_save_and_native_replay(
     monkeypatch, route_mode, save_shared, framework_backward, use_prepared, legacy, physical
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     m = 3
     h = f = 64
     x = torch.ones(m, h, dtype=torch.bfloat16, requires_grad=True)
@@ -212,16 +212,17 @@ def test_autograd_shared_save_and_native_replay(
         token_pair,
         dispatch_bf16,
         udma_stages,
-        *balance_args,
+        *,
         transpose_weight_grad,
         fp32_weight_grad,
         weight_grad_out,
+        **balance_args,
     ):
         assert transpose_weight_grad == (legacy and not physical)
         if physical:
-            actual_map, offset, epoch, actual_replica, home_weights = balance_args
-            assert actual_map is mapping and actual_replica is replica and offset == 128 and epoch == 1
-            assert [w.data_ptr() for w in home_weights] == [w.data_ptr() for w in weights[:4]]
+            assert balance_args["balance_map"] is mapping and balance_args["replica"] is replica
+            assert balance_args["balance_offset"] == 128 and balance_args["balance_epoch"] == 1
+            assert [w.data_ptr() for w in balance_args["home_weights"]] == [w.data_ptr() for w in weights[:4]]
         else:
             assert not balance_args
         assert fp32_weight_grad == (dw_dtype == torch.float32)
@@ -273,7 +274,7 @@ def test_autograd_shared_save_and_native_replay(
             assert (z == 42).all()
         return lambda: (torch.ones_like(source), torch.full_like(w1, 4), torch.full_like(w2, 5))
 
-    dw_dtype = torch.float32 if save_shared and not physical else torch.bfloat16
+    dw_dtype = torch.float32 if save_shared else torch.bfloat16
     destinations = tuple(torch.empty_like(w, dtype=dw_dtype) for w in (w1, w2, sw1, sw2)) if (
         route_mode == "none" and not framework_backward
     ) else ()
@@ -350,8 +351,8 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
     )
     observed = []
 
-    def backward(dy, _packed_p, *args, transpose_weight_grad, fp32_weight_grad, weight_grad_out):
-        assert not transpose_weight_grad
+    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out):
+        assert not args[-1]
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
         assert all(actual is expected for actual, expected in zip(weight_grad_out, destinations or (), strict=True))
@@ -411,6 +412,33 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
         assert all(grad.dtype == expected_dtype and (grad == 1.003).all() for grad in destinations)
 
 
+@pytest.mark.parametrize(("world", "home"), [(2, 1), (3, 3), (8, 8), (64, 8), (128, 4)])
+def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
+    from deep_ep_experimental.megamoe._rank_plan import DeviceRankPlan
+
+    experts = world * home
+    stride = (experts + 7) // 8 * 8
+    transfers = ((world + 1) * stride + world + 7) // 8 * 8
+    alloc = (transfers + world * world + 7) // 8 * 8
+    work = torch.zeros(alloc + 3 * world * stride + 56 * (stride + 8) + world, dtype=torch.int32)
+    mapping = torch.full((world, 2 * home), -1, dtype=torch.int32)
+    mapping[:, :home] = torch.arange(experts, dtype=torch.int32).reshape(world, home)
+    lanes = torch.arange(world)
+    sources = work[:world * stride].reshape(world, stride)
+    sources[lanes, lanes * home] = 2
+    sources[:, experts:] = -1
+    work[alloc:alloc + world * stride].copy_(sources.flatten())
+    plan = DeviceRankPlan(mapping[0, :1], mapping, work, home, capacity=2, proportional=True)
+
+    assert plan.is_identity
+    assert plan.admission.shape == (world,)
+    assert torch.equal(plan.source_counts(), sources[:, :experts])
+    assert (plan.snapshot.source_counts == sources[:, :experts].numpy()).all()
+    plan.admission[-1] = -(16 + (world - 1) * 16 + 9)
+    with pytest.raises(ValueError, match=rf"rank={world - 1}: ranks disagree"):
+        plan.check_status()
+
+
 def test_weight_grad_out_allows_disjoint_views():
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     slab = torch.empty(16, dtype=torch.float32)
@@ -425,7 +453,7 @@ def test_weight_grad_out_allows_disjoint_views():
 
 @pytest.mark.parametrize("standalone", [False, True])
 def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     epochs, ready_tables = [], []
     def publish(*args):
         epochs.append(args[-2])
@@ -455,7 +483,7 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
     assert ready_tables[0] is ready and all(value is None for value in ready_tables[1:])
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     owner = SimpleNamespace(_mx_shared_weight_planes={})
     waits, recorded = [], []
 
@@ -506,7 +534,7 @@ def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch
 
 
 def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatch):
-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     source = []
 
     def quant(weight):
@@ -531,7 +559,7 @@ def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatc
     [(0, False, True), (0, True, False), (31, True, False), (15, False, False)],
 )
 def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
-    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     def make_descriptor(mapping, ready, push, tags, staged_udma_pull):
         assert (tags is not None) == resident
         assert staged_udma_pull == (standalone and mask == 31)

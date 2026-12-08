@@ -22,7 +22,7 @@ __schedmode__(1) __global__
 {
 #if defined(__NPU_DEVICE__)
     AscendC::InitSocState();
-    if (!MegaMoeBalance::Admitted(params.admission)) return;
+    if (!MegaMoeBalance::Admitted(params.admission, params.world)) return;
     util_set_ffts_config(ffts);
     MegaMoeTrainTimerDevice timer;
     timer.Init(timerAddr);

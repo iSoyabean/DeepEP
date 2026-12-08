@@ -1,6 +1,6 @@
 // Copyright (c) 2026, FlexBal contributors
 #pragma once
-#include "mega_moe_balance_layout.hpp"
+#include "mega_moe_peer_slots.hpp"
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
 #include "timer/ascend_timer_device.hpp"
@@ -93,12 +93,14 @@ struct MxReplica {
         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
         const auto map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]);
-        uint32_t targets[kMaxWorld * kMaxReplicaSlots], count = 0;
+        PeerSlots targets;
+        targets.Init(windows[rank] + desc[kBaseOffset], WindowLayout(world, h, f, home, slots - home), worker);
+        uint32_t count = 0;
         for (uint32_t peer = 0; peer < world; ++peer) {
             for (uint32_t r = 0; r < slots - home; ++r) {
                 const int32_t local = ReadGmByPassDCache(map + peer * slots + home + r) - int32_t(rank * home);
                 if (local >= 0 && uint32_t(local) < home)
-                    targets[count++] = (peer << 16) | (r << 8) | uint32_t(local);
+                    targets.Set(count++, (peer << 16) | (r << 8) | uint32_t(local));
             }
         }
         if (!count) return;
@@ -108,7 +110,7 @@ struct MxReplica {
             const uint64_t plane = uint64_t(rows) * depth * halves;
             for (uint32_t row = 0; row < rows; row += 256) {
                 for (uint32_t i = 0; i < count; ++i) {
-                    const auto dst = targets[i];
+                    const auto dst = targets.Get(i);
                     const uint32_t peer = dst >> 16, r = (dst >> 8) & 255, expert = dst & 255;
                     MegaMoeTrainTimerPassiveScope transfer(timer, m ? MegaMoeTrainTimer::AIV_OWNER_W2_PUSH
                                                                     : MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,

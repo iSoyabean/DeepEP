@@ -69,7 +69,7 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
     InitSocState();
     if constexpr (g_coreType == AIV) {
         using namespace MegaMoeBalance;
-        if (!Admitted(cfg.admission)) return;
+        if (!Admitted(cfg.admission, cfg.world)) return;
         auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(context);
         GM_ADDR regions[kMaxWorld];
         for (uint32_t peer = 0; peer < cfg.world; ++peer) {
@@ -90,19 +90,19 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         // Every preceding local kernel has finished on this stream. This
         // collective also retires peer consumers before payload replacement.
         barrier();
+        const uint32_t slots = cfg.home + cfg.replicas;
+        const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
         TPipe pipe;
         TBuf<TPosition::VECCALC> b;
-        pipe.InitBuffer(b, kCopyElements * 2);
+        const uint32_t copyBytes = kCopyElements * sizeof(bfloat16_t);
+        pipe.InitBuffer(b, mapBytes > copyBytes ? Align(mapBytes, 32) : copyBytes);
         auto scratch = b.Get<bfloat16_t>();
-        const uint32_t slots = cfg.home + cfg.replicas;
         // Read the immutable placement table once per lane before scanning
         // replica slots. Hot publication still needs the map and both fences.
-        static_assert(kMaxWorld * 2 * kMaxHomeExperts * sizeof(int32_t) <= kCopyElements * sizeof(bfloat16_t));
         auto map = scratch.ReinterpretCast<int32_t>();
         GlobalTensor<int32_t> sourceMap;
         sourceMap.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mapping));
         sourceMap.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-        const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
         DataCopyPad(map, sourceMap, DataCopyExtParams{1, mapBytes, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);

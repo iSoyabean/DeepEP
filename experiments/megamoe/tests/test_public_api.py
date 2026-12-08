@@ -2,6 +2,8 @@
 # Modified by SimpleBright_Man 2026
 
 import os
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -88,6 +90,74 @@ def test_w8a8_training_transport_default(backend, world, udma, stage_override, e
     )
     try:
         assert buffer._udma_stages == expected_mask
+    finally:
+        buffer.destroy()
+
+
+@pytest.mark.parametrize("flexbal", [False, True])
+@pytest.mark.parametrize("buffered", [False, True])
+def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flexbal, buffered):
+    run_upstream, run_flexbal = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", SimpleNamespace(run=run_upstream))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_flexbal", SimpleNamespace(run=run_flexbal))
+    buffer = backend.buffer
+    x = Tensor(np.zeros((2, buffer.hidden)), "bfloat16")
+    y = Tensor(np.zeros_like(x.data), "bfloat16")
+    ids = Tensor(np.zeros((2, buffer.num_topk)), "int32")
+    probs = Tensor(np.ones_like(ids.data), "float32")
+    with monkeypatch.context() as patch:
+        patch.setattr(buffer, "_w8a8_training", True)
+        patch.setattr(buffer, "flexbal", flexbal)
+        if buffered:
+            api.fp8_fp4_mega_moe(y, None, None, buffer, x=x)
+        else:
+            api.mega_moe(x, ids, probs, None, None, buffer, out=y)
+
+    expected, other = (run_flexbal, run_upstream) if flexbal else (run_upstream, run_flexbal)
+    expected.assert_called_once()
+    assert expected.call_args.args[0] is y
+    assert expected.call_args.args[1] is x
+    other.assert_not_called()
+
+
+@pytest.mark.parametrize(("world", "ranks_per_node"), [(2, 2), (3, 1), (8, 8), (16, 8), (32, 8), (64, 8), (128, 8)])
+def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node):
+    import torch
+
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_default_udma_stages = 31
+    backend.ext.training_udma_qps = Mock(return_value=32)
+    backend.ext.w8a8_balance_protocol = 4
+    backend.ext.bf16_balance_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.rank_planner_window_size = Mock(return_value=8192)
+    backend.ext.BalancePlan = Mock()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=Mock()), raising=False)
+    runtime = api._MegaRuntime
+
+    class Runtime(runtime):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.rank = world - 1
+
+    monkeypatch.setattr(api, "_MegaRuntime", Runtime)
+    buffer = api.SymmBuffer(
+        backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
+        ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
+    )
+    try:
+        backend.ext.rank_planner_window_size.assert_called_once_with(world, 3)
+        backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, 1024, 256, 3, 3)
+        backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 6, 17, 2, 1024, False)
+        assert backend.ext.BalancePlan.call_args.args[3:5] == (world - 1, world)
+        buffer._balance.enable_rank_planner.assert_called_once()
+        assert buffer._udma_stages == 31 and buffer._w8a8_standalone
+        assert not buffer._p1_udma_replica_pipeline
     finally:
         buffer.destroy()
 

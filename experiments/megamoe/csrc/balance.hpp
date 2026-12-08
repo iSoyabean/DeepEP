@@ -12,6 +12,7 @@ namespace deepep::megamoe::bf16 {
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
                             int64_t replica_slots);
+int64_t rank_planner_window_size(int64_t world, int64_t home_experts);
 
 // One instance borrows the appended part of one SymmBuffer. Callers serialize
 // it with that buffer's existing stream/lock and invoke collectives in the

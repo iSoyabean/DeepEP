@@ -1,10 +1,10 @@
 #pragma once
 #include "mega_moe_balance_layout.hpp"
 namespace MegaMoeBalance {
-// EP8 histogram and its own arrival/counter lines. The pure-vector planner
+// Per-rank histogram and its own arrival/counter lines. The pure-vector planner
 // must not advance the epochs of the mixed-core weight/gradient kernels.
 constexpr uint32_t kRankBlocks = 32;
-// Per-lane device cycle stamps for opt-in Timer builds. Keep status as the final eight words.
+// Per-lane device cycle stamps for opt-in Timer builds. Status follows the Timer data.
 #define DEEPEP_RANK_MARKS(X) \
     X(ENTRY) \
     X(HIST_BEGIN) \
@@ -45,17 +45,39 @@ enum RankMark {
 };
 constexpr int kRankTimerInts = 2 * kRankBlocks * kRankMarkCount;
 
-constexpr uint32_t kRankCountOffset = 512 + kRankBlocks * 64;
-constexpr uint32_t kAdmissionOffset = kRankCountOffset + kMaxWorld * kMaxHomeExperts * 4;
-constexpr uint32_t kRankWindowBytes = kAdmissionOffset + 64;
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr int RankExpertStride(int world, int home)
+{
+    return (world * home + 7) / 8 * 8;
+}
+
+struct RankWindow {
+    uint32_t counters, counts, admission, bytes;
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+    __host_aicore__
+#endif
+    constexpr RankWindow(uint32_t world, uint32_t home)
+        : counters(world * 64),
+          counts(counters + kRankBlocks * 64),
+          admission(Align(counts + RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home) *
+                                    sizeof(int32_t), 64)),
+          bytes(admission + 64) {}
+};
+
+constexpr uint32_t kRankWindowBytes = RankWindow(kMoonEpWorld, kMaxHomeExperts).bytes;
+
 struct RankWorkspace {
     int sources, prefix, balance, transfers, alloc, boundaries, slots, coreCounts, status, size;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
-    constexpr explicit RankWorkspace(int e)
-        : sources(0), prefix(8*e), balance(prefix+e), transfers(balance+8),
-          alloc(transfers+64), boundaries(alloc+8*e), slots(boundaries+8*e),
-          coreCounts(slots+8*e), status(coreCounts+56*(e+8)), size(status+8) {}
+    constexpr RankWorkspace(int experts, int world)
+        : sources(0), prefix(world * experts), balance(prefix + experts),
+          transfers(Align(balance + world, 8)), alloc(Align(transfers + world * world, 8)),
+          boundaries(alloc + world * experts), slots(boundaries + world * experts),
+          coreCounts(slots + world * experts), status(coreCounts + 56 * (experts + 8)),
+          size(status + world) {}
 };
 } // namespace MegaMoeBalance

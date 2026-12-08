@@ -211,16 +211,16 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCu
 
 // Each destination takes its share from the outstanding source rows. Integer
 // floors plus largest remainders preserve both margins, including sparse loads.
+template<int MaxRanks>
 __simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundaries(
     __gm__ int32_t* sources, __gm__ int32_t* allocation, __gm__ int32_t* boundaries,
-    int32_t experts, int32_t first, int32_t count, int32_t rank) {
-    constexpr int ranks = 8;
+    int32_t experts, int32_t first, int32_t count, int32_t rank, int32_t ranks) {
     for (int local = static_cast<int>(threadIdx.x); local < count; local += 32) {
         const int e = first + local;
         int active = 0;
         for (int d = 0; d < ranks; ++d) active += allocation[d * experts + e] > 0;
         if (active <= 1) continue;
-        int remaining[ranks], total = 0, boundary = 0;
+        int remaining[MaxRanks], total = 0, boundary = 0;
         for (int s = 0; s < ranks; ++s) {
             remaining[s] = sources[s * experts + e];
             total += remaining[s];
@@ -231,23 +231,24 @@ __simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundaries(
             if (demand > 0 && demand == total) {
                 boundary += remaining[rank];
             } else if (demand > 0) {
-                int residues[ranks], take[ranks], extra = demand;
+                int residues[MaxRanks], extra = demand;
                 for (int s = 0; s < ranks; ++s) {
                     const int64_t product = static_cast<int64_t>(remaining[s]) * demand;
-                    take[s] = static_cast<int>(product / total);
-                    residues[s] = static_cast<int>(product - static_cast<int64_t>(take[s]) * total);
-                    extra -= take[s];
+                    const int take = static_cast<int>(product / total);
+                    residues[s] = static_cast<int>(product - static_cast<int64_t>(take) * total);
+                    remaining[s] -= take;
+                    extra -= take;
+                    if (s == rank) boundary += take;
                 }
                 while (extra > 0) {
                     int best = 0;
                     for (int s = 1; s < ranks; ++s)
                         if (residues[s] > residues[best]) best = s;
-                    ++take[best];
+                    --remaining[best];
+                    if (best == rank) ++boundary;
                     residues[best] = -1;
                     --extra;
                 }
-                boundary += take[rank];
-                for (int s = 0; s < ranks; ++s) remaining[s] -= take[s];
             }
             total -= demand;
             boundaries[e * ranks + d] = boundary;
@@ -717,15 +718,20 @@ __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* id
     int mask = 0;
     for (int row = core * 64 + threadIdx.x; row < rows; row += cores * 64) {
         uint32_t seen[8] = {};
+        int32_t seenIds[32];
         for (int slot = 0; slot < topk; ++slot) {
             const int i = row * topk + slot, id = ids[i];
             if (static_cast<uint32_t>(id) >= static_cast<uint32_t>(experts)) {
                 mask |= 1;
-            } else {
+            } else if (experts <= 256) {
                 const uint32_t bit = 1U << (id & 31);
                 if (seen[id >> 5] & bit) mask |= 2;
                 seen[id >> 5] |= bit;
+            } else {
+                for (int i = 0; i < slot; ++i)
+                    if (seenIds[i] == id) mask |= 2;
             }
+            if (experts > 256) seenIds[slot] = id;
             const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
                                          reinterpret_cast<__gm__ uint16_t*>(weights)[i];
             if ((bits & 0x7f80U) == 0x7f80U) mask |= 4;
@@ -741,17 +747,17 @@ __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* id
 // Standalone control has one AIV. The planner still shares the resulting
 // verdict with every lane before it starts routing.
 template <bool Standalone = false>
-__aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, int rank,
+__aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, int rank, int world, int home,
                                         uint64_t signature, GM_ADDR routeFlags, int32_t localError)
 {
     using namespace MegaMoeBalance;
-    constexpr int world = 8;
+    const RankWindow window(world, home);
     constexpr uint32_t packetWords = 4;  // signature lo/hi, error flags, publication epoch
     constexpr uint32_t nextEpochWord = 2 * packetWords;
     constexpr uint32_t failureWord = nextEpochWord + 1;
-    static_assert(kAdmissionOffset + (failureWord + 1) * sizeof(uint32_t) <= kRankWindowBytes);
+    static_assert((failureWord + 1) * sizeof(uint32_t) <= 64);
     auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peerContext);
-    auto* local = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[rank] + offset + kAdmissionOffset);
+    auto* local = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[rank] + offset + window.admission);
     auto* failureAddress = reinterpret_cast<__gm__ int32_t*>(local + failureWord);
     int32_t failure = 0;
     const int lane = get_block_idx() * get_subblockdim() + get_subblockid();
@@ -769,7 +775,7 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
 
         uint32_t lo = 0, hi = 0;
         for (int peer = 0; peer < world; ++peer) {
-            auto* packet = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[peer] + offset + kAdmissionOffset) +
+            auto* packet = reinterpret_cast<__gm__ uint32_t*>(ctx->epHcclBuffer[peer] + offset + window.admission) +
                            slot;
             while (ReadGmByPassDCache(packet + 3) != epoch) {}
             DataSyncBarrier<MemDsbT::ALL>();
@@ -801,26 +807,26 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
 #endif
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_rank_control(
-    GM_ADDR peers, GM_ADDR result, int rank, uint64_t offset, uint64_t signature, int error)
+    GM_ADDR peers, GM_ADDR result, int rank, int world, int home, uint64_t offset, uint64_t signature, int error)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
-    const auto failure = RankAdmission<true>(peers, offset, rank, signature, nullptr, error);
+    const auto failure = RankAdmission<true>(peers, offset, rank, world, home, signature, nullptr, error);
     auto* status = reinterpret_cast<__gm__ int32_t*>(result);
     WriteGmByPassDCache(status, failure);
-    for (uint32_t i = 1; i < MegaMoeBalance::kMaxWorld; ++i) WriteGmByPassDCache(status + i, int32_t{0});
+    for (int i = 1; i < world; ++i) WriteGmByPassDCache(status + i, int32_t{0});
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void moonep_control_do(void* stream, uint8_t* peers, uint8_t* result, int rank, uint64_t offset,
-    uint64_t signature, int error)
+extern "C" __attribute__((visibility("default"))) void moonep_control_do(void* stream, uint8_t* peers, uint8_t* result,
+    int rank, int world, int home, uint64_t offset, uint64_t signature, int error)
 {
-    mega_moe_rank_control<<<1, 216 * 1024, stream>>>(peers, result, rank, offset, signature, error);
+    mega_moe_rank_control<<<1, 216 * 1024, stream>>>(peers, result, rank, world, home, offset, signature, error);
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
-    int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
+    int32_t rank, int32_t world, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
     bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -833,26 +839,28 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
     };
 #define RANK_STAMP(name) stamp(MegaMoeBalance::name)
-#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num, \
+#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, window.counters, rank, R, core_idx, core_num, \
         [&](int i) __aicore__ { stamp(MegaMoeBalance::first + i); })
 #else
 #define RANK_STAMP(name) ((void)0)
-#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, 512, rank, R, core_idx, core_num)
+#define RANK_BARRIER(first) MegaMoeBalance::CrossRankBarrier(regions, window.counters, rank, R, core_idx, core_num)
 #endif
     RANK_STAMP(ENTRY);
     InitSocState();
-    constexpr int32_t R = 8;
-    const int32_t B = epn, E = R * epn;
+    const int32_t R = world;
+    const int32_t B = epn, logicalExperts = R * B;
+    const int32_t E = MegaMoeBalance::RankExpertStride(R, B);
+    const MegaMoeBalance::RankWindow window(R, B);
     const int32_t NvS = N;
     const int32_t core_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     const int32_t core_num = get_block_num() * get_subblockdim();
     auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peer_context);
-    GM_ADDR regions[R];
+    GM_ADDR regions[MegaMoeBalance::kMaxWorld];
     for (int d = 0; d < R; ++d)
         regions[d] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[d]) + symmetric_offset;
-    const int32_t tpe_off = MegaMoeBalance::kRankCountOffset / sizeof(int32_t);
+    const int32_t tpe_off = window.counts / sizeof(int32_t);
     const int32_t owner_reduce_tile_elems = epn;
-    const MegaMoeBalance::RankWorkspace ws(E);
+    const MegaMoeBalance::RankWorkspace ws(E, R);
     auto base = reinterpret_cast<__gm__ int32_t*>(work);
     if (admit) {
         Catlass::Arch::Resource<PlanningAscend950> validationResource;
@@ -860,7 +868,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         Duplicate(flags, int32_t(0), 8);
         PipeBarrier<PIPE_V>();
         asc_vf_call<CheckRoutesSimt>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
-            (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, core_num);
+            (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, logicalExperts, fp32, core_idx, core_num);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         int mask = int(flags.GetValue(0) != 0) | (int(flags.GetValue(1) != 0) << 1) |
@@ -872,10 +880,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             for (int i = 1; i < core_num; ++i) mask |= ReadGmByPassDCache(base + i);
             WriteGmByPassDCache(base, mask);
         }
-        const int failure = RankAdmission(peer_context, symmetric_offset, rank, signature,
+        const int failure = RankAdmission(peer_context, symmetric_offset, rank, R, B, signature,
                                           reinterpret_cast<GM_ADDR>(base), 0);
         if (failure) {
-            if (core_idx < R) WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + core_idx, failure);
+            for (int d = core_idx; d < R; d += core_num)
+                WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, failure);
             return;
         }
     }
@@ -1264,7 +1273,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::LocalTensor<int32_t> quota_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(static_cast<uint32_t>(s_alloc_bytes));
 
-        for (int32_t owner = core_idx; owner < R; owner += core_num) {
+        // A non-aligned owner segment shares a destination cache line with
+        // its neighbor. Serialize those writes when home is not a full block.
+        const int32_t ownerCores = epn % (32 / kInt32Bytes) == 0 ? core_num : 1;
+        for (int32_t owner = core_idx; core_idx < ownerCores && owner < R; owner += ownerCores) {
             const int32_t expert_base = owner * epn;
             const int32_t owner_row_offset = owner * s_alloc_row_elems;
 
@@ -1396,11 +1408,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     AscendC::LocalTensor<int32_t> scratch_experts_ub =
         resource.ubBuf.template GetBufferByByte<int32_t>(
             static_cast<uint32_t>(prefetch_layout.scratch_experts_offset));
-    const int32_t prefetch_thread_count = SelectPrefetchSimtThreadCount(E);
+    const int32_t prefetch_thread_count = SelectPrefetchSimtThreadCount(logicalExperts);
     for (int32_t d = core_idx; d < R; d += core_num) {
         AscendC::DataCopyExtParams copy_params(
             1,
-            static_cast<uint32_t>(E * kInt32Bytes),
+            static_cast<uint32_t>(logicalExperts * kInt32Bytes),
             0,
             0,
             0);
@@ -1421,7 +1433,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             (__ubuf__ int32_t*)selected_experts_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)scratch_counts_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)scratch_experts_ub.GetPhyAddr(),
-            E,
+            logicalExperts,
             B,
             local_expert_begin,
             local_expert_end,
@@ -1436,27 +1448,30 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             WriteGmByPassDCache(mapping + d * (2 * epn) + epn + j, copy);
             if (copy >= 0) status = 1;
         }
-        for (int e = 0; e < E; ++e) {
+        int64_t received = 0;
+        for (int e = 0; e < logicalExperts; ++e) {
             int slot = e / epn == d ? e % epn : -1;
             for (int j = 0; j < epn; ++j)
                 if (selected_experts_ub.GetValue(j) == e) slot = epn + j;
-            if (slot < 0 && ReadGmByPassDCache(base + ws.alloc + d * E + e) > 0) status = -1;
+            const auto count = ReadGmByPassDCache(base + ws.alloc + d * E + e);
+            received += count;
+            if (slot < 0 && count > 0) status = -1;
             WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
         }
-        if (fixed_owner) {
-            int64_t received = 0;
-            for (int e = d * epn; e < (d + 1) * epn; ++e)
-                received += ReadGmByPassDCache(base + ws.alloc + d * E + e);
-            if (received > capacity) status = -2;
-        }
+        if (received > capacity) status = -2;
         WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     CleanInvalidDataCache();
     RANK_STAMP(REPLICA_MAP);
-    if (proportional && core_idx < R) {
-        asc_vf_call<BuildSourceQuotaBoundaries>(dim3(32), tpe_all, base + ws.alloc,
-            alloc_cumsum, E, core_idx * epn, epn, rank);
+    for (int owner = core_idx; proportional && owner < R; owner += core_num) {
+        if (R <= MegaMoeBalance::kMoonEpWorld) {
+            asc_vf_call<BuildSourceQuotaBoundaries<MegaMoeBalance::kMoonEpWorld>>(
+                dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, owner * epn, epn, rank, R);
+        } else {
+            asc_vf_call<BuildSourceQuotaBoundaries<MegaMoeBalance::kMaxWorld>>(
+                dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, owner * epn, epn, rank, R);
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     }
@@ -2076,7 +2091,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
-    uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
+    uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity,
+    uint64_t offset, bool capture, bool proportional,
     bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner) {
-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner);
+    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, world, n, home,
+        capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner);
 }

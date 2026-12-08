@@ -16,7 +16,6 @@
 #include "common/mega_moe_constants.hpp"
 #include <type_traits>
 #if defined(__NPU_DEVICE__)
-#include "common/w8a8_admission.hpp"
 #include "mega_moe_wave_a8w8.hpp"
 #include "mega_moe_wave_a8w4.hpp"
 #include "stage/mega_moe_shared_bf16.hpp"
@@ -72,7 +71,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     uint8_t* staging)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
-    static_assert(sizeof(MegaMoeTilingData) == 280, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     // 按本次实际 BS 编译期特化；不改变 wave 预算、Dispatch/Combine 或共享专家策略。
     if (is_a8w4 && shared_weight_fp8 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(

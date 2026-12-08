@@ -81,7 +81,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     constexpr uint32_t kFloatBytes = sizeof(float);
     const bool compressed = a.saveMode == kSaveMxFp8;
     const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
-    const bool cachedProductsFit = compressed && f % 256U == 0 &&
+    const bool cachedProductsFit = a.balanceMap && compressed && f % 256U == 0 &&
                                    fullBatchBytes > kGateOffset - kProductsOffset &&
                                    fullBatchBytes <= kCachedReductionOffset - kProductsOffset;
     const uint32_t reductionScratchOffset = cachedProductsFit ? kCachedReductionOffset : kGateOffset;
@@ -91,7 +91,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
     // Whole-row ReduceSum uses each input bank as scratch. The grouped
     // reduction instead needs its original scratch layout at 96 KiB.
-    const bool pipeline = cachedProductsFit && plan.width == f && a.balanceMap && a.admission && UsesReplicaSchedule();
+    const bool pipeline = cachedProductsFit && plan.width == f && a.admission && UsesReplicaSchedule();
     const uint32_t sendShift = pipeline ? kPipelineSendShift : 0;
     LocalTensor<float> alternate{TPosition::VECCALC, kCachedReductionOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, 134144 + sendShift, kMaxBatchRows};

@@ -35,6 +35,8 @@ class DeviceRankPlan:
         self.physical_ids = physical_ids
         self.mapping = mapping
         self._work = work
+        self._world = mapping.shape[0]
+        self._stride = (self._world * home + 7) // 8 * 8
         self._quota_fn = _proportional_source_quota if proportional else _source_quota
         self._home = home
         self._capacity = capacity
@@ -44,24 +46,35 @@ class DeviceRankPlan:
             self.check_status()
 
     def check_status(self):
-        status = self._work[-8:].cpu().tolist()
+        status = self.admission.cpu().tolist()
         check_admission(min(status))
         if -2 in status:
-            raise ValueError("Fixed owner execution exceeds max_recv_tokens")
+            raise ValueError(
+                "Fixed owner execution exceeds max_recv_tokens" if self._fixed_owner
+                else "FlexBal placement exceeds max_recv_tokens"
+            )
         if min(status) < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
         # Fixed-owner ablations exercise the same physical-slot executor as online placement.
         self.is_identity = not any(status) and not self._fixed_owner
         self.uses_physical |= not self.is_identity
 
+    @property
+    def admission(self):
+        return self._work[-self._world:]
+
+    def source_counts(self):
+        return self._work[:self._world * self._stride].reshape(self._world, self._stride)[:, :self._world * self._home]
+
     @cached_property
     def snapshot(self):
         """Materialize host diagnostics only for an explicit reader."""
-        e = 8 * self._home
-        # RankWorkspace contains sources[8,E], prefix[E], balance[8], transfers[8,8], alloc[8,E].
-        sources = self._work[:8 * e].reshape(8, e).cpu().numpy()
-        begin = 9 * e + 72
-        alloc = self._work[begin:begin + 8 * e].reshape(8, e).cpu().numpy()
+        world, stride = self._world, self._stride
+        # RankWorkspace aligns transfers and allocation to a 32-byte DMA block.
+        transfers = ((world + 1) * stride + world + 7) // 8 * 8
+        begin = (transfers + world * world + 7) // 8 * 8
+        sources = self.source_counts().cpu().numpy()
+        alloc = self._work[begin:begin + world * stride].reshape(world, stride)[:, :world * self._home].cpu().numpy()
         copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
         return plan_from_quota(sources, copies, self._quota_fn(sources, alloc.T),
                                home_experts=self._home, max_recv_tokens=self._capacity)

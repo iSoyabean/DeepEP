@@ -25,6 +25,8 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
     const uint32_t colBytes = col * sizeof(bfloat16_t);
     const uint32_t sendBytes = columns * sizeof(bfloat16_t);
+    const uint32_t traceColumn = a.balanceMap ? col : UINT32_MAX;
+    const uint32_t traceWidth = a.balanceMap ? columns : 0;
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
     const uint32_t mapChunkCap = (4096U / (a.mapStride * 4U)) > 0U ? (4096U / (a.mapStride * 4U)) : 1U;
@@ -57,7 +59,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 RetireDxPut();
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
-                                                     span, col, 256, 256, 0, columns, 0x4230, target);
+                                                     span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result + colBytes), src + uint64_t(gFirst) * rowBytes,
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
@@ -67,15 +69,15 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 pendingDxExpert_ = expert;
                 pendingDxRow_ = row + gFirst;
                 pendingDxRows_ = span;
-                pendingDxColumn_ = col;
-                pendingDxColumns_ = columns;
+                pendingDxColumn_ = traceColumn;
+                pendingDxColumns_ = traceWidth;
 #endif
             } else
 #endif
             {
                 const auto dst = Peer(target, peer.result + colBytes);
                 MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
-                                                    span, col, 256, 256, 0, columns,
+                                                    span, traceColumn, 256, 256, 0, traceWidth,
                                                     target == a.rank ? 0x4232 : 0x4233, target);
                 const uint32_t slotBytes = largeBatchPp ? (64U * 1024U) : (32U * 1024U);
                 if (columns == a.hidden && rowBytes <= slotBytes && rowBytes % 32U == 0U) {

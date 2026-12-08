@@ -23,8 +23,8 @@ struct SharedBF16Launch {
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
                      const StreamAllocations& inputs, bool backward, bool recompute = false, int64_t blocks = 0,
-                     bool allowBackwardTokenQuant = false, bool allowRoutedQuantizedDy = false,
-                     bool fp32_weight_grad = false)
+                     bool fp32_weight_grad = false, bool allowBackwardTokenQuant = false,
+                     bool allowRoutedQuantizedDy = false)
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;

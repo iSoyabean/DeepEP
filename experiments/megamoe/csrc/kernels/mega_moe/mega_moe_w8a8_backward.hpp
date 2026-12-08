@@ -104,7 +104,10 @@ private:
             cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad);
             return;
         }
-        cubeGemm->Run(params, job);
+        if (a.fp32WeightGrad)
+            cubeGemm->RunWeight(params, false, true, job);
+        else
+            cubeGemm->Run(params, job);
         if (e < a.experts / 2 && !gradientTiles_.SharedHome(e)) return;
         Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
         const auto coord = scheduler.GetBlockCoord(job);

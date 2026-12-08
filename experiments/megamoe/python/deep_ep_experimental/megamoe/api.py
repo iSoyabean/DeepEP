@@ -222,12 +222,12 @@ class SymmBuffer:
                 raise ValueError("flexbal_proportional requires FlexBal")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
-            if flexbal and (not w8a8_training or size != 8 or num_experts // size > 32
+            if flexbal and (not w8a8_training or num_experts // size > 32
                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
-                raise ValueError("W8A8 FlexBal requires EP8, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+                raise ValueError("FlexBal requires W8A8 training, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
             if fuse_shared_and_redispatch:
-                if not w8a8_training or num_shared_experts != 1:
-                    raise ValueError("Fused shared and redispatch requires one W8A8 training shared expert")
+                if not flexbal or num_shared_experts != 1:
+                    raise ValueError("FlexBal fused shared and redispatch requires one W8A8 training shared expert")
                 save_dispatched_x = False
             if shared_weight_quant not in ("1d", "2d") or (
                 shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
@@ -309,16 +309,13 @@ class SymmBuffer:
             save_shared_gate_up,
             dispatch_bf16,
             shared_precision,
-            shared_weight_quant,
-            flexbal,
-            flexbal_proportional,
-            flexbal_fixed_owner,
-            flexbal_owner_push,
-            fuse_shared_and_redispatch,
             udma_stages,
             route_weight_before_quant,
             variable_token_counts,
         )
+        if flexbal:
+            config += (shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
+                       flexbal_owner_push, fuse_shared_and_redispatch)
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -344,11 +341,11 @@ class SymmBuffer:
             backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
             capacity = forward_bytes + backward_bytes
             if flexbal:
-                if getattr(ext, "w8a8_balance_protocol", None) != 3:
+                if getattr(ext, "w8a8_balance_protocol", None) != 4:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
                 capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
-                            + ext.rank_planner_window_bytes)
+                            + ext.rank_planner_window_size(size, home))
                 capacity = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
         else:
             if not getattr(ext, "quantized_enabled", True):
@@ -375,36 +372,35 @@ class SymmBuffer:
         self.ranks_per_node = ranks_per_node
         self.save_shared_gate_up = save_shared_gate_up
         self.shared_precision = "bf16" if bf16 else shared_precision
-        self._shared_weight_quant = shared_weight_quant
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
         self.shared_forward = None
         self.flexbal = flexbal
-        self.flexbal_proportional = flexbal_proportional
-        self.flexbal_fixed_owner = flexbal_fixed_owner
-        self.flexbal_owner_push = flexbal_owner_push
-        self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
-        self.dispatch_rebuilder_factory = None
-        self._balance = self.last_plan = None
-        self._mx_replica_scratch = None
-        self._w8a8_standalone = (
-            w8a8_training and flexbal and size == 8 and ranks_per_node in (0, 8)
-            and num_experts == 64 and num_topk == 8
-            and num_max_tokens_per_rank == 4096 and hidden == 7168 and intermediate_hidden == 2560
-        )
-        self._p1_udma_replica_pipeline = (
-            self._w8a8_standalone and udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
-            and num_shared_experts == 1 and shared_precision == "mxfp8"
-            and save_shared_gate_up and gmm1_save_type == "mxfp8" and not variable_token_counts
-            and not save_dispatched_x and not dispatch_bf16
-        )
-        self._mx_shared_weight_planes = {}
-        self._mx_publication = (0, (), ())
-        self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
-        self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
-        self._sequence = self._gradient_epoch = 0
-        self._balance_offset = balance_offset - forward_bytes if flexbal else 0
-        self._w8a8_backward_bytes = backward_bytes if w8a8_training else 0
+        if flexbal:
+            self._shared_weight_quant = shared_weight_quant
+            self.flexbal_proportional = flexbal_proportional
+            self.flexbal_fixed_owner = flexbal_fixed_owner
+            self.flexbal_owner_push = flexbal_owner_push
+            self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+            self.dispatch_rebuilder_factory = None
+            self._balance = self.last_plan = None
+            self._mx_replica_scratch = None
+            self._w8a8_standalone = True
+            self._p1_udma_replica_pipeline = (
+                size == 8 and ranks_per_node in (0, 8)
+                and num_experts == 64 and num_topk == 8 and num_max_tokens_per_rank == 4096
+                and hidden == 7168 and intermediate_hidden == 2560
+                and udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
+                and num_shared_experts == 1 and shared_precision == "mxfp8"
+                and save_shared_gate_up and gmm1_save_type == "mxfp8"
+                and not save_dispatched_x and not dispatch_bf16
+            )
+            self._mx_shared_weight_planes = {}
+            self._mx_publication = (0, (), ())
+            self._planner_stream = torch.npu.Stream(device=self._device)
+            self._weight_stream = torch.npu.Stream(device=self._device)
+            self._sequence = self._gradient_epoch = 0
+            self._balance_offset = balance_offset - forward_bytes
         self.dispatch_bf16 = dispatch_bf16
         self._udma_stages = udma_stages
         self._backward_dispatch_qp_weights = qp_weights
@@ -539,8 +535,10 @@ class SymmBuffer:
         shared_experts = self.num_shared_experts
         if self.shared_forward is not None:
             shared_experts = 0
-        experts = experts or self.num_experts // self.group.size()
-        key = (bs, self.max_recv_tokens, shared_experts, experts)
+        experts = experts if self.flexbal and experts is not None else self.num_experts // self.group.size()
+        key = (bs, self.max_recv_tokens, shared_experts)
+        if self.flexbal:
+            key += (experts,)
         if self._plan_key == key:
             return
         # 只保留当前 BS 的计划，不让不同 BS 的最坏容量 workspace 累积占满 HBM。
@@ -580,7 +578,7 @@ class SymmBuffer:
                     topology["dispatch_qp_weights"] = self._backward_dispatch_qp_weights
                 plan = ext.W8A8BackwardPlan(
                     address + self._w8a8_forward_bytes,
-                    runtime.native.capacity - self._w8a8_forward_bytes if self.flexbal else self._w8a8_backward_bytes,
+                    runtime.native.capacity - self._w8a8_forward_bytes,
                     self.num_max_tokens_per_rank,
                     self.hidden,
                     self.intermediate_hidden,
@@ -759,12 +757,13 @@ class SymmBuffer:
     def destroy(self):
         with self._lock:
             self._runtime.close()
-            if getattr(self, "_balance", None) is not None:
-                self._balance.close()
-                self._balance = self.last_plan = None
-            self._mx_replica_scratch = None
-            self._mx_shared_weight_planes.clear()
-            self._mx_publication = (0, (), ())
+            if self.flexbal:
+                if self._balance is not None:
+                    self._balance.close()
+                    self._balance = self.last_plan = None
+                self._mx_replica_scratch = None
+                self._mx_shared_weight_planes.clear()
+                self._mx_publication = (0, (), ())
             self._plan = self._plan_bs = self._plan_key = None
             self._w8a8_backward_plan = None
             self._graph_plans.clear()
@@ -1109,7 +1108,10 @@ def _run(
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     if sym_buffer._w8a8_training:
-        from ._w8a8 import run
+        if sym_buffer.flexbal:
+            from ._w8a8_flexbal import run
+        else:
+            from ._w8a8 import run
 
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
@@ -1321,8 +1323,8 @@ def fp8_fp4_mega_moe(
     weights. Unprepared BF16 weights use 32x32 block quantization before
     kernel launch. Pass prepared_weights to reuse prequantized routed weights
     and bind BF16 or FP32 master weights.
-    Native dW defaults to FP32. FlexBal uses BF16 for the owner tile exchange.
-    Select BF16 with weight_grad_dtype or supply BF16 output buffers.
+    Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
+    BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
     The backward overwrites these buffers and omits their autograd gradient
     returns. The caller must order subsequent reads and reuse across streams.
@@ -1344,7 +1346,10 @@ def fp8_fp4_mega_moe(
     if x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     if sym_buffer._w8a8_training:
-        from ._w8a8 import run
+        if sym_buffer.flexbal:
+            from ._w8a8_flexbal import run
+        else:
+            from ._w8a8 import run
 
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")

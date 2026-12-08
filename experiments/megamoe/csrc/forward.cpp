@@ -243,7 +243,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 }
 
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements)
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements,
+                                bool flexbal)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
@@ -277,12 +278,11 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 #endif
     const int64_t capacity = AlignUp(std::max(diagnosticBound, int64_t{64}), int64_t{64});
     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity exceeds supported bound");
-    const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity)};
+    const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity),
+                        flexbal ? DYNAMIC_TYPE_COUNT : kUpstreamDynamicTypes};
     const int64_t elements = layout.Elements(!backward || !recompute);
-    // Keep the P1 capacity for the original 40-family layout as instrumentation
-    // adds families. Timer allocation is excluded from the performance pass.
-    constexpr int64_t timerBudget = 272LL * 1024 * 1024 * DYNAMIC_TYPE_COUNT / 40;
-    TORCH_CHECK(elements * 8 <= timerBudget, "W8A8 Timer exceeds its per-phase budget");
+    const int64_t budgetMiB = flexbal ? 272LL * DYNAMIC_TYPE_COUNT / 40 : 256;
+    TORCH_CHECK(elements * 8 <= budgetMiB * 1024 * 1024, "W8A8 Timer exceeds its per-phase budget");
     auto timer = torch::zeros({elements}, like.options().dtype(torch::kInt64));
     const std::vector<int64_t> header{kMagic,
                                       backward ? (recompute ? kVersion : kBackwardWaveVersion) : kForwardWaveVersion,
@@ -290,7 +290,7 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
                                       capacity,
                                       backward,
                                       FIXED_TIMING_COUNT,
-                                      DYNAMIC_TYPE_COUNT,
+                                      layout.dynamicTypes,
                                       kMetadataWords,
                                       rows,
                                       like.size(0),
@@ -310,7 +310,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
                                       c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
-                                      c10::optional<torch::Tensor> admission, bool shared_gate_up_prepared)
+                                      c10::optional<torch::Tensor> admission)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -339,7 +339,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     auto options = x.options();
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
-        torch::empty({e + 1}, options.dtype(torch::kInt32)),
+        replica ? torch::empty({e + 1}, options.dtype(torch::kInt32)) : torch::Tensor{},
         save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8))
                           : torch::Tensor{},
         save_dispatched_x && !dispatch_bf16 ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
@@ -349,7 +349,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                      : torch::Tensor{},
         torch::Tensor{}};
     auto tiling = tiling_;
-    tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
+    if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
     tiling.udmaStages = udma_stages;
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
@@ -385,18 +385,16 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         }
     }
     if (admission) {
-        check(*admission, {8}, torch::kInt32, "rank admission");
+        check(*admission, {tiling.epWorldSize}, torch::kInt32, "rank admission");
         inputs.RecordIfForeign(*admission);
         tiling.rankAdmission = reinterpret_cast<uint64_t>(admission->data_ptr());
     }
-    TORCH_CHECK(!shared_gate_up_prepared || (shared.size() == 10 && !tiling.bf16Dispatch),
-                "Prepared Gate/Up requires MXFP8 input, weights and routed dispatch");
-    tiling.sharedGateUpPrepared = shared_gate_up_prepared;
     if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
         const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
         saved.timer =
-            AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements);
+            AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements,
+                              replica.has_value());
     }
     const bool flexbal = replica.has_value();
     // FlexBal's MTE wave overlaps column-ready returns with the next wave.
