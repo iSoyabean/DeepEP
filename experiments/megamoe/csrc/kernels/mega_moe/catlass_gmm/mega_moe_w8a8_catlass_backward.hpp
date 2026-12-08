@@ -85,7 +85,7 @@ class FullKGemm {
     Catlass::Gemm::Block::MegaMoeResource scratch_;
     using ActiveMmad = Catlass::Gemm::Block::MegaMoeBlockMmadMx<TunedMxPolicy, L1, L0, Data, Data, Output, void, Copy,
         Catlass::Gemm::Tile::TileMmadTla<Arch, Data, typename Copy::LayoutTagL1A>, true, 2,
-        bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH)>;
+        bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH), false>;
     ActiveMmad mm;
 #else
     Mmad mm;

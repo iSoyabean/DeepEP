@@ -168,8 +168,17 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
             const uint32_t weightOffsetInUb = config.quantTokenAlignBytes + config.quantScaleAlignBytes;
             const uint32_t scales = hiddenDim / 32U;
             GlobalTensor<bfloat16_t> probsGm;
+            const bool coalescedProbs =
+                TopkWeightsPrefetch && (common.topK == 8U) && (tokenRange.count * common.topK <= 512U);
             if constexpr (TopkWeightsPrefetch) {
                 probsGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.probsGmAddr));
+                if (coalescedProbs) {
+                    auto wAll = scratch.mxTempTensor[512U].template ReinterpretCast<bfloat16_t>();
+                    DataCopyPad(wAll, probsGm[static_cast<uint64_t>(tokenRange.start) * common.topK],
+                                {1U, static_cast<uint32_t>(tokenRange.count * common.topK * sizeof(bfloat16_t)), 0U, 0U, 0U},
+                                {false, 0U, 0U, 0U});
+                    SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID5>();
+                }
             }
             SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
@@ -183,10 +192,12 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
                 DataCopyPad(xIn, srcGlobalTensor[static_cast<uint64_t>(idx) * hiddenDim], xCopyInParams,
                             xCopyInPadParams);
                 if constexpr (TopkWeightsPrefetch) {
-                    auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
-                    DataCopyPad(wBuf, probsGm[static_cast<uint64_t>(tokenRange.start + idx) * common.topK],
-                                {1U, static_cast<uint32_t>(common.topK * sizeof(bfloat16_t)), 0U, 0U, 0U},
-                                {false, 0U, 0U, 0U});
+                    if (!coalescedProbs) {
+                        auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
+                        DataCopyPad(wBuf, probsGm[static_cast<uint64_t>(tokenRange.start + idx) * common.topK],
+                                    {1U, static_cast<uint32_t>(common.topK * sizeof(bfloat16_t)), 0U, 0U, 0U},
+                                    {false, 0U, 0U, 0U});
+                    }
                 }
                 SetFlag<AscendC::HardEvent::MTE2_V>(evIn);
             };
@@ -203,9 +214,23 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
                 WaitFlag<AscendC::HardEvent::MTE2_V>(evIn);
                 WaitFlag<AscendC::HardEvent::MTE3_V>(evOut);
                 if constexpr (TopkWeightsPrefetch) {
-                    auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
                     LocalTensor<float> weightFp32Ub = xOutTensor[weightOffsetInUb].template ReinterpretCast<float>();
-                    Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, common.topK);
+                    if (coalescedProbs) {
+                        if ((index & 1U) == 0U) {
+                            auto wBuf = scratch.mxTempTensor[512U + index * 8U].template ReinterpretCast<bfloat16_t>();
+                            Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, 8U);
+                        } else {
+                            // Align 16-element BF16 pair at 32B boundary, cast to scratch [0..32) float, copy upper 8.
+                            auto wPair = scratch.mxTempTensor[512U + (index - 1U) * 8U].template ReinterpretCast<bfloat16_t>();
+                            auto tmpFp32 = scratch.mxTempTensor[0U].template ReinterpretCast<float>();
+                            Cast(tmpFp32, wPair, AscendC::RoundMode::CAST_NONE, 16U);
+                            PipeBarrier<PIPE_V>();
+                            Adds(weightFp32Ub, tmpFp32[8U], 0.0f, 8U);
+                        }
+                    } else {
+                        auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
+                        Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, common.topK);
+                    }
                     PipeBarrier<PIPE_V>();
                 }
                 __ubuf__ bfloat16_t* srcAddr = (__ubuf__ bfloat16_t*)xInTensor.GetPhyAddr();

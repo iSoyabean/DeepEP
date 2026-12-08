@@ -96,12 +96,18 @@ __aicore__ inline void NotifyGmm2InputReady(const GMMAddrInfo& info, uint32_t sl
 #endif
 
 // 计算一个 Prefetch GMM1 tile 并直接写入 GM。
+struct EmptyMidTileCallback {
+    __aicore__ inline void operator()() const {}
+};
+
 template <typename BlockMmad, bool IsGmm1Interleaved, typename Config, typename TensorB, typename TensorScaleB,
-          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC>
+          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC,
+          typename MidTileCallback = EmptyMidTileCallback>
 __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Config& config, TensorB& gmB,
                                                   TensorScaleB& gmScaleB, TensorBias& gmBias, TensorC& gmC,
                                                   const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
-                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA)
+                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA,
+                                                  MidTileCallback&& onAfterGate = {})
 {
     typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                Get<K_VALUE>(actualShape), 0};
@@ -114,6 +120,7 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
         auto tensorBlockGm =
             gmC.Slice(Te::MakeCoord(mLoc, nLoc), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
+        onAfterGate();
     } else {
         for (uint32_t weightBlock = 0; weightBlock < ACTIVATION_N_HALF; ++weightBlock) {
             uint32_t nOffset = nLoc + weightBlock * config.outputN;
@@ -134,6 +141,9 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
                 blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, nextB, nextSB, singleShape);
             }
 #endif
+            if (weightBlock == 0U) {
+                onAfterGate();
+            }
         }
     }
 }
@@ -187,8 +197,27 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     auto& blockMmad = blockMmadContext->blockMmad;
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    const bool eagerPublish = gmmAddrInfo.eagerPublish;
     uint32_t pendingLoops[4];
     uint32_t pendingCount = 0U;
+    bool hasPendingFix = false;
+    uint32_t pendingLoop = 0U;
+    uint32_t fixSlot = 0U;
+    auto retirePendingFix = [&]() __aicore__ {
+        if (!hasPendingFix) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
+        hasPendingFix = false;
+    };
+    auto flushBatched = [&]() __aicore__ {
+        if (pendingCount == 0U) return;
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
+            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[pi]);
+        }
+        pendingCount = 0U;
+    };
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
@@ -219,12 +248,19 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 #endif
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
+            if (eagerPublish) retirePendingFix();
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
             lastWaveWaited = waveIdx;
         }
-        Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
-                                                                 workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
-                                                                 kLoc, gmBlockA, gmBlockScaleA);
+        if (eagerPublish) {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA, retirePendingFix);
+        } else {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA);
+        }
         const uint32_t nextIdx = loopIdx + config.blockNum;
         bool nextInputReady = false;
         if (nextIdx < tileNum) {
@@ -257,23 +293,24 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             }
 #endif
         }
-        pendingLoops[pendingCount++] = loopIdx;
-        if (pendingCount < 2U && nextInputReady) {
-            continue;
+        if (eagerPublish) {
+            retirePendingFix();
+            fixSlot ^= 1U;
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingLoop = loopIdx;
+            hasPendingFix = true;
+        } else {
+            pendingLoops[pendingCount++] = loopIdx;
+            if (pendingCount < 2U && nextInputReady) {
+                continue;
+            }
+            flushBatched();
         }
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[pi]);
-        }
-        pendingCount = 0U;
     }
-    if (pendingCount > 0U) {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[pi]);
-        }
+    if (eagerPublish) {
+        retirePendingFix();
+    } else {
+        flushBatched();
     }
 }
 
