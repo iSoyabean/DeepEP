@@ -602,7 +602,7 @@ class W8A8Function(torch.autograd.Function):
                         native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                          and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                          and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
-                        routed_dy = (native_tokens and admission_stream is not None and source.shape[0] % 256 == 0
+                        routed_dy = (native_tokens and owner._udma_replica_cache and admission_stream is not None and source.shape[0] % 256 == 0
                                      and source.shape[0] % (2 * owner._balance.aic_workers) == 0
                                      and source.shape[1] % 256 == 0)
                         dy_planes = () if routed_dy else _shared_operand(contiguous_dy)
