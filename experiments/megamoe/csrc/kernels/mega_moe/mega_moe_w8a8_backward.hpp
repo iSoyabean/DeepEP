@@ -100,17 +100,10 @@ private:
 
     __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
     {
-        if (!a.balanceMap) {
-            cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad);
-            return;
-        }
-        if (a.fp32WeightGrad)
-            cubeGemm->RunWeight(params, false, true, job);
-        else
-            cubeGemm->Run(params, job);
-        if (e < a.experts / 2 && !gradientTiles_.SharedHome(e)) return;
-        Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
-        const auto coord = scheduler.GetBlockCoord(job);
+        // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
+        cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad);
+        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
+        const auto coord = WeightBlockCoord(params.problemShape, job);
         const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
         auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
         // A W8A8 FIX tile releases two 128x256 owner reduction tiles.

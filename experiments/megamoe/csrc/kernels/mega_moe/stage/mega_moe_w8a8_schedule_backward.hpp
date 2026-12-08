@@ -1115,7 +1115,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             dw1Expert_ < a.experts / 2 && !gradientTiles_.SharedHome(dw1Expert_)) {
             // Local tiles need only the FIX retirement at the end of the expert.
             // Keep the same tile order while reusing the GEMM views for the range.
-            cubeGemm->Run(params, dw1Job_, UINT32_MAX, 0, scheduler.GetCoreLoops());
+            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
         } else
 #if DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD
         if (!a.balanceMap) {
