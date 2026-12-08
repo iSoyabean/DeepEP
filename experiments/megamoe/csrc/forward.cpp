@@ -1,4 +1,3 @@
-#include "w8a8_tuning_gate.hpp"
 // Copyright (c) 2026, Lu Lu
 // Modified by SimpleBright_Man 2026
 
@@ -409,20 +408,12 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
         inputs.RecordIfForeign(*replica);
     }
-    auto launch = &mega_moe_w8a8_training_forward_do;
-#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    if (tiling.numMaxTokensPerRank == 4096 && tiling.maxOutputSize == (flexbal ? 71168 : 32768) &&
-        local.args.f == 2560 && local.args.gateUp && !local.args.recompute &&
-        UseW8A8Tuning(tiling.epWorldSize, m, h, n / 2, k, e, udma_stages, limit,
-                     bool(local.args.mxW2.data), save_gate_up, !save_dispatched_x,
-                     dispatch_bf16, fp32_topk, flexbal)) launch = &mega_moe_w8a8_training_forward_tuned_do;
-#endif
     deepep::megamoe::bench::AlignLaunch(stream.stream());
-    launch(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1),
-           ptr(w2), ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch),
-           ptr(saved.scales), ptr(saved.routes), ptr(saved.gate_up), ptr(staging),
-           reinterpret_cast<const uint8_t*>(&tiling), ffts_, ptr(saved.timer), &local.args,
-           replica ? ptr(*replica) : nullptr);
+    mega_moe_w8a8_training_forward_do(
+        platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
+        ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
+        ptr(saved.routes), ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
+        ptr(saved.timer), &local.args, replica ? ptr(*replica) : nullptr);
     return saved;
 }
 

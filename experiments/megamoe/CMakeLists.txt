@@ -27,12 +27,18 @@ if(NOT DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE MATCHES "^[01]$")
     message(FATAL_ERROR "DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE must be 0 or 1")
 endif()
 list(APPEND megamoe_definitions DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE=${DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE})
-# Experimental candidates are fingerprinted by build_support.py and remain off by default.
+# W8A8 training policies are fingerprinted by build_support.py.
 foreach(item IN ITEMS INDEPENDENT_SCALE DATA_STAGES SCALE_K_BLOCKS WEIGHT_ORDER FORWARD_ORDER PERSISTENT_WGRAD WEIGHT_PREFETCH)
-    if(item STREQUAL "DATA_STAGES" OR item STREQUAL "SCALE_K_BLOCKS")
-        set(default_value "2")
-    else()
+    if(item STREQUAL "DATA_STAGES")
+        set(default_value "3")
+    elseif(item STREQUAL "SCALE_K_BLOCKS")
+        set(default_value "16")
+    elseif(item STREQUAL "FORWARD_ORDER")
         set(default_value "0")
+    elseif(item STREQUAL "WEIGHT_PREFETCH")
+        set(default_value "${DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE}")
+    else()
+        set(default_value "1")
     endif()
     set(DEEPEP_MEGAMOE_W8A8_${item} "${default_value}" CACHE STRING "W8A8 tuning ${item}")
     if(item STREQUAL "DATA_STAGES")
@@ -124,14 +130,8 @@ if(api_header)
 endif()
 
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
-# Compile the baseline with every experimental switch disabled. A second,
-# namespace-isolated W8A8 image is built only when a policy is requested.
-set(has_w8a8_tuning 0)
-if(DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE OR DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE OR
-   DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER OR DEEPEP_MEGAMOE_W8A8_FORWARD_ORDER OR DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD)
-    set(has_w8a8_tuning 1)
-endif()
-list(APPEND megamoe_definitions DEEPEP_MEGAMOE_W8A8_HAS_TUNED=${has_w8a8_tuning})
+# Only the two W8A8 training entries use these policies. Inference and BF16
+# still compile with their existing matrix and pipeline policies.
 set(baseline_device_flags ${megamoe_device_flags})
 list(FILTER baseline_device_flags EXCLUDE REGEX "^-DDEEPEP_MEGAMOE_W8A8_")
 foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD_ORDER PERSISTENT_WGRAD WEIGHT_PREFETCH)
@@ -139,31 +139,26 @@ foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD
 endforeach()
 list(APPEND baseline_device_flags -DDEEPEP_MEGAMOE_W8A8_DATA_STAGES=2
     -DDEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2)
-set(megamoe_entries mega_moe mega_moe_w8a8_backward mega_moe_balance moonep_rank)
-if(has_w8a8_tuning)
-    list(APPEND megamoe_entries mega_moe_w8a8_forward_tuned mega_moe_w8a8_backward_tuned)
-endif()
+set(megamoe_entries mega_moe mega_moe_w8a8_forward mega_moe_w8a8_backward mega_moe_balance moonep_rank)
 set(megamoe_objects)
 foreach(entry IN LISTS megamoe_entries)
-    if(entry MATCHES "_tuned$")
-        set(entry_flags ${megamoe_device_flags})
-    else()
+    if(entry STREQUAL "mega_moe")
         set(entry_flags ${baseline_device_flags})
+    else()
+        set(entry_flags ${megamoe_device_flags})
     endif()
     set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/${entry}.cpp")
     set(object "${CMAKE_CURRENT_BINARY_DIR}/${entry}.o")
     add_custom_command(OUTPUT "${object}"
         COMMAND "${BISHENG}" ${entry_flags} -c "${entry_source}" -o "${object}"
-        DEPENDS "${entry_source}" ${megamoe_headers}
-            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_w8a8_backward.cpp" VERBATIM)
+        DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
     list(APPEND megamoe_objects "${object}")
 endforeach()
 
 set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
 set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
 add_custom_command(OUTPUT "${optimized_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags}
+    COMMAND "${BISHENG}" ${baseline_device_flags}
         -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")

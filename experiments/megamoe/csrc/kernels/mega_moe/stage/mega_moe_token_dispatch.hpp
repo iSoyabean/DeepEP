@@ -139,9 +139,10 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
                                             const TokenDispatchScratch<ActivationType>& scratch,
                                             int32_t indexOffset, uint32_t count, int32_t peer)
 {
-    const uint32_t qp = GetBlockIdx() / GetTaskRation();
+    const uint32_t owner = GetBlockIdx() / GetTaskRation();
+    const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
     const uint32_t slots = context.bufferConfig.bufferCount;
-    auto* staging = params.workspaceInfo.dispatchStaging + uint64_t(qp) * context.receiveRows * context.wireBytes;
+    auto* staging = params.workspaceInfo.dispatchStaging + uint64_t(owner) * context.receiveRows * context.wireBytes;
     SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     aclshmemx_submit_state_t state{};
     for (uint32_t i = 0; i < count; ++i) {
@@ -178,8 +179,8 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (params.workspaceInfo.dispatchStaging && remoteRankIdx != static_cast<int32_t>(params.workspaceInfo.trainingRank)) {
-        const uint32_t qp = GetBlockIdx() / GetTaskRation();
-        const uint64_t slot = uint64_t(qp) * context.receiveRows + stagingRow;
+        const uint32_t owner = GetBlockIdx() / GetTaskRation();
+        const uint64_t slot = uint64_t(owner) * context.receiveRows + stagingRow;
         auto* packet = params.workspaceInfo.dispatchStaging + slot * context.wireBytes;
         GlobalTensor<ActivationType> local;
         local.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(packet));

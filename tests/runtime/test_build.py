@@ -905,4 +905,8 @@ def test_full_timer_requires_explicit_timer_build(build, value):
 
 def test_weight_prefetch_requires_independent_credits(build):
     with pytest.raises(RuntimeError, match="WEIGHT_PREFETCH requires INDEPENDENT_SCALE"):
-        build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH": "1"})
+        build.build_configuration({
+            "DEEPEP_NPU_ARCH": "Ascend950",
+            "DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE": "0",
+            "DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH": "1",
+        })

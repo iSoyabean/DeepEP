@@ -75,10 +75,6 @@ if [[ $action == build ]]; then
         env DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON \
             DEEPEP_MEGAMOE_TIMER="$timer" DEEPEP_MEGAMOE_TIMER_DETAIL=OFF \
             DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON \
-            DEEPEP_MEGAMOE_W8A8_PIPELINED_UNPERMUTE=0 DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE=0 \
-            DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH=0 DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER=0 \
-            DEEPEP_MEGAMOE_W8A8_FORWARD_ORDER=0 DEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD=0 \
-            DEEPEP_MEGAMOE_W8A8_DATA_STAGES=2 DEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2 \
             PYTHON="$local_work/build/bin/python" \
             bash "$repo/experiments/megamoe/scripts/build.sh" 2>&1 | tee "$log"
         built=$(sed -n 's/^\[BUILD\] Installed: //p' "$log" | tail -n 1)

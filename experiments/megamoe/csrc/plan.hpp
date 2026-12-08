@@ -129,7 +129,8 @@ public:
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
         c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad,
-        c10::optional<torch::Tensor> admission, bool route_weights_from_maps);
+        c10::optional<torch::Tensor> admission, bool route_weights_from_maps, bool fp32_weight_grad,
+        const std::vector<torch::Tensor>& weight_grad_out);
 
     void finish_admission(bool accepted);
 

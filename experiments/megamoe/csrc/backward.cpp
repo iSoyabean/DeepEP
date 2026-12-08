@@ -1,4 +1,3 @@
-#include "w8a8_tuning_gate.hpp"
 // Copyright (c) 2026, Lu Lu
 // Modified by guofanfeng 2026
 
@@ -15,6 +14,8 @@
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
 
+#include <ATen/MemoryOverlap.h>
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -253,7 +254,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
     const std::vector<torch::Tensor>& home_weights, bool transpose_weight_grad, c10::optional<torch::Tensor> admission,
-    bool route_weights_from_maps)
+    bool route_weights_from_maps, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -354,8 +355,21 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
     auto dx = torch::empty_like(dy);
     auto dp = torch::empty({n, k}, dy.options().dtype(p_type));
+    const auto dw_dtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
+    const std::array<int64_t, 3> dw1_shape{home, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h};
+    const std::array<int64_t, 3> dw2_shape{home, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f};
+    TORCH_CHECK(weight_grad_out.empty() || weight_grad_out.size() == 2,
+                "W8A8 weight_grad_out must contain both routed gradients");
+    const bool has_grad_out = !weight_grad_out.empty();
+    auto dw1 = has_grad_out ? weight_grad_out[0] : torch::empty(dw1_shape, dy.options().dtype(dw_dtype));
+    auto dw2 = has_grad_out ? weight_grad_out[1] : torch::empty(dw2_shape, dy.options().dtype(dw_dtype));
+    if (has_grad_out) {
+        check(dw1, dw1_shape, dw_dtype, "routed dW1 output");
+        check(dw2, dw2_shape, dw_dtype, "routed dW2 output");
+    }
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
+    TORCH_CHECK(!balance_map || !fp32_weight_grad, "FlexBal owner reduction requires BF16 weight gradients");
     a.transposeWeightGrad = transpose_weight_grad;
     if (admission) {
         TORCH_CHECK(balance_map.has_value(), "Backward device admission requires physical FlexBal slots");
@@ -387,17 +401,41 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         check(home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
         for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
     }
-    auto dw1 = torch::empty({home, transpose_weight_grad ? h : 2 * f, transpose_weight_grad ? 2 * f : h}, dy.options());
-    auto dw2 = torch::empty({home, transpose_weight_grad ? f : h, transpose_weight_grad ? h : f}, dy.options());
     const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) &&
                                       !recompute && n % 64 == 0;
     const bool allowRoutedQuantizedDy = allowSharedTokenQuant && admission && !recompute_shared &&
         n % MegaMoeImpl::kMxSharedBackwardRows == 0 && n % (2 * platform_.aic) == 0 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
+    a.fp32WeightGrad = fp32_weight_grad;
     // The W8A8 wave clears its shared counters with the routed pipeline below.
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, 0, allowSharedTokenQuant,
-                           allowRoutedQuantizedDy);
+                           allowRoutedQuantizedDy, fp32_weight_grad);
     a.shared = local.args;
+    if (has_grad_out || !shared.empty()) {
+        std::vector<const torch::Tensor*> outputs{&dw1, &dw2};
+        if (!shared.empty()) {
+            outputs.push_back(&shared[4]);
+            outputs.push_back(&shared[5]);
+        }
+        auto no_overlap = [](const torch::Tensor& out, const torch::Tensor& in) {
+            TORCH_CHECK(at::get_overlap_status(out, in) == at::MemOverlapStatus::No,
+                        "W8A8 gradient output buffers must not overlap inputs or one another");
+        };
+        for (size_t i = has_grad_out ? 0 : 2; i < outputs.size(); ++i) {
+            const auto& out = *outputs[i];
+            TORCH_CHECK(!out.requires_grad() && address(out) % 32 == 0,
+                        "W8A8 gradient output buffers must be 32-byte aligned and not require gradients");
+            for (size_t j = 0; j < i; ++j) no_overlap(out, *outputs[j]);
+            for (const auto* in : {&dy, &packed_p, &dispatch, &maps, &offsets}) no_overlap(out, *in);
+            if (scales) no_overlap(out, *scales);
+            for (const auto* group : {&weight_pairs, &compressed, &token_pair}) {
+                for (const auto& in : *group) no_overlap(out, in);
+            }
+            for (size_t j = 0; j < shared.size(); ++j) {
+                if (j != 4 && j != 5) no_overlap(out, shared[j]);
+            }
+        }
+    }
     a.rank = rank_;
     a.world = world_;
     a.ranksPerNode = ranks_per_node_;
@@ -486,8 +524,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     a.output = address(dx);
     a.dpOutput = address(dp);
-    a.dw1 = address(dw1);
-    a.dw2 = address(dw2);
+    a.dw1 = has_grad_out ? inputAddress(dw1) : address(dw1);
+    a.dw2 = has_grad_out ? inputAddress(dw2) : address(dw2);
     // Receive BF16 dY for token-direction quantization independently of dHp.
     if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
     // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.
@@ -524,18 +562,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                                          int64_t{a.shared.m} * a.shared.f)
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
-    auto launch = &mega_moe_w8a8_backward_do;
-#if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    const bool flexbal = a.balanceMap != 0;
-    // Backward has the saved maps sliced to live rows. On the P1 balanced
-    // placement this is 32768, even with a larger forward receive window.
-    if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
-        UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
-                     bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
-                     bool(a.dispatchBf16), bool(a.topkWeightType), flexbal)) launch = &mega_moe_w8a8_backward_tuned_do;
-#endif
     deepep::megamoe::bench::AlignLaunch(stream.stream());
-    launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
+    mega_moe_w8a8_backward_do(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
     admission_pending_ = admission.has_value();
     if (!admission_pending_) generation_ = a.generation;
     return {dx, dp, dw1, dw2, timer};

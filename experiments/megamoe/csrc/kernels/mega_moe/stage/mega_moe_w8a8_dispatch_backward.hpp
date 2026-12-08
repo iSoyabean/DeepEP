@@ -24,7 +24,7 @@ __aicore__ inline void FusedTrain::StoreRouteProbabilities(LocalTensor<int32_t> 
     constexpr uint32_t capacity = kDispatchMapElements / fields;
     constexpr uint32_t offsetStorage = capacity * sizeof(int32_t);
     constexpr uint32_t valueStorage = capacity * sizeof(float);
-    // The MXFP8 path only uses the first 32 KiB and the map at [64,67) KiB.
+    // These temporary planes are retired before FetchRows borrows the lower UB.
     constexpr uint32_t base = 68U * 1024U;
     LocalTensor<int32_t> indices{TPosition::VECCALC, base, capacity};
     LocalTensor<float> values{TPosition::VECCALC, base + offsetStorage, capacity};
@@ -63,8 +63,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint64_t raw = a.deff + uint64_t(begin + first) * a.hidden * 2;
     const uint64_t q = DqData(e);
     const uint64_t s = DqScale(e);
-    // The row map occupies [64,67) KiB between the primary input and the MXFP8 prefetch slot.
-    LocalTensor<int32_t> maps{TPosition::VECIN, 65536, kDispatchMapElements};
+    // Place the 3 KiB row map at 228 KiB so adaptive FetchRows can use [0, 128 KiB) when below HBM budget.
+    LocalTensor<int32_t> maps{TPosition::VECIN, 228 * 1024, kDispatchMapElements};
     GlobalTensor<int32_t> mg;
     mg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     mg.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -111,7 +111,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 if (source != a.rank) {
                     MegaMoeUrma::GetIndexedRows<8>(
                         Addr(raw + uint64_t(mapBegin + row) * a.hidden * 2), Peer(a.rank, peer.xq), end - row,
-                        a.hidden * 2, source, VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
+                        a.hidden * 2, source, BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()),
                         EVENT_ID3,
                         [&](uint32_t i) __aicore__ -> uint32_t { return maps.GetValue((row + i) * a.mapStride + 1); });
                 }

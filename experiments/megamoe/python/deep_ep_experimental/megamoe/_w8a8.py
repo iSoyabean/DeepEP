@@ -428,8 +428,11 @@ def _validate_rebuilt_dispatch(result, owner, rows, padded_rows, p_dtype, recomp
 
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None):
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None,
+                weight_grad_dtype=torch.bfloat16, weight_grad_out=()):
         ctx.placement, ctx.sequence = placement, sequence
+        ctx.weight_grad_dtype = weight_grad_dtype
+        ctx.weight_grad_out = weight_grad_out
         ctx.legacy_weights, _ = _routed_weight_layout(w1, w2)
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         factory = getattr(owner, "dispatch_rebuilder_factory", None)
@@ -512,6 +515,10 @@ class W8A8Function(torch.autograd.Function):
         runtime = owner._runtime
         placement = ctx.placement
         physical = placement is not None and placement.uses_physical
+        destinations = ctx.weight_grad_out
+        shared_destinations = destinations[2:]
+        transpose_output = ctx.legacy_weights and physical
+        routed_destinations = () if transpose_output else destinations[:2]
         with owner._lock:
             runtime.ensure_alive()
             caller = runtime.use_caller_stream()
@@ -586,7 +593,11 @@ class W8A8Function(torch.autograd.Function):
                 if sw1 is not None and ctx.shared_backward is None:
                     if recompute_shared:
                         shared_z = source.new_empty((2, source.shape[0], sw2.shape[-1]))
-                    dsw1, dsw2 = torch.empty_like(sw1), torch.empty_like(sw2)
+                    if shared_destinations:
+                        dsw1, dsw2 = shared_destinations
+                    else:
+                        dsw1 = torch.empty_like(sw1, dtype=ctx.weight_grad_dtype)
+                        dsw2 = torch.empty_like(sw2, dtype=ctx.weight_grad_dtype)
                     shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                     if ctx.shared_mx:
                         forward_operands = ()
@@ -652,6 +663,8 @@ class W8A8Function(torch.autograd.Function):
                 owner._udma_stages,
                 *balance_args,
                 transpose_weight_grad=ctx.legacy_weights and not physical,
+                fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
+                weight_grad_out=routed_destinations,
                 **admission_args,
             )
             if admission is not None:
@@ -662,14 +675,25 @@ class W8A8Function(torch.autograd.Function):
                 check_admission(status)
             if balance_args:
                 owner._gradient_epoch += 1
+            if routed_destinations or shared_destinations:
+                torch.autograd.graph.increment_version((*routed_destinations, *shared_destinations))
             if capture is not None:
                 capture.backward = timer
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        if ctx.legacy_weights and physical:
-            # Replica gradients are reduced in the canonical tile layout.
-            dw1, dw2 = dw1.transpose(-1, -2).contiguous(), dw2.transpose(-1, -2).contiguous()
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None
+        if transpose_output:
+            # Owner reduction writes the canonical tile layout.
+            dw1, dw2 = dw1.transpose(-1, -2), dw2.transpose(-1, -2)
+            if destinations:
+                destinations[0].copy_(dw1)
+                destinations[1].copy_(dw2)
+            else:
+                dw1, dw2 = dw1.contiguous(), dw2.contiguous()
+        if destinations:
+            dw1 = dw2 = None
+        if shared_destinations:
+            dsw1 = dsw2 = None
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None
 
 
 def validate_inputs(buffer, bs, x, ids, p):
@@ -724,7 +748,37 @@ def validate_shared(buffer, sw1, sw2, match):
     return sw1, sw2
 
 
-def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None):
+def _validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
+    if destinations is None:
+        return ()
+    if not isinstance(destinations, (tuple, list)) or (
+        len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
+    ):
+        raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
+    ranges = []
+    for value in inputs:
+        storage = value.untyped_storage()
+        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
+    for grad, weight in zip(destinations, weights):
+        if (
+            not isinstance(grad, torch.Tensor)
+            or grad.shape != weight.shape
+            or grad.device != weight.device
+            or grad.dtype != dtype
+            or not grad.is_contiguous()
+            or grad.requires_grad
+        ):
+            raise ValueError("Each weight_grad_out tensor must match the weight shape, device and requested dW dtype")
+        start = grad.data_ptr()
+        end = start + grad.numel() * grad.element_size()
+        if any(start < other_end and other_start < end for other_start, other_end in ranges):
+            raise ValueError("weight_grad_out tensors must not overlap inputs, y or each other")
+        ranges.append((start, end))
+    return tuple(destinations)
+
+
+def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
+        weight_grad_dtype=None, weight_grad_out=None):
     runtime = buffer._runtime
     with buffer._lock:
         runtime.ensure_alive()
@@ -760,6 +814,31 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
                     raise ValueError("Cumulative stats must not alias inputs or output")
             gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
+            if weight_grad_dtype is None:
+                bf16_destination = (
+                    isinstance(weight_grad_out, (tuple, list))
+                    and bool(weight_grad_out)
+                    and isinstance(weight_grad_out[0], torch.Tensor)
+                    and weight_grad_out[0].dtype == torch.bfloat16
+                )
+                weight_grad_dtype = torch.bfloat16 if bf16_destination or buffer.flexbal else torch.float32
+            if weight_grad_dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+            if buffer.flexbal and weight_grad_dtype != torch.bfloat16:
+                raise ValueError("FlexBal owner reduction requires BF16 weight gradients")
+            destinations = ()
+            if weight_grad_out is not None:
+                if not gradients:
+                    raise ValueError("weight_grad_out requires an autograd-enabled W8A8 training call")
+                saved_inputs = (*inputs, y)
+                if prepared is not None:
+                    saved_inputs += tuple(t for operand in prepared for t in (*operand.forward_pair, *operand.dgrad_pair))
+                if stats is not None:
+                    saved_inputs += (stats,)
+                destinations = _validate_weight_grad_out(
+                    weight_grad_out, weight_grad_dtype, (w1, w2, *shared), saved_inputs,
+                    bool(shared) and getattr(buffer, "shared_backward", None) is None,
+                )
             placement = None
             experts = e
             if buffer.fuse_shared_and_redispatch and (buffer.shared_forward or buffer.shared_backward
@@ -817,7 +896,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             physical, mapping, workspace = outputs
             signature = (sequence, bs, limit, str(p.dtype), gradients, buffer.save_dispatched_x,
                          buffer.dispatch_rebuilder_factory is not None, buffer.shared_forward is not None,
-                         buffer.shared_backward is not None, sw2.shape[-1] if shared else 0)
+                         buffer.shared_backward is not None, sw2.shape[-1] if shared else 0,
+                         str(weight_grad_dtype), len(destinations))
             planner_stream = buffer._planner_stream if parallel else caller
             with torch.npu.stream(planner_stream):
                 buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
@@ -852,7 +932,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             w1.record_stream(caller)
             w2.record_stream(caller)
         if gradients:
-            y, counts = W8A8Function.apply(buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, placement, sequence, prepared)
+            y, counts = W8A8Function.apply(
+                buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, placement, sequence, prepared,
+                weight_grad_dtype, destinations,
+            )
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None

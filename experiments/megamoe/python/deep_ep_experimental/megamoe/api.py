@@ -18,7 +18,7 @@ from deep_ep._store import StoreGroup
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
-    from torch import Tensor
+    from torch import Tensor, dtype
     from torch.distributed import ProcessGroup
     from ._w8a8 import PreparedW8A8Weight
 
@@ -122,6 +122,7 @@ class SymmBuffer:
     Differentiable forwards retain independent states for their backwards.
     With fused MXFP8 shared and redispatch, shared_weight_quant="2d" selects
     32x32 block scales for the BF16 shared weights supplied to the operator.
+    W8A8 training defaults to eight ranks per node. Pass the actual count for other layouts.
     """
 
     def __init__(
@@ -136,7 +137,7 @@ class SymmBuffer:
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
         *,
-        ranks_per_node: int = 0,
+        ranks_per_node: int | None = None,
         timeout: int = 120,
         need_grad: bool = False,
         gmm1_save_type: str | None = None,
@@ -169,6 +170,8 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        if ranks_per_node is None:
+            ranks_per_node = 8 if w8a8_training else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
         qp_weights = ()
@@ -1056,13 +1059,16 @@ def mega_moe(
     out=None,
     timer=None,
     activation_clamp=None,
+    weight_grad_dtype=None,
+    weight_grad_out=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
     x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
-    With an FP8xFP8 training buffer, x and the original weights are BF16 tensors.
+    With an FP8xFP8 training buffer, x and the original weights are BF16.
+    The weight gradient options follow fp8_fp4_mega_moe.
     """
     return _run(
         x,
@@ -1076,6 +1082,8 @@ def mega_moe(
         out=out,
         timer=timer,
         activation_clamp=activation_clamp,
+        weight_grad_dtype=weight_grad_dtype,
+        weight_grad_out=weight_grad_out,
     )
 
 
@@ -1093,6 +1101,8 @@ def _run(
     timer=None,
     cumulative_stats=None,
     activation_clamp=None,
+    weight_grad_dtype=None,
+    weight_grad_out=None,
 ):
     import torch
 
@@ -1117,7 +1127,11 @@ def _run(
             activation_clamp,
             shared_l1_weights,
             shared_l2_weights,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
         )
+    if weight_grad_dtype is not None or weight_grad_out is not None:
+        raise ValueError("weight_grad_dtype and weight_grad_out require W8A8 training mode")
     if activation_clamp is not None:
         if (
             isinstance(activation_clamp, bool)
@@ -1294,6 +1308,8 @@ def fp8_fp4_mega_moe(
     x: Tensor | None = None,
     timer: Tensor | None = None,
     prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None = None,
+    weight_grad_dtype: dtype | None = None,
+    weight_grad_out: tuple[Tensor, ...] | None = None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -1301,10 +1317,17 @@ def fp8_fp4_mega_moe(
     x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Inference applies route weights after GMM2.
-    With mma_type="fp8xfp8" and need_grad=True, pass BF16 input and routed
-    weights (32x32 block quantization by default). A caller with prepared_weights may use FP32 or BF16 gradient
-    destinations. Training applies route weights before GMM2 and records
-    autograd history on y.
+    With mma_type="fp8xfp8" and need_grad=True, pass BF16 x and routed
+    weights. Unprepared BF16 weights use 32x32 block quantization before
+    kernel launch. Pass prepared_weights to reuse prequantized routed weights
+    and bind BF16 or FP32 master weights.
+    Native dW defaults to FP32. FlexBal uses BF16 for the owner tile exchange.
+    Select BF16 with weight_grad_dtype or supply BF16 output buffers.
+    weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
+    The backward overwrites these buffers and omits their autograd gradient
+    returns. The caller must order subsequent reads and reuse across streams.
+    Use these buffers to consume a gradient at a different dtype than its
+    autograd weight. Training applies route weights before GMM2.
     W8A8 routed weights use either [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H].
     Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
     """
@@ -1338,8 +1361,12 @@ def fp8_fp4_mega_moe(
             shared_l1_weights,
             shared_l2_weights,
             prepared_weights,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
         )
         return
+    if weight_grad_dtype is not None or weight_grad_out is not None:
+        raise ValueError("weight_grad_dtype and weight_grad_out require W8A8 training mode")
     if prepared_weights is not None:
         raise ValueError("prepared_weights requires W8A8 training mode")
     if activation_clamp is not None:

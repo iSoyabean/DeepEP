@@ -138,6 +138,8 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
     wall_samples = defaultdict(list)
 
     def group(measure=False, capture=None, check=False):
+        from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
+
         outputs, forward_ms, backward_ms = [], [], defaultdict(list)
         forward_wall, backward_wall = [], []
         for i in range(args.microbatches):
@@ -175,7 +177,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             else:
                 grads = backward(outputs.pop())
             if check and i == 0:
-                selected_grads = grads
+                selected_grad_hashes = tuple(digest(tensor) for tensor in grads)
             del grads
             if measure:
                 end = stamp()
@@ -189,9 +191,7 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
             record_group_samples(samples, forward_ms, backward_ms)
 
         if check:
-            from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
-
-            return tuple(digest(tensor) for tensor in (selected_y, selected_counts, *selected_grads))
+            return digest(selected_y), digest(selected_counts), *selected_grad_hashes
 
     with ExitStack() as stack:
         hooks = [(_w8a8, "_quantize"), (training_reference, "feature_quant")]
