@@ -306,6 +306,7 @@ class SymmBuffer:
             save_shared_gate_up,
             dispatch_bf16,
             shared_precision,
+            shared_weight_quant,
             flexbal,
             flexbal_proportional,
             flexbal_fixed_owner,
