@@ -80,6 +80,9 @@ private:
     TrainParams a;
     MegaMoeBalance::GradientTiles gradientTiles_;
     MegaMoeBalance::MxReplica replica_;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    bool firstReplicaRelease_[2]{};
+#endif
 
     __aicore__ inline uint64_t DgradPlane(uint32_t expert, uint32_t plane, uint64_t execution) const
     {
@@ -107,6 +110,19 @@ private:
         auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
         // A W8A8 FIX tile releases two 128x256 owner reduction tiles.
         MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row, col, columns);
+#ifdef DEEPEP_MEGAMOE_TIMER
+        // Sample the first visible 128-row replica tile per Cube and projection.
+        if (timer_ && e >= a.experts / 2 && !firstReplicaRelease_[matrix]) {
+            firstReplicaRelease_[matrix] = true;
+            const auto before = timer_->SaveMetadataContext();
+            {
+                MegaMoeTrainTimerPassiveScope release(timer_, matrix ? MegaMoeTrainTimer::AIC_BW_DW2
+                                                                     : MegaMoeTrainTimer::AIC_BW_DW1,
+                                                      e, row, 128, col, 128, 256, 0, 256, 0x4250);
+            }
+            timer_->RestoreMetadataContext(before);
+        }
+#endif
         MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row + 128, col, columns);
     }
 
