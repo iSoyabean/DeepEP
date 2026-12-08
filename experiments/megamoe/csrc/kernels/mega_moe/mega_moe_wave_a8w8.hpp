@@ -880,7 +880,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWav
             // no ready-flag consumer can depend on a future dispatch wave.
             const bool reachesReplica = range.end.expertIdx >=
                                         static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
-            const uint32_t limit = reachesReplica || f - nextW1Row_ < 512 ? f : nextW1Row_ + 512;
+            // Chunked UDMA Dispatch also shares this lane with ready-row Combine.
+            // Release it after one ready stripe while there are still home waves.
+            const uint32_t rowsPerWave = stagedUdma ? 256U : 512U;
+            const uint32_t limit = reachesReplica || f - nextW1Row_ < rowsPerWave ? f : nextW1Row_ + rowsPerWave;
             PullForwardReplica(0, nextW1Row_, limit);
             nextW1Row_ = limit;
         } else if (!staged && wave == 0) {
