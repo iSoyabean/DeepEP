@@ -31,7 +31,9 @@ public:
                     c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0,
                     c10::optional<torch::Tensor> replica_ready = c10::nullopt);
     torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false,
-                                          c10::optional<torch::Tensor> replica_cache = c10::nullopt);
+                                          c10::optional<torch::Tensor> replica_cache = c10::nullopt,
+                                          bool staged_udma_pull = false);
+    torch::Tensor read_mx_publication() const;
     void close();
     uint32_t aic_workers() const { return platform_.aic; }
     uint64_t base_offset() const { return config_.baseOffset; }

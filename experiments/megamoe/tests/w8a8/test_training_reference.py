@@ -299,7 +299,8 @@ def test_autograd_shared_save_and_native_replay(
         assert (grad == expected).all()
 
 
-def test_owner_publication_epoch_tracks_weight_identity_and_version():
+@pytest.mark.parametrize("standalone", [False, True])
+def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     epochs, ready_tables = [], []
     def publish(*args):
@@ -307,7 +308,7 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
         ready_tables.append(args[-1])
 
     owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=publish),
-                            _mx_publications={}, _udma_replica_cache=True)
+                            _mx_publication=(0, (), ()), _w8a8_standalone=standalone)
     mapping = torch.zeros(1, dtype=torch.int32)
     q1 = (torch.zeros(1), torch.zeros(1))
     q2 = (torch.zeros(1), torch.zeros(1))
@@ -317,15 +318,15 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version():
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     q1[0].add_(1)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
     implementation._publish_mx(owner, q2, q1, mapping)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
     q2[0].data = q2[0].clone()
-    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True, backward=True)
+    implementation._publish_mx(owner, q2, q1, mapping, cacheable=True)
     implementation._publish_mx(owner, (q1[0].clone(), q1[1]), q2, mapping, cacheable=True)
 
-    assert epochs == [1, 1, 2, 3, 0, 2, 3, 4, 5]
+    assert epochs == ([0] * 9 if standalone else [1, 1, 2, 3, 0, 4, 5, 6, 7])
 
     assert ready_tables[0] is ready and all(value is None for value in ready_tables[1:])
 
@@ -371,19 +372,52 @@ def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch
         untracked = torch.zeros_like(w1)
         assert pack(owner, untracked, w2, cacheable=True) is not pack(owner, untracked, w2, cacheable=True)
 
+    owner._w8a8_standalone = True
+    owner._mx_shared_weight_planes.clear()
+    for backward in (False, True):
+        assert pack(owner, w1, w2, cacheable=True, backward=backward) is not pack(
+            owner, w1, w2, cacheable=True, backward=backward
+        )
+    assert not owner._mx_shared_weight_planes
+
+
+def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatch):
+    implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    source = []
+
+    def quant(weight):
+        source.append(weight.clone())
+        return weight, torch.empty((len(weight), 1), dtype=torch.uint8), None
+
+    monkeypatch.setattr(implementation, "_block_quant", quant)
+    owner = SimpleNamespace(_w8a8_standalone=True, _shared_weight_quant="2d", _mx_shared_weight_planes={})
+    w1 = torch.arange(24).view(1, 4, 6)
+    w2 = torch.arange(12).view(1, 6, 2)
+    forward = implementation._shared_weight_planes(owner, w1, w2, cacheable=True)
+    backward = implementation._shared_weight_planes(owner, w1, w2, cacheable=True, backward=True)
+    assert len(source) == 4 and not owner._mx_shared_weight_planes
+    gate, up = w1[0].chunk(2)
+    for actual, expected in zip((forward[0], forward[2], backward[0], backward[2]),
+                                (w1[0], w2[0], torch.cat((gate.T, up.T)), w2[0].T), strict=True):
+        assert torch.equal(actual, expected)
+
 
 @pytest.mark.parametrize(
-    ("mask", "enabled", "resident"),
-    [(0, False, True), (31, True, True), (31, False, False), (15, True, False)],
+    ("mask", "standalone", "resident"),
+    [(0, False, True), (0, True, False), (31, True, False), (15, False, False)],
 )
-def test_resident_replica_storage_is_shared_across_directions_with_private_launch_flags(mask, enabled, resident):
+def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
-    balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda mapping, ready, push, cache: mapping)
+    def make_descriptor(mapping, ready, push, tags, staged_udma_pull):
+        assert (tags is not None) == resident
+        assert staged_udma_pull == (standalone and mask == 31)
+        return mapping
+
+    balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=make_descriptor)
     owner = SimpleNamespace(
-        _balance=balance, _runtime=SimpleNamespace(world_size=8), _mx_replica_scratch=None,
+        _balance=balance, _mx_replica_scratch=None,
         fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8", _udma_stages=mask,
-        _udma_replica_cache=enabled, num_max_tokens_per_rank=4096, num_topk=8,
-        hidden=7168, intermediate_hidden=2560, save_dispatched_x=False, dispatch_bf16=False,
+        _w8a8_standalone=standalone, _p1_udma_replica_pipeline=standalone and mask == 31,
     )
     mapping = torch.empty((8, 16), dtype=torch.int32)
 
@@ -398,20 +432,17 @@ def test_resident_replica_storage_is_shared_across_directions_with_private_launc
     first, second = execution(False), execution(True)
     for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
         assert (forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()) == resident
-        if resident and mask == 31:
-            upper = forward[8:]
-            assert forward.numel() == 2 * backward.numel()
-            assert upper.data_ptr() == backward.data_ptr() + backward.numel() * backward.element_size()
-            upper.fill_(7)
-            backward.fill_(11)
-            assert torch.all(upper == 7)
+        assert forward.shape[0] == 16
+        assert backward.shape[0] == (8 if mask == 31 else 16)
     assert first[2][1] is not second[2][1]
     assert len(first[2]) == len(second[2]) == (3 if resident else 2)
     if resident:
         assert first[2][2] is execution(False)[2][2]
         assert second[2][2] is execution(True)[2][2]
-        assert (first[2][2].data_ptr() != second[2][2].data_ptr()) == (mask == 31)
+        assert first[2][2] is second[2][2]
         assert first[2][2].shape == (2, 8, 2, 8)
+    else:
+        assert owner._mx_replica_scratch is None
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

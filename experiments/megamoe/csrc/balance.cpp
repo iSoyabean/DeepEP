@@ -253,6 +253,19 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
     Record(context_);
 }
 
+torch::Tensor BalancePlan::read_mx_publication() const
+{
+    CheckAlive();
+    auto state = torch::empty({2}, context_.options().dtype(torch::kInt64));
+    constexpr size_t bytes = 2 * sizeof(uint64_t);
+    const auto* publication = reinterpret_cast<const void*>(address_ + config_.baseOffset + layout_.publicationOffset);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpyAsync(Ptr(state), bytes, publication, bytes,
+                                            ACL_MEMCPY_DEVICE_TO_DEVICE, stream.stream()));
+    Record(state);
+    return state;
+}
+
 void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 {
     CheckTensor(ready, 4, "replica ready");
@@ -263,7 +276,7 @@ void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 }
 
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
-                                                    c10::optional<torch::Tensor> replica_cache)
+                                                    c10::optional<torch::Tensor> replica_cache, bool staged_udma_pull)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
@@ -284,7 +297,7 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
         static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
         replica_cache ? reinterpret_cast<int64_t>(replica_cache->data_ptr()) : 0,
-        static_cast<int64_t>(layout_.publicationOffset)};
+        static_cast<int64_t>(layout_.publicationOffset), static_cast<int64_t>(staged_udma_pull)};
     // A device allocation may reuse storage still referenced by earlier work on
     // this stream. Enqueue the write on that same stream and let the copy retain
     // the pinned source until DMA completes.

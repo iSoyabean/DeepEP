@@ -10,7 +10,7 @@ __aicore__ inline void FusedTrain::RetireDxPut()
     if (pendingDxPeer_ < 0) return;
 #ifdef DEEPEP_MEGAMOE_TIMER
     MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, pendingDxExpert_,
-                                         pendingDxRow_, pendingDxRows_, UINT32_MAX, 256, 256, 0, 0, 0x4231,
+                                         pendingDxRow_, pendingDxRows_, pendingDxColumn_, 256, 256, 0, pendingDxColumns_, 0x4231,
                                          pendingDxPeer_);
 #endif
     aclshmemx_udma_qp_quiet(pendingDxPeer_, VCore() / 2);
@@ -18,11 +18,13 @@ __aicore__ inline void FusedTrain::RetireDxPut()
 }
 #endif
 
-__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain)
+__aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
+                                             uint32_t columns, bool drain)
 {
     const uint32_t start = Begin(expert) + row;
     const uint32_t rowBytes = a.hidden * sizeof(bfloat16_t);
-    const auto src = Addr(a.packedY + uint64_t(start) * rowBytes);
+    const uint32_t colBytes = col * sizeof(bfloat16_t), sendBytes = columns * sizeof(bfloat16_t);
+    const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
     auto record = [&](uint32_t row, uint32_t field)
                       __aicore__ { return uint32_t(I32(a.maps, uint64_t(start + row) * a.mapStride + field)); };
     const auto slot = [&](uint32_t row) __aicore__ { return uint64_t(record(row, 1)) * a.topk + record(row, 2); };
@@ -35,31 +37,35 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             RetireDxPut();
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
             MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + first,
-                                                 end - first, UINT32_MAX, 256, 256, 0, 0, 0x4230, target);
-            MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result), src + uint64_t(first) * rowBytes, end - first, rowBytes, target,
-                                        VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                        [&](uint32_t i) __aicore__ { return slot(first + i); });
+                                                 end - first, col, 256, 256, 0, columns, 0x4230, target);
+            MegaMoeUrma::PutIndexedRows<false>(
+                Peer(a.rank, peer.result + colBytes), src + uint64_t(first) * rowBytes, end - first, rowBytes,
+                sendBytes, target, VCore() / 2, reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
+                [&](uint32_t i) __aicore__ { return slot(first + i); });
             pendingDxPeer_ = target;
 #ifdef DEEPEP_MEGAMOE_TIMER
             pendingDxExpert_ = expert;
             pendingDxRow_ = row + first;
             pendingDxRows_ = end - first;
+            pendingDxColumn_ = col;
+            pendingDxColumns_ = columns;
 #endif
         } else
 #endif
         {
-            const auto dst = Peer(target, peer.result);
+            const auto dst = Peer(target, peer.result + colBytes);
             MegaMoeTrainTimerPassiveScope local(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + first,
-                                                end - first, UINT32_MAX, 256, 256, 0, 0, target == a.rank ? 0x4232 : 0x4233, target);
+                                                end - first, col, 256, 256, 0, columns,
+                                                target == a.rank ? 0x4232 : 0x4233, target);
             constexpr uint32_t slotBytes = 16 * 1024;
             const bool crossNode = a.ranksPerNode && target / a.ranksPerNode != a.rank / a.ranksPerNode;
-            if (drain && crossNode && end - first > 1 && rowBytes <= slotBytes && rowBytes % 32 == 0) {
+            if (drain && crossNode && end - first > 1 && sendBytes <= slotBytes && sendBytes % 32 == 0) {
                 GlobalTensor<uint8_t> input, output;
                 input.SetGlobalBuffer(src);
                 output.SetGlobalBuffer(dst);
                 input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                const DataCopyExtParams copyParams{1, rowBytes, 0, 0, 0};
+                const DataCopyExtParams copyParams{1, sendBytes, 0, 0, 0};
                 const DataCopyPadExtParams<uint8_t> padding{false, 0, 0, 0};
 
                 // Borrow UB [0, 32 KiB) only for this peer segment. Finish
@@ -87,7 +93,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             } else {
                 for (uint32_t i = first; i < end; ++i)
                     Copy(reinterpret_cast<uint64_t>(dst) + slot(i) * rowBytes,
-                         reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, rowBytes);
+                         reinterpret_cast<uint64_t>(src) + uint64_t(i) * rowBytes, sendBytes);
             }
         }
         first = end;

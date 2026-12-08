@@ -57,7 +57,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("publication_epoch") = 0, py::arg("replica_ready") = c10::nullopt)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
              py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false,
-             py::arg("replica_cache") = c10::nullopt)
+             py::arg("replica_cache") = c10::nullopt, py::arg("staged_udma_pull") = false)
+        .def("_read_mx_publication", &BalancePlan::read_mx_publication)
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
         .def("close", &BalancePlan::close);
     using deepep::megamoe::Plan;

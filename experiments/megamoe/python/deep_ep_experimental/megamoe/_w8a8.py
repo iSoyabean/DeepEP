@@ -96,9 +96,14 @@ def _shared_operand(value):
     return q, s.view(torch.uint8).flatten(1)
 
 
-def _shared_w1_transposed(w1):
+def _shared_block_operand(value):
+    q, scale, _ = _block_quant(value.reshape(-1, value.shape[-1]))
+    return q, scale.view(torch.uint8).flatten(1)
+
+
+def _shared_w1_transposed(w1, operand=None):
     gate, up = w1[0].chunk(2)
-    return _shared_operand(torch.cat((gate.T, up.T)))
+    return (operand or _shared_operand)(torch.cat((gate.T, up.T)))
 
 
 def _shared_weight_snapshot(owner, weights, backward):
@@ -115,6 +120,7 @@ def _shared_weight_snapshot(owner, weights, backward):
 
 def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
     weights = (w1, w2)
+    cacheable = cacheable and not getattr(owner, "_w8a8_standalone", False)
     snapshot, cached = _shared_weight_snapshot(owner, weights, backward) if cacheable else (None, None)
     if cached is not None:
         _, _, planes, producer, ready = cached
@@ -125,10 +131,13 @@ def _shared_weight_planes(owner, w1, w2, *, cacheable, backward=False):
                 plane.record_stream(stream)
         return planes
 
+    block_weights = getattr(owner, "_shared_weight_quant", "1d") == "2d"
+    operand = _shared_block_operand if block_weights else _shared_operand
     if backward:
-        planes = (*_shared_w1_transposed(w1), *_shared_operand(w2[0].T))
+        first = _shared_w1_transposed(w1, operand) if block_weights else _shared_w1_transposed(w1)
+        planes = (*first, *operand(w2[0].T))
     else:
-        planes = (*_shared_operand(w1), *_shared_operand(w2))
+        planes = (*operand(w1), *operand(w2))
     if snapshot is not None:
         # The two layouts are immutable snapshots with separate readiness events.
         stream = torch.npu.current_stream(w1.device)
@@ -226,19 +235,16 @@ def enqueue_shared_forward(stream, activation, x, w1, w2, save):
     return finish
 
 
-def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, backward=False, replica_ready=None):
+def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False, replica_ready=None):
     planes = q1[0], q2[0], q1[1], q2[1]
     epoch = 0
-    if cacheable and all(not plane.is_inference() for plane in planes):
-        backward = backward and owner._udma_replica_cache
-        publications = owner._mx_publications
+    if (cacheable and not getattr(owner, "_w8a8_standalone", False)
+            and all(not plane.is_inference() for plane in planes)):
         current = tuple((plane._version, plane.data_ptr()) for plane in planes)
-        epoch, references, versions = publications.get(backward, (0, (), ()))
+        epoch, references, versions = owner._mx_publication
         if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
-            # The owner window holds the last published layout. A switch must rewrite it,
-            # while a receiver can retain a prior copy of the exact same snapshot.
-            epoch = 1 + max((entry[0] for entry in publications.values()), default=0)
-            publications[backward] = epoch, tuple(ref(plane) for plane in planes), current
+            epoch += 1
+            owner._mx_publication = epoch, tuple(ref(plane) for plane in planes), current
     owner._balance.publish_mx(*planes, mapping, admission, epoch, replica_ready)
 
 
@@ -252,38 +258,27 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
     inputs = (*q1, *q2)
     shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
     tags = None
-    transport_mask = owner._udma_stages
-    udma_cache = (
-        transport_mask == 31 and getattr(owner, "_udma_replica_cache", False)
-        and owner._runtime.world_size == 8 and home == 8
-        and owner.num_max_tokens_per_rank == 4096 and owner.num_topk == 8
-        and owner.hidden == 7168 and owner.intermediate_hidden == 2560
-        and not owner.save_dispatched_x and not owner.dispatch_bf16
-        and all(not plane.is_inference() for plane in inputs)
-    )
-    if (cacheable and direct_home and not owner_push and owner.fuse_shared_and_redispatch
-            and owner.gmm1_save_type == "mxfp8" and (not transport_mask or udma_cache)
+    staged_udma_pull = direct_home and not owner_push and getattr(owner, "_p1_udma_replica_pipeline", False)
+    if (cacheable and not getattr(owner, "_w8a8_standalone", False)
+            and direct_home and not owner_push and owner.fuse_shared_and_redispatch
+            and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
             and all(length % 256 == 0 for length in q1[0].shape[1:])):
-        # Home experts read the original tensors. Forward replicas use the upper half
-        # of each allocation; compact dgrad replicas use its otherwise idle lower half.
         if owner._mx_replica_scratch is None:
             scratch = tuple(value.new_empty((value.numel() * 2,)) for value in inputs)
-            directions = 2 if udma_cache else 1
-            tags = mapping.new_zeros((directions, 2, home, balance.aic_workers, 8), dtype=torch.int64)
-            owner._mx_replica_scratch = scratch, tags.unbind(0)
-        scratch, by_direction = owner._mx_replica_scratch
-        compact_dgrad = backward and udma_cache
-        tags = by_direction[int(compact_dgrad)]
-        if compact_dgrad:
-            planes = tuple(storage[:value.numel()].view_as(value) for storage, value in zip(scratch, inputs))
-        else:
-            planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
+            tags = mapping.new_zeros((2, home, balance.aic_workers, 8), dtype=torch.int64)
+            owner._mx_replica_scratch = scratch, tags
+        scratch, tags = owner._mx_replica_scratch
+        planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
+    elif backward and staged_udma_pull:
+        # The backward launcher takes direct Home weights separately and only
+        # needs execution storage for the replica half.
+        planes = tuple(torch.empty_like(value) for value in inputs)
     else:
         planes = tuple(value.new_empty(shape) for value, shape in zip(inputs, shapes))
         if not direct_home:
             for result, source in zip(planes, inputs):
                 result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
-    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, tags)
+    descriptor = balance.make_forward_descriptor(mapping, ready, owner_push, tags, staged_udma_pull)
     return planes[:2], planes[2:], (descriptor, ready) if tags is None else (descriptor, ready, tags)
 
 
@@ -293,7 +288,7 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     if not owner_push and publish:
-        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable, backward=backward)
+        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
     first, second, replica = _physical_weight_planes(
         owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
         cacheable=cacheable, backward=backward, defer_ready=not publish,
@@ -524,7 +519,7 @@ class W8A8Function(torch.autograd.Function):
             admission_stream = None
             # Plan creation on the first backward still uses synchronous admission.
             replica_pipeline = not owner._udma_stages or (
-                owner._udma_replica_cache and w1 is None and dy.shape[0] == 4096
+                owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] == 4096
             )
             if placement:
                 from ._rank_plan import call_signature, check_admission, rank_control
@@ -594,7 +589,13 @@ class W8A8Function(torch.autograd.Function):
                     dsw1, dsw2 = torch.empty_like(sw1), torch.empty_like(sw2)
                     shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                     if ctx.shared_mx:
-                        forward_operands = (*_shared_operand(source), *_shared_operand(sw1)) if recompute_shared else ()
+                        forward_operands = ()
+                        if recompute_shared:
+                            weight_operand = (
+                                _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
+                                else _shared_operand
+                            )
+                            forward_operands = (*_shared_operand(source), *weight_operand(sw1))
                         dgrad_planes = _shared_weight_planes(
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
@@ -602,7 +603,7 @@ class W8A8Function(torch.autograd.Function):
                         native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                          and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                          and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
-                        routed_dy = (native_tokens and owner._udma_replica_cache and admission_stream is not None and source.shape[0] % 256 == 0
+                        routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and admission_stream is not None and source.shape[0] % 256 == 0
                                      and source.shape[0] % (2 * owner._balance.aic_workers) == 0
                                      and source.shape[1] % 256 == 0)
                         dy_planes = () if routed_dy else _shared_operand(contiguous_dy)
@@ -621,7 +622,7 @@ class W8A8Function(torch.autograd.Function):
                     signature = call_signature("W8A8 backward", ctx.sequence)
                     admission = owner._balance.rank_control(signature, False, True)
                     _publish_mx(owner, home_weights[:2], home_weights[2:], placement.mapping, admission,
-                                cacheable=True, backward=True, replica_ready=replica[1])
+                                cacheable=True, replica_ready=replica[1])
                 caller.wait_stream(admission_stream)
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
@@ -698,7 +699,7 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if owner.shared_precision == "mxfp8":
         prepared = getattr(placement, "shared_weight_planes", None)
         if prepared is None:
-            state += (*_shared_operand(w1), *_shared_operand(w2))
+            state += _shared_weight_planes(owner, w1, w2, cacheable=False)
         else:
             planes, ready = prepared
             placement.shared_weight_planes = None
@@ -773,7 +774,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 timer_capture = getattr(buffer, "_timer_capture", None)
                 outputs = buffer._balance.rank_outputs(ids, timer_capture is not None)
                 prepare_shared = bool(shared) and buffer.shared_forward is None and buffer.shared_precision == "mxfp8"
-                cache_shared = prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
+                cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
+                                and not buffer._w8a8_standalone)
                 home_planes = shared_planes = weights_ready = None
                 if cache_shared:
                     _, cached = _shared_weight_snapshot(buffer, (sw1, sw2), backward=False)

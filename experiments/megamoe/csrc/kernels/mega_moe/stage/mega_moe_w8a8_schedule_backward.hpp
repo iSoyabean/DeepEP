@@ -421,10 +421,18 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e
         if (backward && UsesWholeDxRows()) {
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
-            // The second word in each zeroed M-block cache line counts completed dX columns.
-            const uint32_t tile = scheduler.GetBlockCoord(job).m();
-            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, tile));
-            AscendC::AtomicAdd(counters + 1, int32_t(1));
+            // Word zero belongs to dispatch. For P1 UDMA, each half has
+            // its own completion counter after all of that tile's FIX writes.
+            const auto coord = scheduler.GetBlockCoord(job);
+            const bool split = UsesUdmaDxHalves();
+            const uint32_t counter = 1 + (split && coord.n() >= kDxHalfTiles);
+            auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, coord.m()));
+#ifdef DEEPEP_MEGAMOE_TIMER
+            MegaMoeTrainTimerPassiveScope ready(split ? timer_ : nullptr, MegaMoeTrainTimer::AIC_BW_DX, e,
+                                                coord.m() * 256, scheduler.GetActualBlockShape(coord).m(),
+                                                coord.n() * 256, 256, 256, 0, 256, 0x4234);
+#endif
+            AscendC::AtomicAdd(counters + counter, int32_t(1));
             continue;
         }
         // AIV senders still consume the original job stream and read its retirement flag.
@@ -476,11 +484,32 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
         const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
         if (band.count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, sequence));
-            const int32_t columns = (a.hidden + 255) / 256;
-            while (ReadGmByPassDCache(counters + 1) < columns) {
-                if (!wait) return false;
+            if (UsesUdmaDxHalves()) {
+                while (true) {
+                    const bool lower = ReadGmByPassDCache(counters + 1) >= int32_t(kDxHalfTiles);
+                    const bool upper = ReadGmByPassDCache(counters + 2) >= int32_t(kDxHalfTiles);
+                    if (lower && upper) {
+                        const uint32_t col = dxSentHalf_ == 1 ? kDxHalfColumns : 0;
+                        const uint32_t width = dxSentHalf_ ? kDxHalfColumns : a.hidden;
+                        SendDxRows(expert, row + band.start, band.count, col, width, wait);
+                        dxSentHalf_ = 0;
+                        break;
+                    }
+                    if (!dxSentHalf_ && (lower || upper)) {
+                        const uint32_t col = lower ? 0 : kDxHalfColumns;
+                        SendDxRows(expert, row + band.start, band.count, col, kDxHalfColumns, wait);
+                        dxSentHalf_ = lower ? 1 : 2;
+                        return true;
+                    }
+                    if (!wait) return false;
+                }
+            } else {
+                const int32_t columns = (a.hidden + 255) / 256;
+                while (ReadGmByPassDCache(counters + 1) < columns) {
+                    if (!wait) return false;
+                }
+                SendDxRows(expert, row + band.start, band.count, 0, a.hidden, wait);
             }
-            SendDxRows(expert, row + band.start, band.count, wait);
         }
         ++sequence;
         return true;

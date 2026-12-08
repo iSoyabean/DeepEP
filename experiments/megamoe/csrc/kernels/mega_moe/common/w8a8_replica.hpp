@@ -159,10 +159,11 @@ struct MxReplica {
     __aicore__ inline bool TryPublishForwardReady(GM_ADDR const* windows, uint64_t base, uint32_t rank,
                                                     uint32_t matrix, uint32_t rows, uint32_t transferBytes) const
     {
+        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
+        if (!cache) return false;
         const uint32_t home = desc[kHomeExperts], slots = desc[kPhysicalExperts];
         const uint32_t worker = GetBlockIdx() / 2, workers = GetBlockNum();
         auto* map = reinterpret_cast<__gm__ int32_t*>(desc[kPhysicalMap]) + rank * slots;
-        auto* cache = reinterpret_cast<__gm__ uint64_t*>(desc[kReplicaCache]);
         uint32_t firstActiveSlot = slots;
         for (uint32_t slot = home; slot < slots; ++slot) {
             const int expert = ReadGmByPassDCache(map + slot);

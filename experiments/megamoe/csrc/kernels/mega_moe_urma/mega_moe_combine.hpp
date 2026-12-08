@@ -31,7 +31,7 @@ __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, 
 
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t rows,
-                                      uint32_t rowBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
+                                      uint32_t rowBytes, uint32_t sendBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
                                       uint32_t eventId, DestinationRow destinationRow)
 {
     constexpr uint32_t batchRows = 8;
@@ -42,10 +42,10 @@ __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8
             auto* dst = symmetricDst + destinationRow(i) * rowBytes;
             auto* source = src + uint64_t(i) * rowBytes;
             if (i + 1 == first + count)
-                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, rowBytes, peer, qp, eventId,
+                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, sendBytes, peer, qp, eventId,
                                                    aclshmemx_submit_t(state));
             else
-                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, rowBytes, peer, qp, eventId,
+                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, sendBytes, peer, qp, eventId,
                                                    aclshmemx_defer_t(state));
         }
     }

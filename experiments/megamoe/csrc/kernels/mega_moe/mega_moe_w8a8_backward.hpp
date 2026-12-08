@@ -300,16 +300,30 @@ private:
         // FlexBal MTE can return completed columns while other Cubes finish a row group.
         return !a.balanceMap || (a.udmaStages & MegaMoeTransport::BackwardCombine);
     }
+    static constexpr uint32_t kDxHalfTiles = 14;
+    static constexpr uint32_t kDxHalfColumns = kDxHalfTiles * 256;
+    __aicore__ inline bool UsesUdmaDxHalves() const
+    {
+#ifdef DEEPEP_MEGAMOE_UDMA
+        return a.udmaStages == MegaMoeTransport::kW8A8Default && a.admission &&
+               a.hidden == 2 * kDxHalfColumns && UsesReplicaSchedule();
+#else
+        return false;
+#endif
+    }
+    // The sender can issue one half early, then advances only after the other half.
+    uint32_t dxSentHalf_ = 0;
     __aicore__ inline void SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols);
 #ifdef DEEPEP_MEGAMOE_UDMA
     // One submitted peer segment per sender. Its GM source outlives the backward drain.
     int32_t pendingDxPeer_ = -1;
 #ifdef DEEPEP_MEGAMOE_TIMER
-    uint32_t pendingDxExpert_ = 0, pendingDxRow_ = 0, pendingDxRows_ = 0;
+    uint32_t pendingDxExpert_ = 0, pendingDxRow_ = 0, pendingDxRows_ = 0, pendingDxColumn_ = 0, pendingDxColumns_ = 0;
 #endif
     __aicore__ inline void RetireDxPut();
 #endif
-    __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
+    __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col, uint32_t columns,
+                                     bool drain);
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
     __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t ubShift);
     __aicore__ inline uint32_t RowFlagCount() const

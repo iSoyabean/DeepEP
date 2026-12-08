@@ -785,7 +785,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesSta
            tiling->bs == 4096 && tiling->topK == 8 && k_ == 7168 && tiling->hiddenDim == 5120 &&
            tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
            params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
-           replica_.desc && replica_.desc[MegaMoeBalance::kReplicaCache] &&
+           replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] &&
            replica_.desc[MegaMoeBalance::kHomeExperts] == 8 && !replica_.OwnerPush();
 }
 

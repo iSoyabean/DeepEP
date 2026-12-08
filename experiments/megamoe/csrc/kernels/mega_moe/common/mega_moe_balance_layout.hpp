@@ -17,7 +17,7 @@ constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
-constexpr uint32_t kForwardDescriptorWords = 10;
+constexpr uint32_t kForwardDescriptorWords = 11;
 constexpr uint32_t kReplicaCacheLineWords = 8;
 constexpr uint32_t kCopyElements = 4096;
 
@@ -91,6 +91,7 @@ enum ForwardDescriptorWord : uint32_t {
     kAicWorkers = 7,
     kReplicaCache = 8,
     kPublicationOffset = 9,
+    kStagedUdmaPull = 10,
 };
 
 struct KernelConfig {

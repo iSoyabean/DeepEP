@@ -120,6 +120,8 @@ class SymmBuffer:
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable forwards retain independent states for their backwards.
+    With fused MXFP8 shared and redispatch, shared_weight_quant="2d" selects
+    32x32 block scales for the BF16 shared weights supplied to the operator.
     """
 
     def __init__(
@@ -144,6 +146,7 @@ class SymmBuffer:
         save_shared_gate_up: bool = True,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
+        shared_weight_quant: Literal["1d", "2d"] = "1d",
         flexbal: bool = False,
         flexbal_proportional: bool = False,
         flexbal_fixed_owner: bool = False,
@@ -223,6 +226,10 @@ class SymmBuffer:
                 if not w8a8_training or num_shared_experts != 1:
                     raise ValueError("Fused shared and redispatch requires one W8A8 training shared expert")
                 save_dispatched_x = False
+            if shared_weight_quant not in ("1d", "2d") or (
+                shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
+            ):
+                raise ValueError("2D shared weight quantization requires fused MXFP8 shared and redispatch")
             if type(dispatch_bf16) is not bool:
                 raise ValueError("dispatch_bf16 must be a bool")
             if type(save_shared_gate_up) is not bool:
@@ -364,6 +371,7 @@ class SymmBuffer:
         self.ranks_per_node = ranks_per_node
         self.save_shared_gate_up = save_shared_gate_up
         self.shared_precision = "bf16" if bf16 else shared_precision
+        self._shared_weight_quant = shared_weight_quant
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
         self.shared_forward = None
@@ -375,16 +383,19 @@ class SymmBuffer:
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
         self._mx_replica_scratch = None
-        self._udma_replica_cache = (
-            udma_stages == 31 and flexbal and fuse_shared_and_redispatch and not flexbal_owner_push
-            and size == 8 and ranks_per_node in (0, 8) and num_experts == 64 and num_topk == 8
+        self._w8a8_standalone = (
+            w8a8_training and flexbal and size == 8 and ranks_per_node in (0, 8)
+            and num_experts == 64 and num_topk == 8
             and num_max_tokens_per_rank == 4096 and hidden == 7168 and intermediate_hidden == 2560
-            and w8a8_training and num_shared_experts == 1 and shared_precision == "mxfp8"
+        )
+        self._p1_udma_replica_pipeline = (
+            self._w8a8_standalone and udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
+            and num_shared_experts == 1 and shared_precision == "mxfp8"
             and save_shared_gate_up and gmm1_save_type == "mxfp8" and not variable_token_counts
             and not save_dispatched_x and not dispatch_bf16
         )
         self._mx_shared_weight_planes = {}
-        self._mx_publications = {}
+        self._mx_publication = (0, (), ())
         self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._sequence = self._gradient_epoch = 0
@@ -749,7 +760,7 @@ class SymmBuffer:
                 self._balance = self.last_plan = None
             self._mx_replica_scratch = None
             self._mx_shared_weight_planes.clear()
-            self._mx_publications.clear()
+            self._mx_publication = (0, (), ())
             self._plan = self._plan_bs = self._plan_key = None
             self._w8a8_backward_plan = None
             self._graph_plans.clear()
