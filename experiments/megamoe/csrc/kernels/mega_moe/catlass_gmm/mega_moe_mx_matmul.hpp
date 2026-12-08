@@ -59,7 +59,7 @@ class CatlassMxMatmul {
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy,
         Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename TileCopy::LayoutTagL1A>,
-        bool(DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE), 2, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH)>;
+        bool(DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE), 2, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH), false>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
     uint32_t k_ = 0;
@@ -103,16 +103,39 @@ public:
     __aicore__ inline void PrefetchWeight(TB& b, TSB& sb, const BlockShape& shape)
     {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        if ((n_ == 7168 && k_ == 2560) || (n_ == 5120 && k_ == 7168)) {
+        if (k_ >= 64U && (k_ % 64U == 0U)) {
             const uint32_t cols = AscendC::Std::get<1>(shape);
             const uint32_t k = AscendC::Std::get<2>(shape);
-            if (cols != 256 || k != k_) return;
+            if (cols != 256U || k != k_) return;
             const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
             auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
             auto sv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
             auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
             auto st = tla::GetTile(sv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
             block_.PrefetchWeight(bt, st, cols, k);
+        }
+#endif
+    }
+
+    template <class TA, class TSA, class TB, class TSB>
+    __aicore__ inline void PrefetchTile(TA& a, TSA& sa, TB& b, TSB& sb, const BlockShape& shape)
+    {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        if (k_ >= 64U && (k_ % 64U == 0U)) {
+            const uint32_t rows = AscendC::Std::get<0>(shape);
+            const uint32_t cols = AscendC::Std::get<1>(shape);
+            const uint32_t k = AscendC::Std::get<2>(shape);
+            if (cols != 256U || k != k_) return;
+            const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
+            auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, k_));
+            auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, sk));
+            auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
+            auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
+            auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
+            auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, sk));
+            auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
+            auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
+            block_.PrefetchTile(at, sat, bt, sbt, rows, cols, k);
         }
 #endif
     }

@@ -96,12 +96,18 @@ __aicore__ inline void NotifyGmm2InputReady(const GMMAddrInfo& info, uint32_t sl
 #endif
 
 // 计算一个 Prefetch GMM1 tile 并直接写入 GM。
+struct EmptyMidTileCallback {
+    __aicore__ inline void operator()() const {}
+};
+
 template <typename BlockMmad, bool IsGmm1Interleaved, typename Config, typename TensorB, typename TensorScaleB,
-          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC>
+          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC,
+          typename MidTileCallback = EmptyMidTileCallback>
 __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Config& config, TensorB& gmB,
                                                   TensorScaleB& gmScaleB, TensorBias& gmBias, TensorC& gmC,
                                                   const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
-                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA)
+                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA,
+                                                  MidTileCallback&& onAfterGate = {})
 {
     typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                Get<K_VALUE>(actualShape), 0};
@@ -114,6 +120,7 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
         auto tensorBlockGm =
             gmC.Slice(Te::MakeCoord(mLoc, nLoc), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
+        onAfterGate();
     } else {
         for (uint32_t weightBlock = 0; weightBlock < ACTIVATION_N_HALF; ++weightBlock) {
             uint32_t nOffset = nLoc + weightBlock * config.outputN;
@@ -124,6 +131,19 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
             auto tensorBlockGm = gmC.Slice(Te::MakeCoord(mLoc, nOffset),
                                            Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
             blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+            if (weightBlock + 1U < ACTIVATION_N_HALF) {
+                uint32_t nextNOffset = nLoc + (weightBlock + 1U) * config.outputN;
+                auto nextB = gmB.Slice(Te::MakeCoord(kLoc, nextNOffset),
+                                       Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+                auto nextSB = gmScaleB.Slice(Te::MakeCoord(0, nextNOffset),
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+                blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, nextB, nextSB, singleShape);
+            }
+#endif
+            if (weightBlock == 0U) {
+                onAfterGate();
+            }
         }
     }
 }
@@ -177,6 +197,27 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     auto& blockMmad = blockMmadContext->blockMmad;
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    const bool eagerPublish = gmmAddrInfo.eagerPublish;
+    uint32_t pendingLoops[4];
+    uint32_t pendingCount = 0U;
+    bool hasPendingFix = false;
+    uint32_t pendingLoop = 0U;
+    uint32_t fixSlot = 0U;
+    auto retirePendingFix = [&]() __aicore__ {
+        if (!hasPendingFix) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
+        hasPendingFix = false;
+    };
+    auto flushBatched = [&]() __aicore__ {
+        if (pendingCount == 0U) return;
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
+            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[pi]);
+        }
+        pendingCount = 0U;
+    };
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
@@ -207,28 +248,69 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 #endif
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
+            if (eagerPublish) retirePendingFix();
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
             lastWaveWaited = waveIdx;
         }
-        Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
-                                                                 workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
-                                                                 kLoc, gmBlockA, gmBlockScaleA);
+        if (eagerPublish) {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA, retirePendingFix);
+        } else {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA);
+        }
+        const uint32_t nextIdx = loopIdx + config.blockNum;
+        bool nextInputReady = false;
+        if (nextIdx < tileNum) {
+            const auto nextCoord = workSet.scheduler.GetBlockCoord(nextIdx);
+            const uint32_t nextMLoc = Get<M_VALUE>(nextCoord);
+            const uint32_t nextWave = nextMLoc / config.tileM;
+            const uint32_t nextTarget =
+                (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
+            nextInputReady = (nextWave == waveIdx) || IsShared ||
+                             (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
+                              AscendC::ReadGmByPassDCache(
+                                  gmmAddrInfo.dispatchToGmm1Flag +
+                                  static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
+                                  static_cast<int32_t>(nextTarget));
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        const uint32_t next = loopIdx + config.blockNum;
-        if (next < tileNum) {
-            const auto coord = workSet.scheduler.GetBlockCoord(next);
-            const auto actual = workSet.scheduler.GetBlockShape(coord);
-            auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(coord), Get<N_VALUE>(coord)),
+            const auto actual = workSet.scheduler.GetBlockShape(nextCoord);
+            auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
                 Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
-            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(coord)),
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(nextCoord)),
                 Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
             typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
-            blockMmad.PrefetchWeight(b, sb, shape);
-        }
+            if (nextInputReady) {
+                auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
+                    Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
+                auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
+                    Te::MakeShape(Get<M_VALUE>(actual), config.scaleK));
+                blockMmad.PrefetchTile(na, nsa, b, sb, shape);
+            } else {
+                blockMmad.PrefetchWeight(b, sb, shape);
+            }
 #endif
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        }
+        if (eagerPublish) {
+            retirePendingFix();
+            fixSlot ^= 1U;
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingLoop = loopIdx;
+            hasPendingFix = true;
+        } else {
+            pendingLoops[pendingCount++] = loopIdx;
+            if (pendingCount < 2U && nextInputReady) {
+                continue;
+            }
+            flushBatched();
+        }
+    }
+    if (eagerPublish) {
+        retirePendingFix();
+    } else {
+        flushBatched();
     }
 }
 

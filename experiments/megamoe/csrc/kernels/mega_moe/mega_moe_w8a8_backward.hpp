@@ -97,6 +97,39 @@ private:
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
+    __aicore__ inline uint32_t RotatedStart(uint32_t offset) const
+    {
+        const uint32_t w = GetBlockNum();
+        return (GetBlockIdx() + w - (offset % w)) % w;
+    }
+    __aicore__ inline uint32_t ActiveExpertsBefore(uint32_t e) const
+    {
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < e; ++i) {
+            if (Rows(i)) ++cnt;
+        }
+        return cnt;
+    }
+    __aicore__ inline uint32_t Dw2Start(uint32_t e) const
+    {
+        const uint32_t jobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
+        return RotatedStart(ActiveExpertsBefore(e) * jobs);
+    }
+    __aicore__ inline uint32_t Dw1Start(uint32_t e) const
+    {
+        const uint32_t jobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
+        return RotatedStart((GetBlockNum() / 2U) + ActiveExpertsBefore(e) * jobs);
+    }
+    __aicore__ inline uint32_t DxStart(uint32_t e) const
+    {
+        uint32_t tiles = 0;
+        const uint32_t nTiles = (a.hidden + 255U) / 256U;
+        for (uint32_t i = 0; i < e; ++i) {
+            const uint32_t m = Rows(i);
+            if (m) tiles += ((m + 255U) / 256U) * nTiles;
+        }
+        return RotatedStart(tiles);
+    }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile();
@@ -135,9 +168,29 @@ private:
     {
         return ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(p) + i);
     }
+    static constexpr uint32_t kMaxCachedExperts = 32;
+    uint32_t cachedOffsets_[kMaxCachedExperts + 1]{};
+    uint32_t cachedPadBegins_[kMaxCachedExperts + 1]{};
+    bool hasCachedOffsets_ = false;
+    __aicore__ inline void InitExpertOffsetCache()
+    {
+        if (a.experts <= kMaxCachedExperts) {
+            uint32_t padSum = 0;
+            for (uint32_t i = 0; i <= a.experts; ++i) {
+                cachedOffsets_[i] = static_cast<uint32_t>(I32(a.offsets, i));
+                cachedPadBegins_[i] = padSum;
+                if (i < a.experts) {
+                    const uint32_t nextOff = static_cast<uint32_t>(I32(a.offsets, i + 1));
+                    const uint32_t r = nextOff - cachedOffsets_[i];
+                    padSum += (r + 63U) / 64U * 64U;
+                }
+            }
+            hasCachedOffsets_ = true;
+        }
+    }
     __aicore__ inline uint32_t Begin(uint32_t e) const
     {
-        return I32(a.offsets, e);
+        return hasCachedOffsets_ ? cachedOffsets_[e] : static_cast<uint32_t>(I32(a.offsets, e));
     }
     __aicore__ inline uint32_t Rows(uint32_t e) const
     {
@@ -157,6 +210,7 @@ private:
     }
     __aicore__ inline uint32_t PadBegin(uint32_t e) const
     {
+        if (hasCachedOffsets_) return cachedPadBegins_[e];
         uint32_t sum = 0;
         for (uint32_t i = 0; i < e; ++i) sum += (Rows(i) + 63) / 64 * 64;
         return sum;
@@ -231,7 +285,7 @@ private:
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, bool drain);
     __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
-    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums);
+    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);
@@ -408,10 +462,44 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
 #endif
         {
             const uint64_t src = reinterpret_cast<uint64_t>(Peer(rank, peerOffset));
-            // The map starts at or above 32 KiB. Gather independent source rows
-            // into packed UB, then write their contiguous expert interval once.
+            // Adaptive HBM-budgeted FetchRows: below 160 MiB/rank dispatch footprint, AIC has spare HBM
+            // bandwidth so 2 x 64 KiB ping-pong accelerates transport; above 160 MiB/rank, gentle 32 KiB
+            // single-buffering avoids throttling 92-94% MFU concurrent AIC GEMMs.
+            const bool aggressivePingPong =
+                (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL) && (rowBytes <= 64U * 1024U) && (rowBytes % 32 == 0);
             constexpr uint32_t gatherBytes = 32U * 1024U;
-            if (rowBytes > gatherBytes || rowBytes % 32 != 0) {
+            if (aggressivePingPong) {
+                constexpr uint32_t ppBytes = 64U * 1024U;
+                GlobalTensor<uint8_t> input, output;
+                input.SetGlobalBuffer(Addr(src));
+                output.SetGlobalBuffer(Addr(dst));
+                input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID4>();
+                MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID4>();
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                const uint32_t maxBatch = ppBytes / rowBytes;
+                uint32_t slot = 0U;
+                for (uint32_t row = first; row < end; slot ^= 1U) {
+                    const auto ev = slot ? EVENT_ID5 : EVENT_ID4;
+                    LocalTensor<uint8_t> packed{TPosition::VECIN, slot * ppBytes, ppBytes};
+                    const uint32_t batch = end - row < maxBatch ? end - row : maxBatch;
+                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                    for (uint32_t i = 0; i < batch; ++i) {
+                        const uint64_t offset = uint64_t(sourceRow(row - first + i)) * rowBytes;
+                        DataCopy(packed[i * rowBytes], input[offset], rowBytes);
+                    }
+                    SetFlag<HardEvent::MTE2_MTE3>(ev);
+                    WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                    DataCopy(output[uint64_t(row) * rowBytes], packed, batch * rowBytes);
+                    SetFlag<HardEvent::MTE3_MTE2>(ev);
+                    row += batch;
+                }
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID4);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID5);
+                MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
+            } else if (rowBytes > gatherBytes || rowBytes % 32 != 0) {
                 for (uint32_t row = first; row < end; ++row)
                     Copy(dst + uint64_t(row) * rowBytes, src + uint64_t(sourceRow(row - first)) * rowBytes, rowBytes);
             } else {
@@ -450,7 +538,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
     GlobalTensor<int32_t> maps;
     maps.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     maps.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    LocalTensor<int32_t> records{TPosition::VECIN, 2 * chunkBytes, batchRows * a.mapStride};
+    LocalTensor<int32_t> records{TPosition::VECIN, 228 * 1024, batchRows * a.mapStride};
     const auto copyBatch = [&](uint32_t begin, uint32_t rows) __aicore__ {
         const DataCopyExtParams mapCopy{1, rows * a.mapStride * uint32_t(sizeof(int32_t)), 0, 0, 0};
         SyncFunc<HardEvent::S_MTE2>();
@@ -630,7 +718,19 @@ __aicore__ inline void FusedTrain::Combine(bool backward)
 // published once, instead of exporting FP32 partials and syncing every strip.
 __aicore__ inline void FusedTrain::Backward()
 {
+    InitExpertOffsetCache();
+    int64_t oriCtrl = 0;
+    if constexpr (g_coreType == AIV) {
+        oriCtrl = GetCtrlSpr<60, 60>();
+        if (oriCtrl != 0) SetCtrlSpr<60, 60>(0);
+    }
     BackwardPipeline();
+    if constexpr (g_coreType == AIV) {
+        if (oriCtrl != 0) {
+            SyncFunc<HardEvent::V_S>();
+            SetCtrlSpr<60, 60>(oriCtrl);
+        }
+    }
 }
 #include "stage/mega_moe_w8a8_unpermute_backward.hpp"
 #include "stage/mega_moe_w8a8_vector_backward.hpp"

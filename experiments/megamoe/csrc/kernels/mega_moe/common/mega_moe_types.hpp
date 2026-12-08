@@ -129,6 +129,7 @@ struct GMMAddrInfo {
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;
     void* routedA8W4Pipeline = nullptr;
+    bool eagerPublish = false;
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;
 #ifdef DEEPEP_MEGAMOE_TIMER

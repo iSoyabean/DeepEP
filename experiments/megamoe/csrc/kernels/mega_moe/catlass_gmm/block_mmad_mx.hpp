@@ -32,7 +32,8 @@ template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class E
           class ElementC_, class ElementBias_, class TileCopy_,
           class TileMmad_ =
               Gemm::Tile::TileMmadTla<typename DispatchPolicy_::ArchTag, ElementA_, typename TileCopy_::LayoutTagL1A>,
-          bool IndependentScale_ = false, uint32_t ScaleStages_ = 2, bool WeightPrefetch_ = false>
+          bool IndependentScale_ = false, uint32_t ScaleStages_ = 2, bool WeightPrefetch_ = false,
+          bool TwoStepLookahead_ = false>
 struct MegaMoeBlockMmadMx {
 public:
     using DispatchPolicy = DispatchPolicy_;
@@ -94,6 +95,8 @@ public:
     static constexpr uint32_t L1_SCALE_FACTOR_K = DispatchPolicy::L1_SCALE_FACTOR_K;
     static constexpr bool INDEPENDENT_SCALE = IndependentScale_;
     static constexpr bool WEIGHT_PREFETCH = INDEPENDENT_SCALE && WeightPrefetch_;
+    static constexpr bool TWO_STEP_LOOKAHEAD =
+        TwoStepLookahead_ && INDEPENDENT_SCALE && (L1A_STAGES >= 3) && (L1_SCALE_FACTOR_K >= 2) && (ScaleStages_ >= 2);
     static constexpr uint32_t SFA_STAGES = INDEPENDENT_SCALE ? ScaleStages_ : L1A_STAGES;
     static constexpr uint32_t SFB_STAGES = INDEPENDENT_SCALE ? ScaleStages_ : L1B_STAGES;
     static constexpr uint32_t SF_EVENT_BASE = L1A_STAGES + L1B_STAGES;
@@ -268,9 +271,10 @@ public:
             using LoadSB = typename TileCopy::template CopyGmToL1MxScaleB<TensorScaleB>;
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
             auto dst = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
-            auto src = GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(min(k, L1_TILE_K), n));
+            const uint32_t kL1 = min(k, L1_TILE_K);
+            auto src = GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(kL1, n));
             LoadB{}(dst, src);
-            InitZeroInL1B(dst, tla::MakeShape(min(k, L1_TILE_K), n));
+            if (kL1 < L1_TILE_K) InitZeroInL1B(dst, tla::MakeShape(kL1, n));
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(SF_EVENT_BASE + l1MxScaleAListId);
             auto ds = tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
             auto ss = GetTile(sb, tla::MakeCoord(0, 0),
@@ -279,6 +283,49 @@ public:
             primedB_ = reinterpret_cast<uint64_t>(b.data().GetPhyAddr());
             primedSB_ = reinterpret_cast<uint64_t>(sb.data().GetPhyAddr());
             primedN_ = n; primedK_ = k;
+            tilePrimed_ = false;
+            weightPrimed_ = true;
+        }
+#endif
+    }
+    template <class TensorA, class TensorScaleA, class TensorB, class TensorScaleB>
+    CATLASS_DEVICE void PrefetchTile(TensorA& a, const TensorScaleA& sa,
+                                     TensorB& b, const TensorScaleB& sb,
+                                     uint32_t m, uint32_t n, uint32_t k)
+    {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        if constexpr (WEIGHT_PREFETCH) {
+            if (weightPrimed_) return;
+            using LoadA = typename TileCopy::template CopyGmToL1A<TensorA>;
+            using LoadSA = typename TileCopy::template CopyGmToL1MxScaleA<TensorScaleA>;
+            using LoadB = typename TileCopy::template CopyGmToL1B<TensorB>;
+            using LoadSB = typename TileCopy::template CopyGmToL1MxScaleB<TensorScaleB>;
+            const uint32_t kL1 = min(k, L1_TILE_K);
+            const uint32_t kSF = CeilDiv<MX_SCALE_GROUP_NUM>(min(k, L1_TILE_K * L1_SCALE_FACTOR_K));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+            auto dstA = tla::MakeTensor(l1ATensorList[l1AListId], L1A_LAYOUT, Arch::PositionL1{});
+            auto srcA = GetTile(a, tla::MakeCoord(0, 0), tla::MakeShape(m, kL1));
+            LoadA{}(dstA, srcA);
+            if (kL1 < L1_TILE_K) InitZeroInL1A(dstA, tla::MakeShape(m, kL1));
+            auto dstB = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
+            auto srcB = GetTile(b, tla::MakeCoord(0, 0), tla::MakeShape(kL1, n));
+            LoadB{}(dstB, srcB);
+            if (kL1 < L1_TILE_K) InitZeroInL1B(dstB, tla::MakeShape(kL1, n));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(SF_EVENT_BASE + l1MxScaleAListId);
+            auto dsA = tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], L1SCALEA_LAYOUT, Arch::PositionL1{});
+            auto ssA = GetTile(sa, tla::MakeCoord(0, 0), tla::MakeShape(m, kSF));
+            LoadSA{}(dsA, ssA);
+            auto dsB = tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
+            auto ssB = GetTile(sb, tla::MakeCoord(0, 0), tla::MakeShape(kSF, n));
+            LoadSB{}(dsB, ssB);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+            primedA_ = reinterpret_cast<uint64_t>(a.data().GetPhyAddr());
+            primedSA_ = reinterpret_cast<uint64_t>(sa.data().GetPhyAddr());
+            primedB_ = reinterpret_cast<uint64_t>(b.data().GetPhyAddr());
+            primedSB_ = reinterpret_cast<uint64_t>(sb.data().GetPhyAddr());
+            primedM_ = m; primedN_ = n; primedK_ = k;
+            tilePrimed_ = true;
             weightPrimed_ = true;
         }
 #endif
@@ -289,12 +336,13 @@ public:
         if constexpr (WEIGHT_PREFETCH) {
             if (!weightPrimed_) return;
             // Retire queued copies before returning both unused ring credits.
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+            if (!tilePrimed_) AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+            if (!tilePrimed_) AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(SF_EVENT_BASE + l1MxScaleAListId);
+            tilePrimed_ = false;
             weightPrimed_ = false;
         }
 #endif
@@ -344,12 +392,25 @@ public:
                                    TensorBias const& tensorBias = {})
     {
         bool weightPrimed = false;
+        bool fullTilePrimed = false;
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
         if constexpr (WEIGHT_PREFETCH) {
-            weightPrimed = weightPrimed_ && primedB_ == reinterpret_cast<uint64_t>(tensorB.data().GetPhyAddr()) &&
-                primedSB_ == reinterpret_cast<uint64_t>(tensorMxScaleB.data().GetPhyAddr()) &&
-                primedN_ == actualShape.n() && primedK_ == actualShape.k();
-            if (!weightPrimed) DiscardWeightPrefetch();
+            if (weightPrimed_ && tilePrimed_) {
+                fullTilePrimed =
+                    primedA_ == reinterpret_cast<uint64_t>(tensorA.data().GetPhyAddr()) &&
+                    primedSA_ == reinterpret_cast<uint64_t>(tensorMxScaleA.data().GetPhyAddr()) &&
+                    primedB_ == reinterpret_cast<uint64_t>(tensorB.data().GetPhyAddr()) &&
+                    primedSB_ == reinterpret_cast<uint64_t>(tensorMxScaleB.data().GetPhyAddr()) &&
+                    primedM_ == actualShape.m() && primedN_ == actualShape.n() && primedK_ == actualShape.k();
+                if (!fullTilePrimed) DiscardWeightPrefetch();
+                weightPrimed = fullTilePrimed;
+            } else if (weightPrimed_) {
+                weightPrimed = primedB_ == reinterpret_cast<uint64_t>(tensorB.data().GetPhyAddr()) &&
+                    primedSB_ == reinterpret_cast<uint64_t>(tensorMxScaleB.data().GetPhyAddr()) &&
+                    primedN_ == actualShape.n() && primedK_ == actualShape.k();
+                if (!weightPrimed) DiscardWeightPrefetch();
+            }
+            tilePrimed_ = false;
             weightPrimed_ = false;
         }
 #endif
@@ -392,9 +453,10 @@ public:
 
         uint32_t kL1Actual = min(kBlockActual, L1_TILE_K);
         uint32_t const kL1ScaleActual = min(kBlockActual, L1_TILE_K * L1_SCALE_FACTOR_K);
-        // load first matrix A tile from GM to L1
-        if (!weightPrimed) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+        // load first matrix A tile from GM to L1 (skip if PrefetchTile already loaded A+SA+B+SB)
         auto tensorL1A = tla::MakeTensor(l1ATensorList[l1AListId], L1A_LAYOUT, Arch::PositionL1{});
+        if (!fullTilePrimed) {
+        if (!weightPrimed) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
         auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, 0), tla::MakeShape(mBlockActual, kL1Actual));
         if constexpr (ENABLE_L1_RESIDENT) {
             // If the currently loaded GM pointer and block coordinates are the same as the last loaded ones,
@@ -413,7 +475,8 @@ public:
         }
 
         // Init Zero for k axis
-        InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, kL1Actual));
+        if (kL1Actual < L1_TILE_K) InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, kL1Actual));
+        }
 
         if constexpr (!INDEPENDENT_SCALE) {
         // load mxScaleA tile from GM to L1 (up to L1_SCALE_FACTOR_K L1 K strips per GM fetch)
@@ -450,10 +513,11 @@ public:
         }
 
         // Init Zero for k axis
-        InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
+        if (kL1Actual < L1_TILE_K) InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
 
         }
 
+        if (!fullTilePrimed) {
         if constexpr (INDEPENDENT_SCALE) {
             // Publish both data operands before acquiring the SF credit.
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
@@ -478,6 +542,7 @@ public:
         if constexpr (INDEPENDENT_SCALE) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
         }
+        }
 
         if constexpr (!INDEPENDENT_SCALE) AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
 
@@ -499,14 +564,75 @@ public:
         uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
         uint32_t const kL1ScaleLoop = CeilDiv<L1_SCALE_FACTOR_K>(kL1Loop);
         uint32_t const l1ScaleTileK = L1_TILE_K * L1_SCALE_FACTOR_K;
+        if constexpr (TWO_STEP_LOOKAHEAD) {
+            // Prime stage k = 1 into the second L1 data slot before entering the K loop so
+            // MTE2 stays 2 K-strips ahead of MMAD using all 3 allocated L1 stages.
+            if (kL1Loop >= 2U) {
+                uint32_t l1AListId1 = (l1AListId + 1U < L1A_STAGES) ? (l1AListId + 1U) : 0U;
+                uint32_t l1BListId1 = (l1BListId + 1U < L1B_STAGES) ? (l1BListId + 1U) : 0U;
+                uint32_t kL1Actual1 = (1U < kL1Loop - 1U) ? L1_TILE_K : (kBlockActual - L1_TILE_K);
+                auto l1ATensor1 = tla::MakeTensor(l1ATensorList[l1AListId1], L1A_LAYOUT, Arch::PositionL1{});
+                auto l1BTensor1 = tla::MakeTensor(l1BTensorList[l1BListId1], L1B_LAYOUT, Arch::PositionL1{});
+                auto tileA1 = GetTile(tensorA, tla::MakeCoord(0, L1_TILE_K), tla::MakeShape(mBlockActual, kL1Actual1));
+                auto tileB1 = GetTile(tensorB, tla::MakeCoord(L1_TILE_K, 0), tla::MakeShape(kL1Actual1, nBlockActual));
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId1]);
+                copyGmToL1A(l1ATensor1, tileA1);
+                if (kL1Actual1 < L1_TILE_K) InitZeroInL1A(l1ATensor1, tla::MakeShape(mL1Actual, kL1Actual1));
+                copyGmToL1B(l1BTensor1, tileB1);
+                if (kL1Actual1 < L1_TILE_K) InitZeroInL1B(l1BTensor1, tla::MakeShape(kL1Actual1, nL1Actual));
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId1]);
+            }
+        }
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; kL1Idx++) {
             uint32_t l1AListIdNext = (l1AListId + 1 < L1A_STAGES) ? (l1AListId + 1) : 0;
             uint32_t l1BListIdNext = (l1BListId + 1 < L1B_STAGES) ? (l1BListId + 1) : 0;
             uint32_t l1MxScaleAListIdNext = (l1MxScaleAListId + 1 < SFA_STAGES) ? (l1MxScaleAListId + 1) : 0;
             uint32_t l1MxScaleBListIdNext = (l1MxScaleBListId + 1 < SFB_STAGES) ? (l1MxScaleBListId + 1) : 0;
             uint32_t kL1ActualNext{0};
-            // preload next tile from GM to L1
-            if (kL1Idx < kL1Loop - 1) {
+            if constexpr (TWO_STEP_LOOKAHEAD) {
+                kL1Actual = (kL1Idx < kL1Loop - 1U) ? L1_TILE_K : (kBlockActual - kL1Idx * L1_TILE_K);
+                if (kL1Idx + 2U < kL1Loop) {
+                    uint32_t kL1IdxPref = kL1Idx + 2U;
+                    uint32_t l1AListIdPref =
+                        (l1AListId + 2U < L1A_STAGES) ? (l1AListId + 2U) : (l1AListId + 2U - L1A_STAGES);
+                    uint32_t l1BListIdPref =
+                        (l1BListId + 2U < L1B_STAGES) ? (l1BListId + 2U) : (l1BListId + 2U - L1B_STAGES);
+                    uint32_t kL1ActualPref =
+                        (kL1IdxPref < kL1Loop - 1U) ? L1_TILE_K : (kBlockActual - kL1IdxPref * L1_TILE_K);
+                    auto l1ATensorPref = tla::MakeTensor(l1ATensorList[l1AListIdPref], L1A_LAYOUT, Arch::PositionL1{});
+                    auto l1BTensorPref = tla::MakeTensor(l1BTensorList[l1BListIdPref], L1B_LAYOUT, Arch::PositionL1{});
+                    auto tileAPref = GetTile(tensorA, tla::MakeCoord(0, kL1IdxPref * L1_TILE_K),
+                                             tla::MakeShape(mBlockActual, kL1ActualPref));
+                    auto tileBPref = GetTile(tensorB, tla::MakeCoord(kL1IdxPref * L1_TILE_K, 0),
+                                             tla::MakeShape(kL1ActualPref, nBlockActual));
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListIdPref]);
+                    copyGmToL1A(l1ATensorPref, tileAPref);
+                    if (kL1ActualPref < L1_TILE_K) InitZeroInL1A(l1ATensorPref, tla::MakeShape(mL1Actual, kL1ActualPref));
+                    copyGmToL1B(l1BTensorPref, tileBPref);
+                    if (kL1ActualPref < L1_TILE_K) InitZeroInL1B(l1BTensorPref, tla::MakeShape(kL1ActualPref, nL1Actual));
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListIdPref]);
+                    if (kL1IdxPref % L1_SCALE_FACTOR_K == 0U) {
+                        uint32_t kL1ScaleIdxPref = kL1IdxPref / L1_SCALE_FACTOR_K;
+                        uint32_t kL1MxScaleActualPref = (kL1ScaleIdxPref < kL1ScaleLoop - 1U)
+                                                            ? l1ScaleTileK
+                                                            : (kBlockActual - kL1ScaleIdxPref * l1ScaleTileK);
+                        auto tensorL1MxScaleA_pre = tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListIdNext],
+                                                                    L1SCALEA_LAYOUT, Arch::PositionL1{});
+                        auto tensorTileMxScaleA = GetTile(
+                            tensorMxScaleA, tla::MakeCoord(0, kL1ScaleIdxPref * l1ScaleTileK / MX_SCALE_GROUP_NUM),
+                            tla::MakeShape(mBlockActual, CeilDiv<MX_SCALE_GROUP_NUM>(kL1MxScaleActualPref)));
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(SF_EVENT_BASE + l1MxScaleAListIdNext);
+                        copyGmToL1MxScaleA(tensorL1MxScaleA_pre, tensorTileMxScaleA);
+                        auto tensorL1MxScaleB_pre = tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListIdNext],
+                                                                    L1SCALEB_LAYOUT, Arch::PositionL1{});
+                        auto tensorTileMxScaleB = GetTile(
+                            tensorMxScaleB, tla::MakeCoord(kL1ScaleIdxPref * l1ScaleTileK / MX_SCALE_GROUP_NUM, 0),
+                            tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL1MxScaleActualPref), nBlockActual));
+                        copyGmToL1MxScaleB(tensorL1MxScaleB_pre, tensorTileMxScaleB);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListIdNext);
+                    }
+                }
+            } else if (kL1Idx < kL1Loop - 1) {
                 uint32_t kL1IdxNext = kL1Idx + 1;
                 kL1ActualNext = (kL1IdxNext < kL1Loop - 1) ? L1_TILE_K : (kBlockActual - kL1IdxNext * L1_TILE_K);
 
@@ -540,7 +666,7 @@ public:
                 }
 
                 // Init Zero for k axis
-                InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, kL1ActualNext));
+                if (kL1ActualNext < L1_TILE_K) InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, kL1ActualNext));
 
                 if constexpr (!INDEPENDENT_SCALE) {
                 if (kL1IdxNext % L1_SCALE_FACTOR_K == 0) {
@@ -582,7 +708,7 @@ public:
                 }
 
                 // Init Zero for k axis
-                InitZeroInL1B(tensorL1B, tla::MakeShape(kL1ActualNext, nL1Actual));
+                if (kL1ActualNext < L1_TILE_K) InitZeroInL1B(tensorL1B, tla::MakeShape(kL1ActualNext, nL1Actual));
 
                 if constexpr (INDEPENDENT_SCALE) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListIdNext]);
@@ -875,8 +1001,9 @@ protected:
 
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
     bool weightPrimed_ = false;
-    uint64_t primedB_ = 0, primedSB_ = 0;
-    uint32_t primedN_ = 0, primedK_ = 0;
+    bool tilePrimed_ = false;
+    uint64_t primedA_ = 0, primedSA_ = 0, primedB_ = 0, primedSB_ = 0;
+    uint32_t primedM_ = 0, primedN_ = 0, primedK_ = 0;
 #endif
     // Multi-stage tensors list
     AscendC::LocalTensor<ElementA> l1ATensorList[L1A_STAGES];

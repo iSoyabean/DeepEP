@@ -311,6 +311,145 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     GlobalTensor<bfloat16_t> output;
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
 
+    if constexpr (CombineMode == COMBINE_NO_QUANT && TopkWeightsPrefetch) {
+        const uint32_t H = common.tokenHiddenDim;
+        if (common.sharedExpertNum == 0U && H <= 8192U && ((H * sizeof(bfloat16_t)) % 32U == 0U)) {
+            // Fast pipelined multi-row burst Unpermute (224 KiB <= 248 KiB UB):
+            // [0, 56K): in0, [56K, 112K): in1, [112K, 144K): temp, [144K, 176K): sum,
+            // [176K, 208K): out0/1, [208K, 224K): sharedBuf.
+            constexpr uint32_t kInSlotBytes = 57344U;
+            expandedX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            LocalTensor<float> temp{TPosition::VECCALC, 114688U, 8192U};
+            LocalTensor<float> sum{TPosition::VECCALC, 147456U, 8192U};
+            LocalTensor<bfloat16_t> sharedBuf{TPosition::VECIN, 212992U, 8192U};
+            GlobalTensor<bfloat16_t> sharedGm;
+            if (context.sharedOutput) {
+                sharedGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(context.sharedOutput));
+            }
+            const uint32_t maxBurst = kInSlotBytes / (H * static_cast<uint32_t>(sizeof(bfloat16_t)));
+            const uint32_t halfTopk = (common.topK + 1U) / 2U;
+            const uint32_t burst = maxBurst >= halfTopk ? halfTopk : (maxBurst >= 1U ? maxBurst : 1U);
+            const uint32_t chunks = (common.topK + burst - 1U) / burst;
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            const uint32_t sharedTarget = CeilDiv(H, 256U);
+            const uint32_t numGroups = (common.tokenNum + 255U) / 256U;
+            uint32_t outSlot = 0U;
+            auto loadTokenChunk = [&](uint32_t tok, uint32_t cIdx) __aicore__ {
+                const uint32_t slot = cIdx & 1U;
+                const auto id = slot ? EVENT_ID1 : EVENT_ID0;
+                const uint32_t kStart = cIdx * burst;
+                const uint32_t kTake = common.topK - kStart < burst ? common.topK - kStart : burst;
+                LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kInSlotBytes,
+                                              kInSlotBytes / sizeof(bfloat16_t)};
+                WaitFlag<HardEvent::V_MTE2>(id);
+                DataCopy(input, expandedX[(static_cast<uint64_t>(tok) * common.topK + kStart) * H], kTake * H);
+                SetFlag<HardEvent::MTE2_V>(id);
+            };
+            for (uint32_t g = 0U; g < numGroups; ++g) {
+                const uint32_t gBase = g * 256U;
+                const uint32_t gCount = common.tokenNum - gBase < 256U ? common.tokenNum - gBase : 256U;
+                const WorkRange gRange =
+                    TilingByJobContext(gCount, context.job.jobIndex, context.job.totalJobs, 1U);
+                if (gRange.count == 0U) continue;
+                bool groupReady = !context.sharedDownReady;
+                const bool continuousTwoChunk = (chunks == 2U);
+                if (continuousTwoChunk) {
+                    const uint32_t firstTok = gBase + gRange.start;
+                    loadTokenChunk(firstTok, 0U);
+                    loadTokenChunk(firstTok, 1U);
+                }
+                for (uint32_t i = 0U; i < gRange.count; ++i, outSlot ^= 1U) {
+                    const uint32_t tokenIdx = gBase + gRange.start + i;
+                    LocalTensor<bfloat16_t> outBuf{TPosition::VECOUT, 180224U + outSlot * 16384U, 8192U};
+                    const auto outId = outSlot ? EVENT_ID1 : EVENT_ID0;
+                    bool sharedIssued = false;
+                    if (context.sharedOutput) {
+                        if (!groupReady &&
+                            ReadGmByPassDCache(context.sharedDownReady + g * INT_CACHELINE) >= int32_t(sharedTarget)) {
+                            groupReady = true;
+                        }
+                        if (groupReady) {
+                            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                            DataCopy(sharedBuf, sharedGm[static_cast<uint64_t>(tokenIdx) * H], H);
+                            SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+                            sharedIssued = true;
+                        }
+                    }
+                    if (!continuousTwoChunk) {
+                        for (uint32_t c = 0; c < (chunks < 2U ? chunks : 2U); ++c) loadTokenChunk(tokenIdx, c);
+                    }
+                    WaitFlag<HardEvent::MTE3_V>(outId);
+                    for (uint32_t c = 0; c < chunks; ++c) {
+                        const uint32_t slot = c & 1U;
+                        const auto id = slot ? EVENT_ID1 : EVENT_ID0;
+                        const uint32_t kStart = c * burst;
+                        const uint32_t kTake = common.topK - kStart < burst ? common.topK - kStart : burst;
+                        LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kInSlotBytes,
+                                                      kInSlotBytes / sizeof(bfloat16_t)};
+                        WaitFlag<HardEvent::MTE2_V>(id);
+                        for (uint32_t j = 0; j < kTake; ++j) {
+                            if (kStart + j == 0U) {
+                                Cast(sum, input[j * H], RoundMode::CAST_NONE, H);
+                                PipeBarrier<PIPE_V>();
+                            } else {
+                                Cast(temp, input[j * H], RoundMode::CAST_NONE, H);
+                                PipeBarrier<PIPE_V>();
+                                Add(sum, sum, temp, H);
+                                PipeBarrier<PIPE_V>();
+                            }
+                        }
+                        SetFlag<HardEvent::V_MTE2>(id);
+                        if (continuousTwoChunk) {
+                            if (i + 1U < gRange.count) loadTokenChunk(tokenIdx + 1U, c);
+                        } else if (c + 2U < chunks) {
+                            loadTokenChunk(tokenIdx, c + 2U);
+                        }
+                    }
+                    if (context.sharedOutput) {
+                        if (!sharedIssued) {
+                            if (!groupReady) {
+                                WaitUntilGmFlagAtLeast(context.sharedDownReady + g * INT_CACHELINE, sharedTarget);
+                                groupReady = true;
+                            }
+                            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                            DataCopy(sharedBuf, sharedGm[static_cast<uint64_t>(tokenIdx) * H], H);
+                            SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+                        }
+                        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+                        // Bit-exact BF16(FP32(BF16(sum)) + FP32(shared)) via full-width vector ops.
+                        Cast(outBuf, sum, RoundMode::CAST_RINT, H);
+                        PipeBarrier<PIPE_V>();
+                        Cast(sum, outBuf, RoundMode::CAST_NONE, H);
+                        Cast(temp, sharedBuf, RoundMode::CAST_NONE, H);
+                        PipeBarrier<PIPE_V>();
+                        SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                        Add(sum, sum, temp, H);
+                        PipeBarrier<PIPE_V>();
+                        Cast(outBuf, sum, RoundMode::CAST_RINT, H);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        Cast(outBuf, sum, RoundMode::CAST_RINT, H);
+                    }
+                    SetFlag<HardEvent::V_MTE3>(outId);
+                    WaitFlag<HardEvent::V_MTE3>(outId);
+                    DataCopy(output[static_cast<uint64_t>(tokenIdx) * H], outBuf, H);
+                    SetFlag<HardEvent::MTE3_V>(outId);
+                }
+            }
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
+    }
+
     constexpr TEventID outputBufferEvent = EVENT_ID0;
     SetFlag<HardEvent::MTE3_V>(outputBufferEvent);
     for (int32_t batchTokenOffset = 0; batchTokenOffset < jobLen; batchTokenOffset += bufferConfig.tokensPerBatch) {

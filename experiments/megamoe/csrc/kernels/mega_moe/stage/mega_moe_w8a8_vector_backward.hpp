@@ -24,8 +24,10 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.baseM = 128;
     args.baseN = 256;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     args.savedGateUpMode = a.saveMode;
     args.topkWeightType = a.topkWeightType;
+    args.aggressivePipe = aggressivePipe;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
     swi.UpdateNextProblem({0, a.ffn * 2, a.hidden, 0});
@@ -45,8 +47,17 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         // intact through the two quantizers. Keep these feature-direction
         // representations independent of the token-direction wgrad work.
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
-        quant.QuantizeTile(first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
-        quant.QuantizeTile(second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
+        if (aggressivePipe) {
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
+            quant.QuantizeTileSlot(1U, second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        } else {
+            quant.QuantizeTile(first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
+            quant.QuantizeTile(second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
+        }
     }
 }
 
@@ -85,7 +96,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
     swi.SetDpInput(Addr(a.db));
 
-    for (uint32_t row = worker * batch; row < rows; row += workers * batch) {
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
+    uint32_t dpSlot = 0U;
+    for (uint32_t row = worker * batch; row < rows; row += workers * batch, dpSlot ^= 1U) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
         if (compressed && f % 256U == 0) {
             constexpr uint32_t kHalfTile = 128;
@@ -141,8 +155,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
             }
         }
         SyncFunc<HardEvent::V_S>();
-        SendDpRows(row, take, sums);
+        SendDpRows(row, take, sums, dpSlot);
     }
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
 }
 
 // Token-direction MX quantization consumes complete 64-row groups.
@@ -178,11 +194,17 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, Layout::transpose, 64 * 128};
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout> hpQuant;
     const uint32_t pad = (Rows(e) + 63) / 64 * 64, before = PadBegin(e);
+    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    if (aggressivePipe) {
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+    }
+    uint32_t qSlot = 0U;
     for (uint32_t token = 0; token < rows; token += 64) {
         const uint32_t valid = rows - token < 64 ? rows - token : 64;
-        for (uint32_t band = 0; band < columns; band += 128) {
+        for (uint32_t band = 0; band < columns; band += 128, qSlot ^= 1U) {
             const uint32_t cols = columns - band < 128 ? columns - band : 128;
-            SyncFunc<HardEvent::MTE3_V>();
+            if (!aggressivePipe) SyncFunc<HardEvent::MTE3_V>();
             PipeBarrier<PIPE_V>();
             const uint64_t srcBase = reinterpret_cast<uint64_t>(hp.GetPhyAddr()) + uint64_t(token * stride + band) * 2;
             const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
@@ -197,10 +219,21 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
             }
             PipeBarrier<PIPE_V>();
             ZeroTokenTail(transposed, cols, valid);
-            hpQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(a.bt + uint64_t(before) * a.ffn),
-                                 Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
-                                 uint64_t(column + band) * pad + row + token, true);
+            if (aggressivePipe) {
+                hpQuant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
+                                         Addr(a.bt + uint64_t(before) * a.ffn),
+                                         Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
+                                         uint64_t(column + band) * pad + row + token, true);
+            } else {
+                hpQuant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(a.bt + uint64_t(before) * a.ffn),
+                                     Addr(a.sbt + uint64_t(before / 32) * a.ffn), cols, 64, pad,
+                                     uint64_t(column + band) * pad + row + token, true);
+            }
         }
+    }
+    if (aggressivePipe) {
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }
     // Retire the quantized writes before the caller reuses the UB tiles.
     SyncFunc<HardEvent::MTE3_MTE2>();
@@ -217,9 +250,15 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
     static_assert(scratch % 32 == 0, "Token transpose must be DMA aligned");
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, scratch, 64 * 128};
     const uint32_t pad = (Rows(e) + 63) / 64 * 64, before = PadBegin(e);
+    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    if (aggressivePipe) {
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+    }
+    uint32_t qSlot = 0U;
     for (uint32_t token = 0; token < rows; token += 64) {
         const uint32_t validRows = rows - token < 64 ? rows - token : 64;
-        for (uint32_t band = 0; band < cols; band += 128) {
+        for (uint32_t band = 0; band < cols; band += 128, qSlot ^= 1U) {
             const uint32_t columns = cols - band < 128 ? cols - band : 128;
             PipeBarrier<PIPE_V>();
             const uint64_t srcBase =
@@ -236,10 +275,21 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
             }
             PipeBarrier<PIPE_V>();
             ZeroTokenTail(transposed, columns, validRows);
-            quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(before) * width),
-                               Addr(scale + uint64_t(before / 32) * width), columns, 64, pad,
-                               uint64_t(feature + band) * pad + localRow + token, true);
+            if (aggressivePipe) {
+                quant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
+                                       Addr(q + uint64_t(before) * width),
+                                       Addr(scale + uint64_t(before / 32) * width), columns, 64, pad,
+                                       uint64_t(feature + band) * pad + localRow + token, true);
+            } else {
+                quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(before) * width),
+                                   Addr(scale + uint64_t(before / 32) * width), columns, 64, pad,
+                                   uint64_t(feature + band) * pad + localRow + token, true);
+            }
         }
+    }
+    if (aggressivePipe) {
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }
 }
 
@@ -263,47 +313,99 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
 {
     const uint32_t pad = (rows + 63) / 64 * 64;
     constexpr uint32_t tileRows = 128;
+    constexpr uint32_t matBytes = tileRows * 128U * sizeof(uint16_t);  // 32 KiB
+    static_assert(32768U + 2U * matBytes <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData,
+                  "TokenQuantRows 2x32 KiB matrix ping-pong must fit below quant scratch");
     LocalTensor<uint16_t> input{TPosition::VECIN, 0, tileRows * 128};
-    LocalTensor<uint16_t> matrix{TPosition::VECIN, 32768, tileRows * 128};
     const uint32_t bands = (width + 127) / 128;
     const uint32_t tokenTiles = (pad + tileRows - 1) / tileRows;
-    for (uint32_t task = worker; task < bands * tokenTiles; task += workers) {
-        const uint32_t band = task % bands;
-        const uint32_t token = (task / bands) * tileRows;
+    const uint32_t totalTasks = bands * tokenTiles;
+    if (worker >= totalTasks) return;
+    auto loadMat = [&](uint32_t t, uint32_t slot) __aicore__ {
+        const uint32_t band = t % bands;
+        const uint32_t token = (t / bands) * tileRows;
         const uint32_t depth = pad - token < tileRows ? pad - token : tileRows;
-        const uint32_t feature = band * 128;
-        const uint32_t columns = width - feature < 128 ? width - feature : 128;
+        const uint32_t feature = band * 128U;
+        const uint32_t columns = width - feature < 128U ? width - feature : 128U;
         const uint32_t validRows = rows - token < depth ? rows - token : depth;
+        const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+        LocalTensor<uint16_t> mat{TPosition::VECIN, 32768U + slot * matBytes, tileRows * 128U};
+        WaitFlag<HardEvent::V_MTE2>(ev);
         if (validRows < depth) {
-            SyncFunc<HardEvent::MTE2_V>();
-            Duplicate(matrix, uint16_t(0), depth * 128);
+            Duplicate(mat, uint16_t(0), depth * 128U);
+            SyncFunc<HardEvent::V_MTE2>();
         }
-        SyncFunc<HardEvent::V_MTE2>();
         GlobalTensor<uint16_t> src;
         src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(source) + uint64_t(firstRow + token) * width + feature);
         src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         if (validRows) {
             DataCopyPad(
-                matrix, src,
-                DataCopyExtParams{uint16_t(validRows), columns * 2, (width - columns) * 2, (128 - columns) * 2 / 32, 0},
+                mat, src,
+                DataCopyExtParams{uint16_t(validRows), columns * 2U, (width - columns) * 2U, (128U - columns) * 2U / 32U, 0},
                 DataCopyPadExtParams<uint16_t>{false, 0, 0, 0});
         }
-        SyncFunc<HardEvent::MTE2_V>();
+        SetFlag<HardEvent::MTE2_V>(ev);
+    };
+    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+    if (aggressivePipe) {
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
+    }
+    loadMat(worker, 0U);
+    uint32_t slot = 0U;
+    for (uint32_t task = worker; task < totalTasks; task += workers, slot ^= 1U) {
+        const uint32_t nextTask = task + workers;
+        bool prefetchedNext = false;
+        if (aggressivePipe && nextTask < totalTasks) {
+            const uint32_t nToken = (nextTask / bands) * tileRows;
+            const uint32_t nDepth = pad - nToken < tileRows ? pad - nToken : tileRows;
+            const uint32_t nValid = rows - nToken < nDepth ? rows - nToken : nDepth;
+            if (nValid == nDepth) {
+                loadMat(nextTask, slot ^ 1U);
+                prefetchedNext = true;
+            }
+        }
+        const uint32_t band = task % bands;
+        const uint32_t token = (task / bands) * tileRows;
+        const uint32_t depth = pad - token < tileRows ? pad - token : tileRows;
+        const uint32_t feature = band * 128U;
+        const uint32_t columns = width - feature < 128U ? width - feature : 128U;
+        const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+        LocalTensor<uint16_t> mat{TPosition::VECIN, 32768U + slot * matBytes, tileRows * 128U};
+        WaitFlag<HardEvent::MTE2_V>(ev);
         uint64_t dstList[16], srcList[16];
-        const uint64_t srcBase = reinterpret_cast<uint64_t>(matrix.GetPhyAddr());
+        const uint64_t srcBase = reinterpret_cast<uint64_t>(mat.GetPhyAddr());
         const uint64_t dstBase = reinterpret_cast<uint64_t>(input.GetPhyAddr());
-        for (uint32_t tokenBlock = 0; tokenBlock < depth / 16; ++tokenBlock) {
-            for (uint32_t i = 0; i < 16; ++i) {
-                srcList[i] = srcBase + (tokenBlock * 16 + i) * 128 * 2;
-                dstList[i] = dstBase + (i * depth + tokenBlock * 16) * 2;
+        for (uint32_t tokenBlock = 0; tokenBlock < depth / 16U; ++tokenBlock) {
+            for (uint32_t i = 0; i < 16U; ++i) {
+                srcList[i] = srcBase + (tokenBlock * 16U + i) * 128U * 2U;
+                dstList[i] = dstBase + (i * depth + tokenBlock * 16U) * 2U;
             }
             TransDataTo5HD<uint16_t>(dstList, srcList,
-                                     TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
+                                     TransDataTo5HDParams{false, false, uint8_t(columns / 16U), uint16_t(depth), 1});
         }
+        SetFlag<HardEvent::V_MTE2>(ev);
         PipeBarrier<PIPE_V>();
-        quant.QuantizeTile(input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
-                           Addr(scale + uint64_t(paddedBefore / 32) * width), columns, depth, pad,
-                           uint64_t(feature) * pad + token, true);
+        if (aggressivePipe) {
+            quant.QuantizeTileSlot(slot, input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
+                                   Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, pad,
+                                   uint64_t(feature) * pad + token, true);
+        } else {
+            quant.QuantizeTile(input.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(paddedBefore) * width),
+                               Addr(scale + uint64_t(paddedBefore / 32U) * width), columns, depth, pad,
+                               uint64_t(feature) * pad + token, true);
+        }
+        if (nextTask < totalTasks && !prefetchedNext) {
+            loadMat(nextTask, slot ^ 1U);
+        }
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
+    if (aggressivePipe) {
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }
 }
 

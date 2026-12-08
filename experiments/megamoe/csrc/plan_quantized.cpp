@@ -224,7 +224,14 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
         // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
         const uint64_t gmm1_tiles = CeilDiv<uint64_t>(t.hiddenDim, 256U);
         const uint64_t gmm2_tiles = CeilDiv<uint64_t>(t.h, 256U);
-        t.mGroupsPerWave = MegaMoeImpl::WaveGroups(p.aic, gmm1_tiles, gmm2_tiles, 4U);
+        const uint32_t wg = MegaMoeImpl::WaveGroups(p.aic, gmm1_tiles, gmm2_tiles, 2U);
+        if (t.bs <= 64U) {
+            t.mGroupsPerWave = 8U;
+        } else if (t.bs >= 512U && t.bs <= 1024U && gmm1_tiles <= 18U) {
+            t.mGroupsPerWave = 3U;
+        } else {
+            t.mGroupsPerWave = wg < 4U ? 4U : wg;
+        }
     }
     // Routed MTE Combine returns the slot after all send lanes finish the Wave.
     if (shared_experts == 0 && MegaMoeImpl::WaveScratchRows(

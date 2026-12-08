@@ -125,6 +125,7 @@ public:
         float swigluLimit{kMegaMoeSwigluLimitDisabled};
         uint32_t savedGateUpMode{MegaMoeTrainW8A8::kSaveNone};
         uint32_t topkWeightType{0};
+        bool aggressivePipe{true};
     };
 
     using Params = Arguments;
@@ -367,11 +368,82 @@ private:
                                            AscendC::LocalTensor<bfloat16_t>& gateDst,
                                            AscendC::LocalTensor<bfloat16_t>& upDst)
     {
-        if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8) {
+        if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 && !params_.aggressivePipe) {
             DecodeMxFp8Plane(gateMxFp8Gm_, gateScaleGm_, gateHighGm_, gateHighGm_, rowStart, nLoc, singleM, singleN,
                              gateDst, true);
             DecodeMxFp8Plane(upMxFp8Gm_, upScaleGm_, upLowGm_, upHighGm_, rowStart, nLoc, singleM, singleN, upDst,
                              false);
+            return;
+        }
+        if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8) {
+            // 2 x 64-row ping-pong inside [kMxDataOffset, kGateHighOffset) = 41 KiB (36 KiB used).
+            // Overlaps MTE2 loads of chunk c+1 with PIPE_V DecodeMxFp8Rows of chunk c across Gate & Up!
+            constexpr uint32_t kPpRows = 64U;
+            constexpr uint32_t kPpDataBytes = kPpRows * kTileColumns;
+            constexpr uint32_t kPpScaleBytes = kPpRows * kMxScaleRowBytes;
+            constexpr uint32_t kPpSlotBytes = kPpDataBytes + kPpScaleBytes;
+            static_assert(kMxDataOffset + 2U * kPpSlotBytes <= kGateHighOffset,
+                          "2x64-row MXFP8 decode ping-pong must fit before clip masks");
+            const uint32_t scaleWidth = outputF_ / 32U;
+            const uint32_t groups = singleN / 32U;
+            const bool hasLowMask = params_.gateHighGmAddr != nullptr;
+            const uint32_t chunksPerPlane = (singleM + kPpRows - 1U) / kPpRows;
+            const uint32_t totalChunks = 2U * chunksPerPlane;
+
+            AscendC::SyncFunc<AscendC::HardEvent::V_MTE2>();
+            if (hasLowMask) {
+                const uint32_t maskWidthBytes = scaleWidth * sizeof(uint32_t);
+                const int64_t maskIndex =
+                    static_cast<int64_t>(rowStart) * maskWidthBytes + (nLoc / 32U) * sizeof(uint32_t);
+                CopyMxRowsToUb(gateHighGm_, maskIndex, singleM, groups * sizeof(uint32_t), maskWidthBytes,
+                               gateHighMask_);
+                CopyMxRowsToUb(upLowGm_, maskIndex, singleM, groups * sizeof(uint32_t), maskWidthBytes, upLowMask_);
+                CopyMxRowsToUb(upHighGm_, maskIndex, singleM, groups * sizeof(uint32_t), maskWidthBytes, upHighMask_);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+            auto loadChunk = [&](uint32_t c) __aicore__ {
+                const bool isGate = c < chunksPerPlane;
+                const uint32_t chunkRow = (isGate ? c : c - chunksPerPlane) * kPpRows;
+                const uint16_t rows =
+                    static_cast<uint16_t>(singleM - chunkRow > kPpRows ? kPpRows : singleM - chunkRow);
+                const uint32_t globalRow = rowStart + chunkRow;
+                const int64_t dataIndex = static_cast<int64_t>(globalRow) * outputF_ + nLoc;
+                const int64_t scaleIndex = static_cast<int64_t>(globalRow) * scaleWidth + nLoc / 32U;
+                const uint32_t slot = c & 1U;
+                const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+                const uint32_t base = kMxDataOffset + slot * kPpSlotBytes;
+                AscendC::LocalTensor<int8_t> dBuf{AscendC::TPosition::VECIN, base, kPpDataBytes};
+                AscendC::LocalTensor<int8_t> sBuf{AscendC::TPosition::VECIN, base + kPpDataBytes, kPpScaleBytes};
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev);
+                CopyMxRowsToUb(isGate ? gateMxFp8Gm_ : upMxFp8Gm_, dataIndex, rows, singleN, outputF_, dBuf);
+                CopyMxRowsToUb(isGate ? gateScaleGm_ : upScaleGm_, scaleIndex, rows, groups, scaleWidth, sBuf);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev);
+            };
+            if (totalChunks > 0U) loadChunk(0U);
+            for (uint32_t c = 0U; c < totalChunks; ++c) {
+                if (c + 1U < totalChunks) loadChunk(c + 1U);
+                const bool isGate = c < chunksPerPlane;
+                const uint32_t chunkRow = (isGate ? c : c - chunksPerPlane) * kPpRows;
+                const uint16_t rows =
+                    static_cast<uint16_t>(singleM - chunkRow > kPpRows ? kPpRows : singleM - chunkRow);
+                const uint32_t slot = c & 1U;
+                const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+                const uint32_t base = kMxDataOffset + slot * kPpSlotBytes;
+                AscendC::LocalTensor<int8_t> dBuf{AscendC::TPosition::VECIN, base, kPpDataBytes};
+                AscendC::LocalTensor<int8_t> sBuf{AscendC::TPosition::VECIN, base + kPpDataBytes, kPpScaleBytes};
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev);
+                DecodeMxFp8Rows(dBuf, sBuf, (isGate ? gateDst : upDst)[chunkRow * singleN], rows, singleN);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+            if (hasLowMask) {
+                AscendC::PipeBarrier<PIPE_V>();
+                ApplyClipSentinels(gateDst, singleM, singleN, true);
+                ApplyClipSentinels(upDst, singleM, singleN, false);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             return;
         }
         const int64_t index = static_cast<int64_t>(rowStart) * outputF_ + nLoc;
@@ -497,16 +569,51 @@ private:
         high.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params_.hpGmAddr));
         low.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         high.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const uint32_t half = singleN / 2U;
+        if constexpr (WithGrad) {
+            if (!params_.aggressivePipe) {
+                for (uint32_t r = 0; r < singleM; r += kDecodeRows) {
+                    const uint16_t take = singleM - r < kDecodeRows ? singleM - r : kDecodeRows;
+                    ComputeContiguousGrad<true, true>(take, singleN, r, 0);
+                    SyncFunc<AscendC::HardEvent::V_MTE3>();
+                    AscendC::DataCopyExtParams p{take, half * 4, half / 8, (outputF_ / 2 - half) * 4, 0};
+                    const uint64_t off = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2;
+                    AscendC::DataCopyPad(low[off], mxDecoded_, p);
+                    AscendC::DataCopyPad(high[off], mxDecoded_[half], p);
+                    SyncFunc<AscendC::HardEvent::MTE3_V>();
+                }
+                SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+                return;
+            }
+            // Split 32 KiB mxDecoded_ into 2 x 16 KiB (16-row) ping-pong halves so PIPE_V overlaps MTE3!
+            constexpr uint32_t kDpRows = kDecodeRows / 2U;
+            constexpr uint32_t kDpSlotElems = kDpRows * kTileColumns;
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+            uint32_t slot = 0U;
+            for (uint32_t r = 0U; r < singleM; r += kDpRows, slot ^= 1U) {
+                const uint16_t take = static_cast<uint16_t>(singleM - r < kDpRows ? singleM - r : kDpRows);
+                const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+                const uint32_t elemOff = slot * kDpSlotElems;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
+                ComputeContiguousGrad<true, true>(take, singleN, r, elemOff);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
+                AscendC::DataCopyExtParams p{take, half * 4U, half / 8U, (outputF_ / 2U - half) * 4U, 0U};
+                const uint64_t off = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2U;
+                AscendC::DataCopyPad(low[off], mxDecoded_[elemOff], p);
+                AscendC::DataCopyPad(high[off], mxDecoded_[elemOff + half], p);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+            SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+            return;
+        }
         for (uint32_t r = 0; r < singleM; r += kDecodeRows) {
             const uint16_t take = singleM - r < kDecodeRows ? singleM - r : kDecodeRows;
-            // dHp is resident in UB. Reuse its GM tile for the low half of the FP32 products.
-            if constexpr (WithGrad) {
-                ComputeContiguousGrad<true, true>(take, singleN, r);
-            } else {
-                ComputeForwardAux<true>(take, singleN, rowStrideInPlane, mxDecoded_, r, singleN);
-            }
+            ComputeForwardAux<true>(take, singleN, rowStrideInPlane, mxDecoded_, r, singleN);
             SyncFunc<AscendC::HardEvent::V_MTE3>();
-            const uint32_t half = singleN / 2;
             AscendC::DataCopyExtParams p{take, half * 4, half / 8, (outputF_ / 2 - half) * 4, 0};
             const uint64_t off = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2;
             AscendC::DataCopyPad(low[off], mxDecoded_, p);
@@ -591,7 +698,8 @@ private:
     // Each register covers 64 consecutive columns. Clipped saved tiles also
     // emit dP products in their original column order, before multiplying by p.
     template <bool ComputeHp = false, bool SavedClippedDp = false>
-    __aicore__ inline void ComputeContiguousGrad(uint16_t mSize, uint16_t nSize, uint32_t firstRow = 0)
+    __aicore__ inline void ComputeContiguousGrad(uint16_t mSize, uint16_t nSize, uint32_t firstRow = 0,
+                                                 uint32_t dpOffset = 0)
     {
         constexpr float kOne = 1.0F;
         __ubuf__ bfloat16_t* dH = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -601,7 +709,7 @@ private:
         __ubuf__ bfloat16_t* dUp = gate;
         auto* weights16 = (__ubuf__ bfloat16_t*)packedWeightBf16Ub_.GetPhyAddr();
         auto* weights32 = (__ubuf__ float*)packedWeightFp32Ub_.GetPhyAddr();
-        auto* products = (__ubuf__ float*)mxDecoded_.GetPhyAddr();
+        auto* products = (__ubuf__ float*)mxDecoded_.GetPhyAddr() + dpOffset;
         const float limit = params_.swigluLimit;
         __VEC_SCOPE__
         {

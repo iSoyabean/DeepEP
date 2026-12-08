@@ -441,11 +441,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     auto launch = &mega_moe_w8a8_backward_do;
 #if DEEPEP_MEGAMOE_W8A8_HAS_TUNED
-    if (a.maxTokens == 4096 && a.capacity == 32768 && a.shared.f == 2560 && !a.shared.recompute &&
+    if (!a.shared.recompute &&
         UseW8A8Tuning(a.world, a.tokens, a.hidden, a.ffn, a.topk, a.experts, a.udmaStages, a.limit,
-                      bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX), bool(a.dispatchBf16),
-                      bool(a.topkWeightType)))
-        launch = &mega_moe_w8a8_backward_tuned_do;
+                      bool(a.shared.mxW2T.data), a.saveMode == kSaveMxFp8, bool(a.replaySourceX),
+                      bool(a.dispatchBf16), bool(a.topkWeightType))) launch = &mega_moe_w8a8_backward_tuned_do;
 #endif
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     launch(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);

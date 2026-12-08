@@ -22,8 +22,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint64_t raw = a.deff + uint64_t(begin + first) * a.hidden * 2;
     const uint64_t q = DqData(e);
     const uint64_t s = DqScale(e);
-    // The row map occupies [64,67) KiB between the primary input and the MXFP8 prefetch slot.
-    LocalTensor<int32_t> maps{TPosition::VECIN, 65536, 768};
+    // Place the 3 KiB row map at 228 KiB so adaptive FetchRows can use [0, 128 KiB) when below HBM budget.
+    LocalTensor<int32_t> maps{TPosition::VECIN, 228 * 1024, 768};
     GlobalTensor<int32_t> mg;
     mg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps));
     mg.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);

@@ -14,7 +14,7 @@ __aicore__ inline void PutSpan(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src
 
 // Forward Dispatch and Combine interleave on the same AIV and QP. Use the
 // scalar WQE writer for both. Drain the peer's writes before releasing its rows.
-template <class DestinationRow>
+template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t rows, uint32_t rowBytes,
                                       int peer, uint32_t qp, DestinationRow destinationRow)
 {
@@ -26,7 +26,9 @@ __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, 
                                                   nullptr, (end - first) * rowBytes, peer, qp);
         first = end;
     }
-    aclshmemx_udma_qp_quiet(peer, qp);
+    if constexpr (WaitForCompletion) {
+        aclshmemx_udma_qp_quiet(peer, qp);
+    }
 }
 
 template <bool WaitForCompletion = true, class DestinationRow>
