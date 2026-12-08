@@ -231,7 +231,7 @@ def _publish_mx(owner, q1, q2, mapping, admission=None, *, cacheable=False):
     epoch = 0
     if cacheable and all(not plane.is_inference() for plane in planes):
         previous, references, versions = getattr(owner, "_mx_publication", (0, (), ()))
-        current = tuple(plane._version for plane in planes)
+        current = tuple((plane._version, plane.data_ptr()) for plane in planes)
         if versions != current or not all(pointer() is plane for pointer, plane in zip(references, planes)):
             previous += 1
             owner._mx_publication = previous, tuple(ref(plane) for plane in planes), current
@@ -246,8 +246,17 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
     inputs = (*q1, *q2)
     shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
     tags = None
+    transport_mask = owner._udma_stages
+    udma_cache = (
+        transport_mask == 31 and getattr(owner, "_udma_replica_cache", False)
+        and owner._runtime.world_size == 8 and home == 8
+        and owner.num_max_tokens_per_rank == 4096 and owner.num_topk == 8
+        and owner.hidden == 7168 and owner.intermediate_hidden == 2560
+        and not owner.save_dispatched_x and not owner.dispatch_bf16
+        and all(not plane.is_inference() for plane in inputs)
+    )
     if (cacheable and direct_home and not owner_push and owner.fuse_shared_and_redispatch
-            and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
+            and owner.gmm1_save_type == "mxfp8" and (not transport_mask or udma_cache)
             and all(length % 256 == 0 for length in q1[0].shape[1:])):
         # Neither saved-MX forward nor direct-home backward retains these
         # operands for a later kernel. Both directions have the same byte sizes.

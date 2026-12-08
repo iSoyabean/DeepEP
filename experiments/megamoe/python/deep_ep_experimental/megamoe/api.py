@@ -375,6 +375,7 @@ class SymmBuffer:
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
         self._mx_replica_scratch = None
+        self._udma_replica_cache = False
         self._mx_shared_weight_planes = {}
         self._planner_stream = torch.npu.Stream(device=self._device) if flexbal else None
         self._weight_stream = torch.npu.Stream(device=self._device) if flexbal else None
