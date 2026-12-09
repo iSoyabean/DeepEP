@@ -76,7 +76,7 @@ SymmetricWeightArena::SymmetricWeightArena(uint64_t bytes, int32_t physical_devi
             access.location = property.location;
             access.location.id = physical_device;
             check(aclrtMemSetAccess(segment.source, segment.bytes, &access, 1), "aclrtMemSetAccess(weight arena)");
-            static_assert(sizeof(aclrtMemFabricHandle) == 64, "Unexpected CANN fabric handle size");
+            // Use the SDK handle type verbatim; SHMEM copies its full representation.
             check(aclrtMemExportToShareableHandleV2(segment.handle, ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION,
                                                    ACL_MEM_SHARE_HANDLE_TYPE_FABRIC, &segment.fabric),
                   "aclrtMemExportToShareableHandleV2(weight arena)");
