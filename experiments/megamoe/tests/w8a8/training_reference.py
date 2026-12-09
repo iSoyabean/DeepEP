@@ -9,10 +9,12 @@ Expert rows follow expert, source rank, token, TopK slot order.
 import torch
 
 from experiments.megamoe.tests.bf16.npu_baseline import (
+    _activation_operands,
     _mxfp8_saved_roundtrip,
     _swiglu_backward_fp32,
     _swiglu_fp32,
 )
+from experiments.megamoe.tests.w8a8.block_weights import block_quant
 
 
 def feature_quant(value):
@@ -20,6 +22,14 @@ def feature_quant(value):
     import torch_npu
 
     return torch_npu.npu_dynamic_mx_quant(value.contiguous(), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn)
+
+
+def block_weight_quant(value):
+    return block_quant(value)[:2]
+
+
+def weight_quantizer(mode):
+    return {"2d": block_weight_quant, "1d": feature_quant}[mode]
 
 
 def decode_feature(pair):
@@ -39,7 +49,7 @@ def token_quant(value):
     return feature_quant(packed)
 
 
-def mx_matmul(left, right):
+def mx_matmul(left, right, *, output_dtype=torch.bfloat16):
     """Inputs are independent E4M3/E8M0 pairs in [M,K] and [N,K] order."""
     import torch_npu
 
@@ -50,7 +60,7 @@ def mx_matmul(left, right):
         b.T,
         sb.transpose(0, 1),
         pertoken_scale=sa,
-        output_dtype=torch.bfloat16,
+        output_dtype=output_dtype,
         scale_dtype=torch_npu.float8_e8m0fnu,
         pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
         group_sizes=[1, 1, 32],
@@ -95,8 +105,50 @@ class SharedMXLinear(torch.autograd.Function):
 
 
 @torch.no_grad()
+def run_shared_mx_reference(
+    x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None
+):
+    """Return the shared output, input gradient and native-dtype weight gradients."""
+    quant = weight_quant or block_weight_quant
+    gate_weight, up_weight = w1[0].chunk(2)
+    x_feature = feature_quant(x)
+    gate_up = torch.cat([mx_matmul(x_feature, quant(weight)) for weight in (gate_weight, up_weight)], dim=-1)
+    hp = _swiglu_fp32(gate_up, limit).bfloat16()
+    forward_hp = hp
+    if forward_activation is not None:
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        forward_hp = forward_activation(gate, up).bfloat16()
+    y = mx_matmul(feature_quant(forward_hp), quant(w2[0]))
+
+    dh = mx_matmul(feature_quant(dy), quant(w2[0].T)).float()
+    gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit)
+    denominator = 1.0 + torch.exp(-gate)
+    sigmoid = 1.0 / denominator
+    slope = 1.0 + (1.0 - sigmoid) * gate
+    if limit > 0:
+        dgate = ((slope * sigmoid) * up) * dh
+        dup = (dh * gate) * sigmoid
+        if limit < torch.finfo(torch.float32).max:
+            dgate = torch.where(gate_mask, dgate, 0.0)
+            dup = torch.where(up_mask, dup, 0.0)
+    else:
+        dgate = ((dh * up) * sigmoid) * slope
+        dup = dh * (gate / denominator)
+    dgate, dup = dgate.bfloat16(), dup.bfloat16()
+    dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
+    dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
+    dx = (dx_gate.float() + dx_up.float()).bfloat16()
+
+    dz = torch.cat((dgate, dup), dim=-1)
+    dw1 = mx_matmul(token_quant(dz), token_quant(x), output_dtype=weight_grad_dtype).unsqueeze(0)
+    dw2 = mx_matmul(token_quant(dy), token_quant(hp), output_dtype=weight_grad_dtype).unsqueeze(0)
+    return y, dx, dw1, dw2
+
+
+@torch.no_grad()
 def run_reference(
-    inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16", weight_quant=None
+    inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16",
+    weight_quant=None, weight_grad_dtype=torch.float32,
 ):
     """Return route results and rank-local weight gradients on CPU."""
     if save_mode not in ("mxfp8", "none"):
@@ -107,14 +159,14 @@ def run_reference(
     # Use the original BF16 inputs for both independent directions.
     if any(t.dtype != torch.bfloat16 for t in (x, dy, w1, w2)):
         raise TypeError("X, dY, W1 and W2 must be BF16")
-    weight_quant = weight_quant or feature_quant
+    weight_quant = weight_quant or block_weight_quant
     indices = [(ids == expert_start + i).nonzero(as_tuple=True) for i in range(w1.size(0))]
     result = dict(
         ids=ids,
         counts=torch.tensor([rows.numel() for rows, _ in indices], dtype=torch.int64),
         routes=[],
-        dw1=torch.zeros_like(w1, device="cpu"),
-        dw2=torch.zeros_like(w2, device="cpu"),
+        dw1=torch.zeros_like(w1, device="cpu", dtype=weight_grad_dtype),
+        dw2=torch.zeros_like(w2, device="cpu", dtype=weight_grad_dtype),
         reference="w8a8",
         topk_weight_dtype=p.dtype,
     )
@@ -143,11 +195,15 @@ def run_reference(
         dz = _swiglu_backward_fp32(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
         products.append(dhp.float() * h)
         dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
-        result["dw2"][expert].copy_(mx_matmul(token_quant(dy_wgrad), token_quant(hp)).cpu())
+        result["dw2"][expert].copy_(
+            mx_matmul(token_quant(dy_wgrad), token_quant(hp), output_dtype=weight_grad_dtype).cpu()
+        )
         # Scheme A derives the wgrad input from the actual FP8 payload;
         # scheme B takes both directions directly from the dispatched BF16.
         x_wgrad = decode_feature(x_feature) if x_wire == "mxfp8" else xr
-        result["dw1"][expert].copy_(mx_matmul(token_quant(dz), token_quant(x_wgrad)).cpu())
+        result["dw1"][expert].copy_(
+            mx_matmul(token_quant(dz), token_quant(x_wgrad), output_dtype=weight_grad_dtype).cpu()
+        )
         dx = mx_matmul(feature_quant(dz), weight_quant(w1e.T))
         result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu()))
 

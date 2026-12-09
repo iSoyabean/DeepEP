@@ -47,8 +47,10 @@ def make_inputs(p_dtype):
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "none"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
-def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype):
+@pytest.mark.parametrize("weight_mode", ["1d", "2d"])
+def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight_mode):
     calls = []
+    block_calls = []
     inputs = make_inputs(getattr(torch, dtype))
 
     def quant(value):
@@ -56,12 +58,22 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype):
         calls.append(value.detach().clone())
         return value, None
 
-    def mm(left, right):
-        return (left[0].float() @ right[0].float().T).to(torch.bfloat16)
+    def block_quant(value):
+        block_calls.append(tuple(value.shape))
+        return *quant(value), None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
 
     monkeypatch.setattr(reference, "feature_quant", quant)
+    monkeypatch.setattr(reference, "block_quant", block_quant)
     monkeypatch.setattr(reference, "mx_matmul", mm)
-    result = reference.run_reference(inputs, "cpu", 0, save_mode=save_mode, swiglu_limit=0.015)
+    weight_quant = reference.weight_quantizer("1d") if weight_mode == "1d" else None
+    result = reference.run_reference(
+        inputs, "cpu", 0, save_mode=save_mode, swiglu_limit=0.015, weight_quant=weight_quant
+    )
+    assert result["dw1"].dtype == result["dw2"].dtype == torch.float32
+    assert len(block_calls) == (8 if weight_mode == "2d" else 0)
     assert result["counts"].tolist() == [33, 1, 0]
     assert torch.count_nonzero(result["dw1"][2]) == torch.count_nonzero(result["dw2"][2]) == 0
     assert result["routes"][0]["slots"].tolist() == [0] * 32 + [1]
@@ -97,15 +109,47 @@ def test_routed_forward_swiglu_bf16_rounding(limit):
 
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "none"])
-def test_npu_training_reference(save_mode):
+@pytest.mark.parametrize("weight_mode", ["1d", "2d"])
+def test_npu_training_reference(save_mode, weight_mode):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
-    result = reference.run_reference(make_inputs(torch.float32), "npu", 0, save_mode, 0.015)
+    result = reference.run_reference(
+        make_inputs(torch.float32), "npu", 0, save_mode, 0.015,
+        weight_quant=reference.weight_quantizer(weight_mode),
+    )
+    assert result["dw1"].dtype == result["dw2"].dtype == torch.float32
     assert result["counts"].tolist() == [33, 1, 0]
     for value in (result["dw1"], result["dw2"], *(r[k] for r in result["routes"] for k in ("y", "dx", "dp"))):
         assert torch.isfinite(value).all()
         assert torch.count_nonzero(value)
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_shared_reference_wgrad_output_dtype(monkeypatch, grad_dtype):
+    def quant(value):
+        return value, None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
+
+    monkeypatch.setattr(reference, "feature_quant", quant)
+    monkeypatch.setattr(reference, "mx_matmul", mm)
+    rng = torch.Generator().manual_seed(77)
+    x, w1, w2, dy = (
+        (torch.randn(shape, generator=rng) / 16).bfloat16()
+        for shape in ((13, 64), (1, 128, 64), (1, 64, 64), (13, 64))
+    )
+    y, dx, dw1, dw2 = reference.run_shared_mx_reference(
+        x, w1, w2, dy, 0.0, weight_quant=quant, weight_grad_dtype=grad_dtype
+    )
+    assert y.shape == dx.shape == x.shape
+    assert y.dtype == dx.dtype == torch.bfloat16
+    assert dw1.shape == w1.shape and dw2.shape == w2.shape
+    assert dw1.dtype == dw2.dtype == grad_dtype
+    if grad_dtype == torch.float32:
+        assert torch.any(dw1 != dw1.bfloat16().float())
+        assert torch.any(dw2 != dw2.bfloat16().float())
 
 
 @pytest.mark.parametrize("save_gate_up", [False, True])
