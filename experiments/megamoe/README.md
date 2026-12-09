@@ -167,7 +167,9 @@ buffer.destroy()                  # 所有反向完成后，所有 rank 同序�
 
 推理时构造 `need_grad=False` 的 buffer，填入相同的输入和权重，调用 `bf16_mega_moe(y, w1, w2, buffer)` 即可。连续推理若复用预分配的 `y`，应在调用流上先排入对上一份结果的读取，再发起下一次前向。其他流也在读取该结果时，调用流须先等待这些读取完成。训练 buffer 在 `torch.no_grad()` 下仍按训练顺序乘权，同时跳过构图和跨调用保存。
 
-BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048。负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本。Host `tile` 策略支持 EP2/4/8/16/32/64。在线 `moonep_rank_proportional` 支持 EP8/32/64，要求每卡副本槽数等于 Home 数。`moonep_plus` 和 `moonep_rank` 使用原 EP8 协议。EP32/64 的真机门禁和 P1 对照见 [多机验收](docs/balancing.md#large-ep-bf16)。B=1～16384，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048。负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本。Host `tile` 策略支持 EP2/4/8/16/32/64。在线 `moonep_rank_proportional` 支持 EP8/32/64，要求每卡副本槽数等于 Home 数。`moonep_plus` 和 `moonep_rank` 使用原 EP8 协议。EP32/64 的真机门禁和 P1 对照见 [多机验收](docs/balancing.md#large-ep-bf16)。B=1～65536，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+
+`num_max_tokens_per_rank` 是每个 EP rank 单次输入 `x[B,H]` 的最大行数，不乘 EP 或 TopK。扩容到 65536 需要同时更新 Python 和 Host 扩展并重新编译安装。较大的 B 仍受显存容量限制。对于各 rank 都为 B=49152、K=10 的 EP8 `moonep_rank_proportional` 训练，`max_recv_tokens=565248` 覆盖现有 115% Home 直通门槛及目标均衡负载，保持与更大接收容量相同的配额和副本选择；其他策略不能直接套用这一容量。
 
 #### 训练保存状态
 

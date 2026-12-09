@@ -113,7 +113,7 @@ class SymmBuffer:
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
-            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
+            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
             integer("num_topk", num_topk, 1, min(32, num_experts))
             integer("hidden", hidden, 256 if bf16 else 1024, 131072 if bf16 else 8192)
             integer("intermediate_hidden", intermediate_hidden, 256, 131072 if bf16 else 4096)

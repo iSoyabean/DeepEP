@@ -160,3 +160,44 @@ def test_bf16_receive_capacity(backend, need_grad, capacity):
         backend.ext.bf16_buffer_size.assert_called_once_with(17, 1024, 256, 3, 2, 4, buf.max_recv_tokens, need_grad)
     finally:
         buf.destroy()
+
+
+@pytest.mark.parametrize("tokens", [16384, 16385, 49152, 65536])
+def test_bf16_large_source_capacity_reaches_native(backend, tokens):
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        tokens,
+        2,
+        1024,
+        256,
+        mma_type="bf16xbf16",
+        need_grad=True,
+        max_recv_tokens=4 * tokens,
+    )
+    try:
+        assert buf.num_max_tokens_per_rank == tokens
+        backend.ext.bf16_buffer_size.assert_called_once_with(tokens, 1024, 256, 2, 2, 2, 4 * tokens, True)
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("tokens", [0, 65537])
+def test_bf16_invalid_source_capacity_fails_before_native(backend, tokens):
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    with pytest.raises(ValueError, match=r"num_max_tokens_per_rank.*\[1, 65536\]"):
+        api.SymmBuffer(
+            backend.buffer.group,
+            4,
+            tokens,
+            2,
+            1024,
+            256,
+            mma_type="bf16xbf16",
+            need_grad=True,
+            max_recv_tokens=128,
+        )
+    backend.ext.bf16_buffer_size.assert_not_called()

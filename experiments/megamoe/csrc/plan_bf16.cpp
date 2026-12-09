@@ -81,7 +81,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 {
     using namespace MegaMoeBF16Impl;
     constexpr int64_t maxDim = std::numeric_limits<int32_t>::max();
-    TORCH_CHECK(m > 0 && m <= 16384 && max_recv_tokens > 0 && max_recv_tokens <= maxDim, "invalid BF16 token capacity");
+    TORCH_CHECK(m > 0 && m <= 65536 && max_recv_tokens > 0 && max_recv_tokens <= maxDim, "invalid BF16 token capacity");
     TORCH_CHECK(k > 0 && k <= maxDim && k % 256 == 0 && f > 0 && f <= maxDim / 2 && f % 256 == 0,
                 "BF16 hidden and intermediate dimensions must be positive multiples of 256 within tiling limits");
     TORCH_CHECK(world_size >= 2 && world_size <= static_cast<int64_t>(kMaxEpRanks) && expert_per_rank > 0 &&
