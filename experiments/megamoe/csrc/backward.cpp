@@ -403,6 +403,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                     "Invalid FlexBal gradient window");
         TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
         a.replica = *replica;
+        // Backward peers start after the forward window, including for ordinary published weights.
+        a.replica.words[MegaMoeBalance::kBaseOffset] = balance_offset;
         a.balanceMap = inputAddress(*balance_map);
         a.balanceOffset = balance_offset;
         a.balanceEpoch = balance_epoch;
