@@ -301,9 +301,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         TORCH_CHECK(!recompute && !token_pair.empty(), "H-axis X and scales are required for GMM1 recompute");
     }
     const auto mapStride = maps.size(1);
-    const bool replicaPipeline = udma_stages && udma_stages == MegaMoeTransport::kW8A8Default &&
-                                 world_ == 8 && n == 4096 && h == 7168 && f == 2560 && k == 8 && e == 16 &&
-                                 home_weights.size() == 4 && !shared.empty() && !recompute_shared;
+    const bool replicaPipeline = udma_stages == MegaMoeTransport::kW8A8Default && balance_map &&
+                                 source_replay && !dispatch_bf16 && !recompute && !recompute_shared &&
+                                 home_weights.size() == 4 && !shared.empty() &&
+                                 n % 64 == 0 && h % 256 == 0 && f % 256 == 0;
     TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
     TORCH_CHECK(!route_weights_from_maps ||
                     (balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) && !recompute &&

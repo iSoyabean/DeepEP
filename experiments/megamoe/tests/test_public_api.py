@@ -120,8 +120,13 @@ def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flex
     other.assert_not_called()
 
 
-@pytest.mark.parametrize(("world", "ranks_per_node"), [(2, 2), (3, 1), (8, 8), (16, 8), (32, 8), (64, 8), (128, 8)])
-def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node):
+@pytest.mark.parametrize(
+    "world,ranks_per_node,expected",
+    [(2, None, 2), (3, 1, 1), (4, None, 4), (8, 8, 8), (9, None, 0),
+     (16, 8, 8), (32, 8, 8), (64, 8, 8), (128, 8, 8)],
+)
+@pytest.mark.parametrize("fused", [False, True])
+def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, fused):
     import torch
 
     def gather(output, value, **kwargs):
@@ -149,15 +154,17 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
     buffer = api.SymmBuffer(
         backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
         ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
+        num_shared_experts=int(fused), fuse_shared_and_redispatch=fused,
     )
     try:
+        assert buffer.ranks_per_node == expected
         backend.ext.rank_planner_window_size.assert_called_once_with(world, 3)
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, 1024, 256, 3, 3)
         backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 6, 17, 2, 1024, False)
         assert backend.ext.BalancePlan.call_args.args[3:5] == (world - 1, world)
         buffer._balance.enable_rank_planner.assert_called_once()
         assert buffer._udma_stages == 31 and buffer._w8a8_standalone
-        assert not buffer._p1_udma_replica_pipeline
+        assert buffer._p1_udma_replica_pipeline is fused
     finally:
         buffer.destroy()
 

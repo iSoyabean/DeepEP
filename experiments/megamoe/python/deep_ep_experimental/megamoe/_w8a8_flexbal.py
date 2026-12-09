@@ -308,7 +308,7 @@ class W8A8Function(torch.autograd.Function):
             admission_stream = None
             # Plan creation on the first backward still uses synchronous admission.
             replica_pipeline = not owner._udma_stages or (
-                owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] == 4096
+                owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
             )
             if placement:
                 from ._rank_plan import call_signature, check_admission, rank_control
