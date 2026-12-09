@@ -18,6 +18,11 @@ struct MxReplica {
 
     __aicore__ inline void Bind(const ReplicaDescriptor& descriptor) { desc = descriptor; }
 
+    __aicore__ inline uint32_t WeightSlot(uint32_t physicalSlot) const
+    {
+        return physicalSlot >= weightSlotBase ? physicalSlot - weightSlotBase : physicalSlot;
+    }
+
     __aicore__ inline bool UsesSymmetricWeights() const { return desc[kSymW1] != 0; }
 
     struct Source {

@@ -1177,12 +1177,13 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
                                                                  sizeof(ActivationOutType);
     gmmAddrInfo.aScaleGlobal =
         workspace.activationQuantScalePtr + globalTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
+    const auto weightSlot = gmmAddrInfo.replica.WeightSlot(state.expertIdx);
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
-        weights.weight2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-        static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
+        weights.weight2, gmmConfig.isPerExpertWeightTensor, weightSlot,
+        static_cast<uint64_t>(weightSlot) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
-        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-        static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationScaleWidth);
+        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, weightSlot,
+        static_cast<uint64_t>(weightSlot) * tokenHiddenDim * activationScaleWidth);
     gmmAddrInfo.activationToGmm2Flag =
         reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
         static_cast<uint64_t>(state.expertIdx) * syncLayout.activationFlagSlotCountPerExpert +

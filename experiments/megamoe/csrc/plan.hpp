@@ -149,6 +149,7 @@ private:
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;
     torch::Tensor dispatch_qp_plan_;
+    torch::Tensor flexbal_scratch_;
     uint64_t ffts_;
 };
 

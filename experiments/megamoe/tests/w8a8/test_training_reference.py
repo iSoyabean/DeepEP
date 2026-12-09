@@ -602,8 +602,10 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
 
     first, second = execution(False), execution(True)
     for forward, backward in zip((*first[0], *first[1]), (*second[0], *second[1]), strict=True):
-        assert (forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()) == resident
-        assert forward.shape[0] == 16
+        assert (forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()) == (
+            resident or mask == 31
+        )
+        assert forward.shape[0] == (16 if resident else 8)
         assert backward.shape[0] == (8 if mask == 31 else 16)
     assert first[2][1] is second[2][1]
     assert len(first[2]) == len(second[2]) == (3 if resident else 2)
@@ -614,6 +616,79 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
         assert first[2][2].shape == (2, 8, 2, 8)
     else:
         assert owner._mx_replica_scratch is None
+        again = execution(True)
+        assert all(one is two for one, two in zip((*second[0], *second[1]), (*again[0], *again[1])))
+
+
+def test_shared_block_dgrad_reuses_gate_and_up_scales_in_transposed_order():
+    from deep_ep_experimental.megamoe._w8a8_flexbal import _shared_dgrad_from_blocks
+
+    # Stand in for the SDK's existing _block_quant contract. Each 32x32
+    # block has one exponent and the output scales use source-major ordering.
+    def quantize(value):
+        rows, cols = value.shape
+        blocks = value.reshape(rows // 32, 32, cols // 32, 32)
+        exp = blocks.abs().amax((1, 3)).log2().floor()
+        fp8 = (blocks * torch.exp2(-exp[:, None, :, None])).reshape_as(value).to(torch.float8_e4m3fn)
+        scale = (exp + 127).byte()
+        return (fp8,
+                scale.repeat_interleave(32, dim=0).reshape(rows, cols // 64, 2),
+                scale.repeat_interleave(32, dim=1).reshape(rows // 64, 2, cols).transpose(1, 2).contiguous())
+
+    w1 = torch.arange(1, 256 * 192 + 1, dtype=torch.float32).reshape(256, 192)
+    w2 = torch.arange(1, 192 * 128 + 1, dtype=torch.float32).reshape(192, 128)
+    gate, up = w1.chunk(2)
+    expected = tuple(t for weight in (torch.cat((gate.T, up.T)), w2.T)
+                     for t in (quantize(weight)[0].view(torch.uint8), quantize(weight)[1].flatten(1)))
+    rebuilt = _shared_dgrad_from_blocks(quantize(w1), quantize(w2))
+    for actual, want in zip(rebuilt, expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), want)
+
+
+@pytest.mark.parametrize("return_counts,with_stats", [(False, False), (False, True), (True, False)])
+def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, with_stats):
+    from deep_ep_experimental.megamoe import _rank_plan, _w8a8_flexbal as op
+
+    x = torch.ones(2, 64, dtype=torch.bfloat16)
+    ids = torch.zeros(2, 1, dtype=torch.int32)
+    p = torch.ones(2, 1, dtype=x.dtype)
+    w1 = torch.ones(1, 128, 64, dtype=x.dtype)
+    w2 = torch.ones(1, 64, 64, dtype=x.dtype)
+    stats = torch.zeros(1, dtype=torch.int32) if with_stats else None
+    launches = []
+    caller = SimpleNamespace(record_event=object)
+    stream = SimpleNamespace(wait_event=lambda _: launches.append("weight-wait"), record_event=object)
+
+    class Placement:
+        uses_physical = True
+
+        def source_counts(self):
+            launches.append("counts")
+            return torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
+
+    monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: Placement())
+    monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    from contextlib import nullcontext
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
+    monkeypatch.setattr(op, "_launch_forward", lambda *args:
+                        (SimpleNamespace(counts=torch.empty(2, dtype=torch.int32)),))
+    buffer = SimpleNamespace(
+        hidden=64, intermediate_hidden=64, num_experts=2, num_shared_experts=0,
+        num_topk=1, num_max_tokens_per_rank=2, _device=x.device, _lock=threading.Lock(),
+        _sequence=0, _prepare=lambda *args, **kwargs: None, max_recv_tokens=2,
+        _runtime=SimpleNamespace(rank=0, world_size=2, ensure_alive=lambda: None, use_caller_stream=lambda: caller),
+        _balance=SimpleNamespace(rank_outputs=lambda *args: (ids, ids, ids),
+                                 rank_plan=lambda *args, **kwargs: launches.append("plan")),
+        _weight_stream=stream, flexbal=True, fuse_shared_and_redispatch=False,
+        flexbal_proportional=False, flexbal_fixed_owner=False, dispatch_rebuilder=None,
+    )
+    _, count = op.run(torch.empty_like(x), x, ids, p, w1, w2, buffer, stats, 0, return_counts=return_counts)
+    assert launches[:2] == ["plan", "weight-wait"]
+    assert ("counts" in launches) == (return_counts or with_stats)
+    assert (count.tolist() if return_counts else count) == ([3] if return_counts else None)
+    if with_stats:
+        assert stats.tolist() == [3]
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -666,7 +741,7 @@ def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_registered_weight_planes_bypass_publication_and_reuse_only_ready(monkeypatch):
+def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage(monkeypatch):
     from deep_ep_experimental.megamoe import api
     from deep_ep_experimental.megamoe import _w8a8_flexbal as implementation
 
@@ -699,7 +774,7 @@ def test_registered_weight_planes_bypass_publication_and_reuse_only_ready(monkey
     assert descriptors == [registered, ()]
     assert len(published) == 1 and published[0][-1] == 0
     assert first[2][1] is second[2][1]
-    assert first[0][0].data_ptr() != second[0][0].data_ptr()
+    assert first[0][0] is second[0][0]
     assert owner._mx_replica_scratch is None
     with pytest.raises(ValueError, match="All four"):
         owner._symmetric_weight_addresses((*planes[:3], ordinary[3]))

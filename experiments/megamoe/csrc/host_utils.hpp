@@ -16,6 +16,14 @@
 
 namespace deepep::megamoe {
 
+inline bool DisjointContiguous(const torch::Tensor& a, const torch::Tensor& b)
+{
+    if (a.numel() == 0 || b.numel() == 0) return true;
+    const auto first = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto second = reinterpret_cast<uintptr_t>(b.data_ptr());
+    return first < second ? second - first >= a.nbytes() : first - second >= b.nbytes();
+}
+
 // Remember the allocations made on a producer stream without retaining tensors across microbatches.
 // An unpack hook may replace the storage; views into the original allocation still match.
 class StreamAllocations {

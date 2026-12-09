@@ -330,12 +330,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     check(out, {m, h}, torch::kBFloat16, "out");
     check(ids, {m, k}, torch::kInt32, "topk_idx");
     check(p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
-    check(w1, {e, n, h}, fp8, "l1_weights");
-    check(w2, {e, h, n / 2}, fp8, "l2_weights");
-    check(s1, {e, n, CeilDiv(h, int64_t{64}), 2}, e8m0, "l1_scales");
-    check(s2, {e, h, CeilDiv(n / 2, int64_t{64}), 2}, e8m0, "l2_scales");
+    const auto slots = w1.size(0);
+    TORCH_CHECK(slots == e || (replica && !home.empty() && slots == e / 2 && e % 2 == 0),
+                "Compact replica weights require direct home weights");
+    check(w1, {slots, n, h}, fp8, "l1_weights");
+    check(w2, {slots, h, n / 2}, fp8, "l2_weights");
+    check(s1, {slots, n, CeilDiv(h, int64_t{64}), 2}, e8m0, "l1_scales");
+    check(s2, {slots, h, CeilDiv(n / 2, int64_t{64}), 2}, e8m0, "l2_scales");
     for (const auto* input : {&x, &ids, &p, &w1, &w2, &s1, &s2}) {
-        at::assert_no_overlap(out, *input);
+        TORCH_CHECK(DisjointContiguous(out, *input), "W8A8 output must not overlap an input");
     }
 
     auto options = x.options();
@@ -381,7 +384,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
             auto shape = physical[i]->sizes().vec();
             shape[0] = e / 2;
             check(home[i], shape, physical[i]->scalar_type(), "resident expert plane");
-            at::assert_no_overlap(home[i], out);
+            TORCH_CHECK(DisjointContiguous(out, home[i]), "W8A8 output must not overlap home weights");
             inputs.RecordIfForeign(home[i]);
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
         }
@@ -404,12 +407,14 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(forward_staging_.storage().data_ptr(), stream);
         staging = ptr(forward_staging_);
     }
+    auto replicaLaunch = replica.value_or(MegaMoeBalance::ReplicaDescriptor{});
+    replicaLaunch.words[MegaMoeBalance::kForwardWeightSlotBase] = e - slots;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     mega_moe_w8a8_training_forward_do(
         platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
         ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
         ptr(saved.routes), ptr(saved.gate_up), staging, reinterpret_cast<const uint8_t*>(&tiling), ffts_,
-        ptr(saved.timer), &local.args, replica.value_or(MegaMoeBalance::ReplicaDescriptor{}));
+        ptr(saved.timer), &local.args, replicaLaunch);
     return saved;
 }
 

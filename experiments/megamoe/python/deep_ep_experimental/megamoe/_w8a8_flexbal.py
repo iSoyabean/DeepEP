@@ -30,6 +30,19 @@ def _shared_block_operand(value):
     return q, scale.view(torch.uint8).flatten(1)
 
 
+def _shared_dgrad_from_blocks(first, second):
+    q1, _, st1 = first
+    q2, _, st2 = second
+    gate, up = q1.view(torch.uint8).chunk(2)
+    gate_scale, up_scale = st1.view(torch.uint8).chunk(2)
+    return (
+        torch.cat((gate.T, up.T)).view(q1.dtype),
+        torch.cat((gate_scale.transpose(0, 1), up_scale.transpose(0, 1))).flatten(1),
+        q2.view(torch.uint8).T.contiguous().view(q2.dtype),
+        st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
+    )
+
+
 def _shared_w1_transposed(w1, operand=None):
     gate, up = w1[0].chunk(2)
     return (operand or _shared_operand)(torch.cat((gate.T, up.T)))
@@ -112,12 +125,28 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
             owner._mx_replica_scratch = scratch, tags
         scratch, tags = owner._mx_replica_scratch
         planes = tuple(value.view(shape) for value, shape in zip(scratch, shapes))
-    elif backward and staged_udma_pull:
-        # The backward launcher takes direct Home weights separately and only
-        # needs execution storage for the replica half.
-        planes = tuple(torch.empty_like(value) for value in inputs)
     else:
-        planes = tuple(value.new_empty(shape) for value, shape in zip(inputs, shapes))
+        # The caller stream is serialized across launches. Every call overwrites
+        # the slots it executes, with new readiness lines and no residency tags.
+        compact = direct_home and not owner_push and (not backward or staged_udma_pull)
+        if compact:
+            shapes = tuple(value.shape for value in inputs)
+        key = tuple((tuple(shape), value.dtype) for shape, value in zip(shapes, inputs))
+        arena, views = getattr(owner, "_replica_execution_arena", (None, {}))
+        planes = views.get(key)
+        if planes is None:
+            sizes = tuple(math.prod(shape) * value.element_size() for shape, value in zip(shapes, inputs))
+            strides = tuple((size + 511) // 512 * 512 for size in sizes)
+            required = sum(strides)
+            if arena is None or arena.numel() < required:
+                arena, views = inputs[0].new_empty((required,), dtype=torch.uint8), {}
+            planes = []
+            offset = 0
+            for shape, value, size, stride in zip(shapes, inputs, sizes, strides):
+                planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
+                offset += stride
+            planes = views[key] = tuple(planes)
+            owner._replica_execution_arena = arena, views
         if not direct_home:
             for result, source in zip(planes, inputs):
                 result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
@@ -137,8 +166,15 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
         owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
         cacheable=cacheable and not symmetric_weights, backward=backward, symmetric_weights=symmetric_weights,
     )
-    allocations.remember((*first, *second, *replica[1:]))
-    placement.mapping.record_stream(torch.npu.current_stream())
+    caller = torch.npu.current_stream()
+    if len(replica) == 2:
+        # The four views share one backing allocation, which can be used by
+        # alternating caller streams before the arena grows or is released.
+        first[0].record_stream(caller)
+        allocations.remember((first[0], replica[1]))
+    else:
+        allocations.remember((*first, *second, *replica[1:]))
+    placement.mapping.record_stream(caller)
     return first, second, replica
 
 
@@ -227,6 +263,14 @@ class W8A8Function(torch.autograd.Function):
             owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
             placement, prepared
         )
+        shared_dgrad = ()
+        ctx.shared_dgrad_ready = None
+        blocks = getattr(placement, "shared_blocks", None)
+        if blocks is not None:
+            placement.shared_blocks = None
+            with torch.npu.stream(owner._weight_stream):
+                shared_dgrad = _shared_dgrad_from_blocks(*blocks)
+                ctx.shared_dgrad_ready = owner._weight_stream.record_event()
         if placement is not None:
             placement.physical_counts = state.counts
         if finish_forward is not None:
@@ -274,8 +318,10 @@ class W8A8Function(torch.autograd.Function):
             shared_z,
             *dgrad,
             *(w1_forward if recompute else (state.gate_up,)),
+            *shared_dgrad,
         )
         ctx.mark_non_differentiable(state.counts)
+        ctx.set_materialize_grads(False)  # Backward never reads the counts gradient.
         ctx.mark_dirty(out)
         return out, state.counts
 
@@ -283,6 +329,9 @@ class W8A8Function(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy, _counts=None):
         w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
+        shared_dgrad = ()
+        if ctx.shared_dgrad_ready is not None:
+            saved, shared_dgrad = saved[:-4], saved[-4:]
         if w1 is None:
             weights, saved = saved[:4], saved[4:]
         owner = ctx.owner
@@ -377,10 +426,16 @@ class W8A8Function(torch.autograd.Function):
                             else _shared_operand
                         )
                         forward_operands = (*_shared_operand(source), *weight_operand(sw1))
-                    dgrad_planes = _shared_weight_planes(
-                        owner, sw1, sw2, backward=True,
-                        cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
-                    )
+                    if shared_dgrad:
+                        caller.wait_event(ctx.shared_dgrad_ready)
+                        dgrad_planes = shared_dgrad
+                        for plane in dgrad_planes:
+                            plane.record_stream(caller)
+                    else:
+                        dgrad_planes = _shared_weight_planes(
+                            owner, sw1, sw2, backward=True,
+                            cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
+                        )
                     native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                      and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                      and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
@@ -472,7 +527,7 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
 
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
-        weight_grad_dtype=None, weight_grad_out=None):
+        weight_grad_dtype=None, weight_grad_out=None, return_counts=True):
     runtime = buffer._runtime
     with buffer._lock:
         runtime.ensure_alive()
@@ -542,20 +597,32 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if ids.numel() > buffer.max_recv_tokens:
                 raise ValueError("Average execution count exceeds max_recv_tokens")
             timer_capture = getattr(buffer, "_timer_capture", None)
-            outputs = buffer._balance.rank_outputs(ids, timer_capture is not None)
+            physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
+            # Registered weights must be visible before the Planner rendezvous.
+            if prepared is not None and buffer._symmetric_weight_range is not None:
+                if buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)):
+                    for weight in prepared:
+                        if caller != weight.stream:
+                            caller.wait_event(weight.ready)
             prepare_shared = bool(shared) and buffer.shared_forward is None and buffer.shared_precision == "mxfp8"
             cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
                             and not buffer._w8a8_standalone)
-            home_planes = shared_planes = weights_ready = None
+            reuse_shared_dgrad = (prepare_shared and gradients and buffer.shared_backward is None
+                                  and not cache_shared and buffer._shared_weight_quant == "2d"
+                                  and sw1.shape[-2] % 128 == 0 and sw1.shape[-1] % 64 == 0
+                                  and sw2.shape[-2] % 64 == 0 and sw2.shape[-1] % 64 == 0)
+            home_planes = shared_planes = shared_blocks = weights_ready = None
             if cache_shared:
                 _, cached = _shared_weight_snapshot(buffer, (sw1, sw2), backward=False)
                 if cached is not None:
                     _, _, shared_planes, _, weights_ready = cached
-            # Independent of placement. Quantize immutable home weights while the
-            # caller runs the rank planner. Cached planes already carry a readiness event.
-            if prepared is None or (prepare_shared and shared_planes is None):
+            enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
+            before_plan = caller.record_event() if enqueue_weights else None
+            buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                      buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+            if enqueue_weights:
                 stream = buffer._weight_stream
-                stream.wait_stream(caller)
+                stream.wait_event(before_plan)
                 with torch.no_grad(), torch.npu.stream(stream):
                     if prepared is None:
                         w1.record_stream(stream)
@@ -565,24 +632,18 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     if prepare_shared:
                         sw1.record_stream(stream)
                         sw2.record_stream(stream)
-                        shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
+                        if reuse_shared_dgrad:
+                            shared_blocks = tuple(_block_quant(value[0]) for value in (sw1, sw2))
+                            shared_planes = tuple(operand for q, scale, _ in shared_blocks
+                                                  for operand in (q, scale.view(torch.uint8).flatten(1)))
+                        else:
+                            shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
             forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
-
-        if buffer.flexbal:
-            physical, mapping, workspace = outputs
-            # The planner already rendezvouses the ranks. A registered producer
-            # must finish writing its weights before entering that rendezvous.
-            if prepared is not None and buffer._symmetric_weight_range is not None:
-                if buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)):
-                    for weight in prepared:
-                        if caller != weight.stream:
-                            caller.wait_event(weight.ready)
-            buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
-                                      buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
             placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                        buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             placement.forward_weights = forward_weights
+            placement.shared_blocks = shared_blocks
             if shared_planes is not None:
                 placement.shared_weight_planes = (shared_planes, weights_ready)
             if timer_capture is not None:
@@ -607,7 +668,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if finish is not None:
                 sy, _ = finish()
                 y.copy_((y.float() + sy.float()).to(y.dtype))
-        if placement and placement.uses_physical:
+        if placement and placement.uses_physical and (return_counts or stats is not None):
             # Public counts describe logical home experts, including rows a replica executed.
             totals = placement.source_counts()
             counts = totals[:, runtime.rank * e:(runtime.rank + 1) * e].sum(0, dtype=torch.int32)
@@ -617,4 +678,4 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)
-    return y, counts
+    return y, counts if return_counts else None

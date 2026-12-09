@@ -365,11 +365,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         inputs.RecordIfForeign(tensor);
         return address(tensor);
     };
-    // Scratch and outputs are allocated and last used here on the launch stream.
-    std::vector<torch::Tensor> temporaries;
-    auto scratch = [&](torch::IntArrayRef shape, torch::ScalarType dtype) {
-        const auto& tensor = temporaries.emplace_back(torch::empty(shape, dy.options().dtype(dtype)));
-        return address(tensor);
+    // Record aligned offsets first, then bind all scratch pointers to one arena.
+    int64_t scratchBytes = 0;
+    std::array<uint64_t*, 24> scratchFields{};
+    size_t scratchCount = 0;
+    auto reserveScratch = [&](uint64_t& field, int64_t bytes) {
+        field = scratchBytes;
+        scratchFields[scratchCount++] = &field;
+        scratchBytes += AlignUp(bytes, int64_t{512});
     };
 
     auto dx = torch::empty_like(dy);
@@ -434,8 +437,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             outputs.push_back(&shared[5]);
         }
         auto no_overlap = [](const torch::Tensor& out, const torch::Tensor& in) {
-            TORCH_CHECK(at::get_overlap_status(out, in) == at::MemOverlapStatus::No,
-                        "W8A8 gradient output buffers must not overlap inputs or one another");
+            const auto disjoint = in.is_contiguous() ? DisjointContiguous(out, in)
+                                                     : at::get_overlap_status(out, in) == at::MemOverlapStatus::No;
+            TORCH_CHECK(disjoint, "W8A8 gradient output buffers must not overlap inputs or one another");
         };
         for (size_t i = has_grad_out ? 0 : 2; i < outputs.size(); ++i) {
             const auto& out = *outputs[i];
@@ -482,18 +486,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 #endif
     a.dispatchBf16 = dispatch_bf16;
     a.x = inputAddress(dy);
-    a.packedP = route_weights_from_maps ? scratch({r}, p_type) : inputAddress(packed_p);
+    if (route_weights_from_maps) reserveScratch(a.packedP, r * packed_p.element_size());
+    else a.packedP = inputAddress(packed_p);
     a.routeWeightsFromMaps = route_weights_from_maps;
     if (raw) {
         if (source_replay) a.replaySourceX = inputAddress(dispatch);
         if (dispatch_bf16) {
-            a.replayRows = source_replay ? scratch({r, h}, torch::kBFloat16) : inputAddress(dispatch);
+            if (source_replay) reserveScratch(a.replayRows, 2 * r * h);
+            else a.replayRows = inputAddress(dispatch);
         } else if (!source_replay) {
             a.replayRows = inputAddress(dispatch);
         }
         if (recompute || !dispatch_bf16) {
-            a.xq = scratch({r, h}, fp8);
-            a.sx = scratch({r, h / 32}, e8m0);
+            reserveScratch(a.xq, r * h);
+            reserveScratch(a.sx, r * h / 32);
         }
     } else if (scales) {
         a.xq = inputAddress(dispatch);
@@ -508,8 +514,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     if (recompute) {
         a.w1 = inputAddress(weight_pairs[4]);
         a.s1 = inputAddress(weight_pairs[5]);
-        a.gate = scratch({r, f}, torch::kBFloat16);
-        a.up = scratch({r, f}, torch::kBFloat16);
+        reserveScratch(a.gate, 2 * r * f);
+        reserveScratch(a.up, 2 * r * f);
     } else if (packed_gate_up) {
         // Forward stores these planes at capacity strides. Only the live rows
         // are consumed, so no per-plane tensor views are needed for launch.
@@ -543,25 +549,30 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.dw1 = has_grad_out ? inputAddress(dw1) : address(dw1);
     a.dw2 = has_grad_out ? inputAddress(dw2) : address(dw2);
     // Receive BF16 dY for token-direction quantization independently of dHp.
-    if (dispatch_bf16) a.deff = scratch({r, h}, torch::kBFloat16);
+    if (dispatch_bf16) reserveScratch(a.deff, 2 * r * h);
     // MXFP8 reuses each consumed dHp tile for half of its FP32 dP products.
     // Recompute mode retains dHp and forms the products during row reduction.
-    a.db = scratch({r, f}, torch::kBFloat16);
-    a.hp = recompute ? a.db : scratch({r, f}, torch::kBFloat16);
+    reserveScratch(a.db, 2 * r * f);
+    if (!recompute) reserveScratch(a.hp, 2 * r * f);
     // Expert-local feature-format dY is overwritten by dX after dW2 drains.
-    a.packedY = scratch({r, h}, torch::kBFloat16);
-    a.dzq = scratch({r, 2 * f}, torch::kUInt8);
-    a.sz = scratch({r, 2 * f / 32}, torch::kUInt8);
+    reserveScratch(a.packedY, 2 * r * h);
+    reserveScratch(a.dzq, r * 2 * f);
+    reserveScratch(a.sz, r * 2 * f / 32);
     const int64_t padded = AlignUp(r + e * 63, int64_t{64});
     a.tokenXProvided = !token_pair.empty();
-    a.xt = a.tokenXProvided ? inputAddress(token_pair[0]) : scratch({padded * h}, torch::kUInt8);
-    a.sxt = a.tokenXProvided ? inputAddress(token_pair[1]) : scratch({padded * h / 32}, torch::kUInt8);
-    a.dt = scratch({padded * h}, torch::kUInt8);
-    a.sdt = scratch({padded * h / 32}, torch::kUInt8);
-    a.zt = scratch({padded * 2 * f}, torch::kUInt8);
-    a.szt = scratch({padded * 2 * f / 32}, torch::kUInt8);
-    a.bt = scratch({padded * f}, torch::kUInt8);
-    a.sbt = scratch({padded * f / 32}, torch::kUInt8);
+    if (a.tokenXProvided) {
+        a.xt = inputAddress(token_pair[0]);
+        a.sxt = inputAddress(token_pair[1]);
+    } else {
+        reserveScratch(a.xt, padded * h);
+        reserveScratch(a.sxt, padded * h / 32);
+    }
+    reserveScratch(a.dt, padded * h);
+    reserveScratch(a.sdt, padded * h / 32);
+    reserveScratch(a.zt, padded * 2 * f);
+    reserveScratch(a.szt, padded * 2 * f / 32);
+    reserveScratch(a.bt, padded * f);
+    reserveScratch(a.sbt, padded * f / 32);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
     const bool has_replay_flags = a.shared.w1 || (recompute && source_replay);
     const int64_t flags =
@@ -571,7 +582,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                                                                          : MegaMoeImpl::kBf16SharedDownRows;
     const int64_t sharedCounters =
         balance_map && a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
-    a.pipeline = scratch({(flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE}, torch::kInt32);
+    reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    // Only FlexBal serializes access on the caller stream across contexts.
+    torch::Tensor transient;
+    auto& arena = balance_map ? flexbal_scratch_ : transient;
+    if (!arena.defined() || arena.numel() < scratchBytes) {
+        arena = torch::empty({scratchBytes}, dy.options().dtype(torch::kUInt8));
+    }
+    if (balance_map) {
+        c10_npu::NPUCachingAllocator::recordStream(arena.storage().data_ptr(), stream);
+    }
+    const auto base = address(arena);
+    for (size_t i = 0; i < scratchCount; ++i) *scratchFields[i] += base;
+    if (recompute) a.hp = a.db;
     if (sharedCounters) a.shared.waveFlags = a.pipeline + flags * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t);
     auto timer = capture_timer
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute,

@@ -106,7 +106,11 @@ public:
         trainingTimer_ = timer;
         replica_.timer = timer;
     }
-    __aicore__ inline void BindReplica(const MegaMoeBalance::ReplicaDescriptor& descriptor) { replica_.Bind(descriptor); }
+    __aicore__ inline void BindReplica(const MegaMoeBalance::ReplicaDescriptor& descriptor)
+    {
+        replica_.Bind(descriptor);
+        replica_.weightSlotBase = descriptor[MegaMoeBalance::kForwardWeightSlotBase];
+    }
     __aicore__ inline void BindForwardStaging(GM_ADDR staging)
     {
         if (staging) {

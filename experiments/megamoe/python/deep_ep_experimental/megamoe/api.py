@@ -1447,6 +1447,7 @@ def fp8_fp4_mega_moe(
             prepared_weights,
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
+            **({"return_counts": False} if sym_buffer.flexbal else {}),
         )
         return
     if weight_grad_dtype is not None or weight_grad_out is not None:
