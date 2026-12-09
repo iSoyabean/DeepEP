@@ -25,12 +25,19 @@ struct MxReplica {
     {
         return desc && slot >= desc[kHomeExperts];
     }
-    __aicore__ inline void Wait(uint32_t matrix, uint32_t slot, uint32_t stripes) const
+    __aicore__ inline uint32_t Wait(uint32_t matrix, uint32_t slot, uint32_t stripes) const
     {
-        if (!IsReplicaSlot(slot)) return;
-        for (uint32_t w = 0; w < desc[kAicWorkers]; ++w)
-            while (ReadGmByPassDCache(Line(matrix, slot, w)) < int32_t(stripes)) {}
+        if (!IsReplicaSlot(slot)) return UINT32_MAX;
+        uint32_t prefix = UINT32_MAX;
+        for (uint32_t w = 0; w < desc[kAicWorkers]; ++w) {
+            int32_t ready;
+            do {
+                ready = ReadGmByPassDCache(Line(matrix, slot, w));
+            } while (ready < int32_t(stripes));
+            if (uint32_t(ready) < prefix) prefix = uint32_t(ready);
+        }
         DataSyncBarrier<MemDsbT::ALL>();
+        return prefix;
     }
     __aicore__ inline void Move(GM_ADDR dst, GM_ADDR src, uint32_t bytes, uint32_t ub,
                                 uint32_t worker, uint32_t workers, bool localSource = false,

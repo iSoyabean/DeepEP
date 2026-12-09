@@ -198,6 +198,8 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     const bool replicaSlot = gmmAddrInfo.replica.IsReplicaSlot(gmmAddrInfo.replicaSlot);
+    // This prefix belongs to this projection and slot in the current launch only.
+    uint32_t visibleStripes = replicaSlot ? 0U : UINT32_MAX;
     const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
     uint32_t pendingLoops[4];
     uint32_t pendingCount = 0U;
@@ -224,8 +226,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
-        if (gmmAddrInfo.replica.desc) gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot,
-            (nLoc + Get<N_VALUE>(actualShape) + 255) / 256);
+        const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
+        if (visibleStripes < stripes)
+            visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
@@ -268,35 +271,39 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         bool nextInputReady = false;
         // Replica weights can still be in flight. Keep the current FIX
         // publication ahead of the next iteration's weight readiness wait.
-        if (nextIdx < tileNum && !replicaSlot) {
+        if (nextIdx < tileNum) {
             const auto nextCoord = workSet.scheduler.GetBlockCoord(nextIdx);
-            const uint32_t nextMLoc = Get<M_VALUE>(nextCoord);
-            const uint32_t nextWave = nextMLoc / config.tileM;
-            const uint32_t nextTarget =
-                (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
-            nextInputReady = (nextWave == waveIdx) || IsShared ||
-                             (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
-                              AscendC::ReadGmByPassDCache(
-                                  gmmAddrInfo.dispatchToGmm1Flag +
-                                  static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
-                                  static_cast<int32_t>(nextTarget));
+            const auto nextShape = workSet.scheduler.GetBlockShape(nextCoord);
+            const uint32_t required = (Get<N_VALUE>(nextCoord) + Get<N_VALUE>(nextShape) + 255) / 256;
+            if (visibleStripes >= required) {
+                const uint32_t nextMLoc = Get<M_VALUE>(nextCoord);
+                const uint32_t nextWave = nextMLoc / config.tileM;
+                const uint32_t nextTarget =
+                    (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
+                nextInputReady = (nextWave == waveIdx) || IsShared ||
+                                 (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
+                                  AscendC::ReadGmByPassDCache(
+                                      gmmAddrInfo.dispatchToGmm1Flag +
+                                      static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
+                                      static_cast<int32_t>(nextTarget));
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-            const auto actual = workSet.scheduler.GetBlockShape(nextCoord);
-            auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
-                Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
-            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(nextCoord)),
-                Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
-            typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
-            if (nextInputReady) {
-                auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
-                    Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
-                auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
-                    Te::MakeShape(Get<M_VALUE>(actual), config.scaleK));
-                blockMmad.PrefetchTile(na, nsa, b, sb, shape);
-            } else {
-                blockMmad.PrefetchWeight(b, sb, shape);
-            }
+                const auto actual = nextShape;
+                auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
+                    Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
+                auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(nextCoord)),
+                    Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
+                typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
+                if (nextInputReady) {
+                    auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
+                        Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
+                    auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
+                        Te::MakeShape(Get<M_VALUE>(actual), config.scaleK));
+                    blockMmad.PrefetchTile(na, nsa, b, sb, shape);
+                } else {
+                    blockMmad.PrefetchWeight(b, sb, shape);
+                }
 #endif
+            }
         }
         if (eagerPublish) {
             retirePendingFix();
