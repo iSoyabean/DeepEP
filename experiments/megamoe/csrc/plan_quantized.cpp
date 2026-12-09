@@ -338,7 +338,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         tiling_.dispatchBufferConfig = DispatchConfig(tiling_, platform_.ub);
         SetSendMaskConfigs(tiling_, platform_.ub);
     }
-    static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeTilingData) == 264, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
     if (optimized_shape && symmetric_bytes >= optimized_required) {
