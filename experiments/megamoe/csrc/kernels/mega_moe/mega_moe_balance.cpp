@@ -17,43 +17,36 @@
 namespace MegaMoeBalance {
 using namespace AscendC;
 
-__aicore__ inline void Load(LocalTensor<bfloat16_t> scratch, GM_ADDR source, uint32_t count)
-{
-    GlobalTensor<bfloat16_t> input;
-    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(source));
-    input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    DataCopyExtParams copy{1, count * uint32_t(sizeof(bfloat16_t)), 0, 0, 0};
-    DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
-    DataCopyPad(scratch, input, copy, pad);
-    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-}
-
-__aicore__ inline void Store(LocalTensor<bfloat16_t> scratch, GM_ADDR destination, uint32_t count)
-{
-    GlobalTensor<bfloat16_t> output;
-    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(destination));
-    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopyExtParams copy{1, count * uint32_t(sizeof(bfloat16_t)), 0, 0, 0};
-    DataCopyPad(output, scratch, copy);
-    // Complete the read of this UB before the next load reuses it.
-    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-}
-
+// We only copy the owner weights selected by this call. Two independent UB
+// slots let MTE2 read the next chunk while MTE3 publishes the preceding one.
+constexpr uint32_t kPublishChunk = 2 * kCopyElements;
 __aicore__ inline void Copy(LocalTensor<bfloat16_t> scratch, GM_ADDR source, GM_ADDR destination,
                              uint64_t elements, uint32_t lane, uint32_t workers)
 {
-    for (uint64_t begin = uint64_t(lane) * kCopyElements; begin < elements;
-         begin += uint64_t(workers) * kCopyElements) {
-        const uint32_t count = elements - begin < kCopyElements ? elements - begin : kCopyElements;
-        Load(scratch, source + begin * 2, count);
-        Store(scratch, destination + begin * 2, count);
+    uint64_t begin = uint64_t(lane) * kPublishChunk;
+    if (begin >= elements) return;
+    GlobalTensor<bfloat16_t> input, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(source));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(destination));
+    input.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t slot = 0;
+    for (; begin < elements; begin += uint64_t(workers) * kPublishChunk, slot ^= 1U) {
+        const uint32_t n = elements - begin < kPublishChunk ? elements - begin : kPublishChunk;
+        const auto event = slot ? EVENT_ID1 : EVENT_ID0;
+        const DataCopyExtParams cp{1, n * uint32_t(sizeof(bfloat16_t)), 0, 0, 0};
+        auto tmp = scratch[slot * kPublishChunk];
+        WaitFlag<HardEvent::MTE3_MTE2>(event);
+        DataCopyPad(tmp, input[begin], cp, DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(event);
+        WaitFlag<HardEvent::MTE2_MTE3>(event);
+        DataCopyPad(output[begin], tmp, cp);
+        SetFlag<HardEvent::MTE3_MTE2>(event);
     }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
 }  // namespace MegaMoeBalance
@@ -94,7 +87,7 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         const uint32_t mapBytes = cfg.world * slots * uint32_t(sizeof(int32_t));
         TPipe pipe;
         TBuf<TPosition::VECCALC> b;
-        const uint32_t copyBytes = kCopyElements * sizeof(bfloat16_t);
+        const uint32_t copyBytes = 2 * kPublishChunk * sizeof(bfloat16_t);
         pipe.InitBuffer(b, mapBytes > copyBytes ? Align(mapBytes, 32) : copyBytes);
         auto scratch = b.Get<bfloat16_t>();
         // Read the immutable placement table once per lane before scanning
