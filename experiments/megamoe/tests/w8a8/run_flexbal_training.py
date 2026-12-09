@@ -25,10 +25,6 @@ def arguments():
         parser.add_argument("--" + field, type=int, default=default)
     parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced", "rank-balanced-random", "rank-balanced-empty", "rank-balanced-tails"), default="balanced")
     parser.add_argument("--flexbal", action="store_true")
-    parser.add_argument("--check-rank-admission", action="store_true",
-                        help="Reject one invalid rank before running the valid microbatches")
-    parser.add_argument("--check-backward-admission", action="store_true",
-                        help="Reject a different backward order on rank 3 and check that a retry is bitwise exact")
     parser.add_argument("--flexbal-fixed-owner", action="store_true")
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
@@ -423,48 +419,6 @@ def main():
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
         }
-        if args.check_rank_admission:
-            if not args.flexbal:
-                raise ValueError("--check-rank-admission requires --flexbal")
-            # Poison exactly one rank. All ranks must return the same error and
-            # leave visible state intact before the following valid microbatch.
-            seq = op._sequence
-            op.topk_idx = ids.clone()
-            if rank == 3:
-                op.topk_idx[0, 0] = -1
-            with torch.no_grad():
-                sentinel = torch.full_like(x, 3)
-                stats = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device)
-                try:
-                    fp8_fp4_mega_moe(sentinel, w1, w2, op, *shared_weights,
-                                     cumulative_local_expert_recv_stats=stats,
-                                     activation_clamp=args.swiglu_limit, prepared_weights=prepared_weights)
-                except ValueError as exc:
-                    assert "rank=3" in str(exc) and "logical expert ID out of range" in str(exc), str(exc)
-                    report["admission_error"] = str(exc)
-                else:
-                    raise AssertionError("An invalid distributed route was accepted")
-                assert op._sequence == seq and bool(sentinel.eq(3).all()) and not bool(stats.any())
-            op.topk_idx = ids
-        if args.check_backward_admission:
-            if not args.flexbal or not args.fuse_shared_and_redispatch or args.microbatches < 2:
-                raise ValueError("The backward admission check requires fused FlexBal with two or more microbatches")
-            expected = {name: digest(value) for name, value in step(with_counts=True).items()}
-            first, _ = forward(microbatch=0)
-            second, _ = forward(microbatch=1)
-            epoch = op._gradient_epoch
-            try:
-                get_gradients(second if rank == 3 else first, leaves, dy)
-            except ValueError as exc:
-                assert "rank=3" in str(exc) and "microbatch order" in str(exc), str(exc)
-                report["backward_admission_error"] = str(exc)
-            else:
-                raise AssertionError("A mismatched backward order was accepted")
-            assert op._gradient_epoch == epoch
-            del first, second
-            actual = {name: digest(value) for name, value in step(with_counts=True).items()}
-            assert actual == expected
-            report["backward_admission_retry_bitwise"] = len(actual)
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq

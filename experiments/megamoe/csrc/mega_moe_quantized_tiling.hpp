@@ -214,7 +214,6 @@ struct MegaMoeTilingData {
     // 物理每机 EP rank 数，rank 按机器连续编号；0 表示未知，仅关闭刀片交错；peer均衡及wave轮换仍有效。
     uint32_t dispatchRanksPerNode;
     uint64_t homeMX[4]{};  // W1, S1, W2, S2 for resident expert slots
-    uint64_t rankAdmission{};
     uint64_t savedExpertOffsets{};
 };
 #endif

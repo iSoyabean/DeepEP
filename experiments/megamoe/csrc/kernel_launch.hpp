@@ -4,6 +4,7 @@
 // Modified by xixing 2026
 
 #pragma once
+#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include <cstdint>
 #include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
@@ -22,7 +23,7 @@ extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t u
                                                   uint8_t* workspace, uint8_t* dispatch, uint8_t* scales,
                                                   uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
                                                   uint64_t ffts_addr, uint8_t* timer,
-                                                  const MegaMoeImpl::SharedBF16Args* shared, uint8_t* replica);
+                                                  const MegaMoeImpl::SharedBF16Args* shared, MegaMoeBalance::ReplicaDescriptor replica);
 
 extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
                                                 uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,

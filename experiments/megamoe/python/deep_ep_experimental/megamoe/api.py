@@ -12,7 +12,7 @@ import numbers
 import threading
 from typing import TYPE_CHECKING, Literal
 
-from deep_ep._runtime import Runtime, integer, warn_unclosed
+from deep_ep._runtime import Runtime, _physical_device_id, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
 from .validation import check_routing, collective_check
@@ -34,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 14:
+    if getattr(extension, "api_protocol", None) != 15:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -52,6 +52,7 @@ class _MegaRuntime(Runtime):
         bf16_training=False,
         w8a8_training=False,
         udma_qps=0,
+        weight_arena=None,
         debug_collectives=False,
         **kwargs,
     ):
@@ -60,6 +61,7 @@ class _MegaRuntime(Runtime):
         self._megamoe_udma_qps = udma_qps
         self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
         self._use_caller_stream = bf16 or w8a8_training
+        self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
     def use_caller_stream(self):
@@ -153,6 +155,7 @@ class SymmBuffer:
         flexbal_proportional: bool = False,
         flexbal_fixed_owner: bool = False,
         flexbal_owner_push: bool = False,
+        symmetric_weight_layers: int = 0,
         fuse_shared_and_redispatch: bool = False,
         forward_dispatch: str | None = None,
         forward_combine: str | None = None,
@@ -172,6 +175,9 @@ class SymmBuffer:
         bf16 = mma_type == "bf16xbf16"
         bf16_training = bf16 and need_grad is True
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        if (type(symmetric_weight_layers) is not int or symmetric_weight_layers < 0
+                or (symmetric_weight_layers and not (w8a8_training and flexbal and not flexbal_owner_push))):
+            raise ValueError("symmetric_weight_layers requires W8A8 training with receiver-pull FlexBal")
         if ranks_per_node is None:
             ranks_per_node = 8 if bf16_training or w8a8_training else 0
             if w8a8_training and flexbal:
@@ -390,6 +396,7 @@ class SymmBuffer:
             self.dispatch_rebuilder_factory = None
             self._balance = self.last_plan = None
             self._mx_replica_scratch = None
+            self._mx_replica_ready = None
             self._w8a8_standalone = True
             # FlexBal configuration validation already requires 256-aligned H/F.
             self._p1_udma_replica_pipeline = (
@@ -400,7 +407,6 @@ class SymmBuffer:
             )
             self._mx_shared_weight_planes = {}
             self._mx_publication = (0, (), ())
-            self._planner_stream = torch.npu.Stream(device=self._device)
             self._weight_stream = torch.npu.Stream(device=self._device)
             self._sequence = self._gradient_epoch = 0
             self._balance_offset = balance_offset - forward_bytes
@@ -418,8 +424,20 @@ class SymmBuffer:
         self._graph_plans = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
+        self._symmetric_weight_layers = symmetric_weight_layers
+        self._symmetric_weight_arena = None
+        self._symmetric_weight_range = None
         try:
             self.allocate_inputs()
+            if symmetric_weight_layers:
+                import os
+
+                # W1 has twice the elements of W2, with two orientations and 1/32 scale overhead.
+                self._symmetric_weight_layer_bytes = 6 * home * hidden * intermediate_hidden * 33 // 32
+                physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+                self._symmetric_weight_arena = require_native("MegaMoE")._SymmetricWeightArena(
+                    symmetric_weight_layers * self._symmetric_weight_layer_bytes, physical_device
+                )
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -442,8 +460,12 @@ class SymmBuffer:
             bf16_training=bf16_training,
             w8a8_training=w8a8_training,
             udma_qps=udma_qps,
+            weight_arena=self._symmetric_weight_arena,
             debug_collectives=debug_collectives,
         )
+        if self._symmetric_weight_arena is not None:
+            arena = self._symmetric_weight_arena
+            self._symmetric_weight_range = arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size
         if route_log is not None:
             self._backward_dispatch_qp_weights = route_log.weights(self._runtime.rank, size, ranks_per_node, auto_qps)
         if flexbal:
@@ -461,6 +483,18 @@ class SymmBuffer:
                 raise
         if bf16 or flexbal:
             self._runtime.barrier()
+
+    def _symmetric_weight_addresses(self, planes):
+        if self._symmetric_weight_range is None:
+            return ()
+        local, symmetric, size = self._symmetric_weight_range
+        offsets = tuple(plane.data_ptr() - local for plane in planes)
+        registered = tuple(0 <= offset <= size - plane.nbytes for offset, plane in zip(offsets, planes))
+        if all(registered):
+            return tuple(symmetric + offset for offset in offsets)
+        if any(registered):
+            raise ValueError("All four MXFP8 planes must belong to the same registered weight arena")
+        return ()
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
@@ -766,11 +800,13 @@ class SymmBuffer:
     def destroy(self):
         with self._lock:
             self._runtime.close()
-            if self.flexbal:
+            if getattr(self, "flexbal", False):
                 if self._balance is not None:
                     self._balance.close()
                     self._balance = self.last_plan = None
-                self._mx_replica_scratch = None
+                self._mx_replica_scratch = self._mx_replica_ready = None
+                self._symmetric_weight_range = self._symmetric_weight_arena = None
+                self._runtime._weight_arena = None
                 self._mx_shared_weight_planes.clear()
                 self._mx_publication = (0, (), ())
             self._plan = self._plan_bs = self._plan_key = None
@@ -1287,7 +1323,8 @@ def _run(
 
 
 def prepare_w8a8_weights(
-    l1_weights: Tensor, l2_weights: Tensor, *, weight_quant: str = "2d"
+    l1_weights: Tensor, l2_weights: Tensor, *, weight_quant: str = "2d",
+    sym_buffer: SymmBuffer | None = None, symmetric_layer: int | None = None,
 ) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
     """Build both MXFP8 orientations from the same local FP32 or BF16 routed weights.
 
@@ -1297,10 +1334,41 @@ def prepare_w8a8_weights(
     Storage contains quantized values and scales only. The positional weight
     tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
     Accepts both canonical and Megatron routed weights.
+
+    Set sym_buffer and symmetric_layer together to prepare into a registered
+    layer slot. All EP ranks must select the same slot. Leave its contents
+    intact until every backward that uses this snapshot has finished.
     """
     from ._w8a8 import prepare_weights
 
-    return prepare_weights(l1_weights, l2_weights, weight_quant)
+    if sym_buffer is None and symmetric_layer is None:
+        return prepare_weights(l1_weights, l2_weights, weight_quant)
+    if (not isinstance(sym_buffer, SymmBuffer) or type(symmetric_layer) is not int
+            or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        if l1_weights.device != sym_buffer.x.device or l2_weights.device != sym_buffer.x.device:
+            raise ValueError("Symmetric weights must be on the buffer's device")
+        home = sym_buffer.num_experts // sym_buffer._runtime.world_size
+        _routed_weight_layout(l1_weights, l2_weights, (home, sym_buffer.hidden, sym_buffer.intermediate_hidden))
+        sym_buffer._runtime.use_caller_stream()
+        arena = sym_buffer._symmetric_weight_arena
+        keepalive = arena.keepalive()
+        offset = symmetric_layer * sym_buffer._symmetric_weight_layer_bytes
+        end = offset + sym_buffer._symmetric_weight_layer_bytes
+        view = _extension()._symmetric_weight_view
+
+        def allocate(weight, shape, dtype):
+            nonlocal offset
+            size = math.prod(shape)
+            if offset + size > end:
+                raise ValueError("Prepared weight planes exceed the registered layer slot")
+            tensor = view(weight, arena.local_address(offset, size), shape, dtype, keepalive)
+            offset += size
+            return tensor
+
+        return prepare_weights(l1_weights, l2_weights, weight_quant, allocate=allocate)
 
 
 def fp8_fp4_mega_moe(

@@ -367,7 +367,7 @@ private:
     __aicore__ inline bool UsesUdmaDxHalves() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
-        return a.udmaStages == MegaMoeTransport::kW8A8Default && a.admission &&
+        return a.udmaStages == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
                a.hidden == 2 * kDxHalfColumns && UsesReplicaSchedule();
 #else
         return false;

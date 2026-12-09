@@ -25,15 +25,13 @@ public:
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
     void enable_rank_planner();
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids, bool capture = false);
-    torch::Tensor rank_control(uint64_t signature, bool error, bool deferred);
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
-                   c10::optional<uint64_t> signature, c10::optional<torch::Tensor> probabilities, bool fixed_owner);
+                   bool fixed_owner);
     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
-                    c10::optional<torch::Tensor> admission, uint64_t publication_epoch = 0,
-                    c10::optional<torch::Tensor> replica_ready = c10::nullopt);
-    torch::Tensor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push = false,
-                                          c10::optional<torch::Tensor> replica_cache = c10::nullopt,
-                                          bool staged_udma_pull = false);
+                    uint64_t publication_epoch = 0);
+    MegaMoeBalance::ReplicaDescriptor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push,
+                                          c10::optional<torch::Tensor> replica_cache,
+                                          bool staged_udma_pull, const std::vector<uint64_t>& symmetric_weights);
     torch::Tensor read_mx_publication() const;
     void close();
     uint32_t aic_workers() const { return platform_.aic; }
@@ -53,7 +51,7 @@ private:
     PlatformInfo platform_;
     MegaMoeBalance::KernelConfig config_;
     MegaMoeBalance::WindowLayout layout_;
-    torch::Tensor context_, admission_result_;
+    torch::Tensor context_;
 };
 
 }  // namespace deepep::megamoe::bf16

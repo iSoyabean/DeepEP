@@ -84,7 +84,7 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         elif case == "w8a8-dual-qp-mismatch":
             peer[-1] ^= 1 << 15
         elif case == "engine":
-            peer[7] = 1
+            peer[-1] = 1
         return [local, peer]
 
     if backend == "store":

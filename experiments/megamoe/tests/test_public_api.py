@@ -439,6 +439,8 @@ def test_bf16_receive_capacity(backend, need_grad, capacity):
     backend.ext._inference_max_recv_tokens = Mock(return_value=102)
     backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
     options = {} if capacity is None else {"max_recv_tokens": capacity}
+    if need_grad:
+        options["ranks_per_node"] = 2
     if need_grad and capacity is None:
         with pytest.raises(ValueError, match="max_recv_tokens"):
             api.SymmBuffer(*args, mma_type="bf16xbf16", need_grad=True, **options)

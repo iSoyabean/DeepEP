@@ -54,16 +54,15 @@ constexpr int RankExpertStride(int world, int home)
 }
 
 struct RankWindow {
-    uint32_t counters, counts, admission, bytes;
+    uint32_t counters, counts, bytes;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
     constexpr RankWindow(uint32_t world, uint32_t home)
         : counters(world * 64),
           counts(counters + kRankBlocks * 64),
-          admission(Align(counts + RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home) *
-                                    sizeof(int32_t), 64)),
-          bytes(admission + 64) {}
+          bytes(Align(counts + RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home) *
+                                    sizeof(int32_t), 64)) {}
 };
 
 constexpr uint32_t kRankWindowBytes = RankWindow(kMoonEpWorld, kMaxHomeExperts).bytes;

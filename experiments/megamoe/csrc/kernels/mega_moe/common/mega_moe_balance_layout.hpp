@@ -18,7 +18,7 @@ constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
-constexpr uint32_t kForwardDescriptorWords = 11;
+constexpr uint32_t kForwardDescriptorWords = 15;
 constexpr uint32_t kReplicaCacheLineWords = 8;
 constexpr uint32_t kCopyElements = 4096;
 
@@ -86,8 +86,7 @@ struct WindowLayout {
     }
 };
 
-// Forward descriptor is an int64 tensor so the Python/C++/device ABI does
-// not depend on packed struct alignment. ready uses [2, physical, aic, 16]
+// A by-value kernel argument. Ready uses [2, physical, aic, 16]
 // int32 words; the first word in each 64-byte producer line is its ready bit.
 enum ForwardDescriptorWord : uint32_t {
     kBaseOffset = 0,
@@ -101,15 +100,23 @@ enum ForwardDescriptorWord : uint32_t {
     kReplicaCache = 8,
     kPublicationOffset = 9,
     kStagedUdmaPull = 10,
+    kSymW1 = 11,
+    kSymS1 = 12,
+    kSymW2 = 13,
+    kSymS2 = 14,
+};
+
+struct ReplicaDescriptor {
+    int64_t words[kForwardDescriptorWords]{};
+
+    MEGAMOE_BALANCE_HD explicit operator bool() const { return words[kReady] != 0; }
+    MEGAMOE_BALANCE_HD int64_t operator[](uint32_t i) const { return words[i]; }
 };
 
 struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
-    uint64_t admission{};
     uint64_t publicationEpoch{};
-    uint64_t readyToClear{};
-    uint32_t readyLines{};
 };
 
 }  // namespace MegaMoeBalance

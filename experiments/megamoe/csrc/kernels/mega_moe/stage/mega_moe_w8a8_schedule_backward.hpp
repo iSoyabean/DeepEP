@@ -58,7 +58,7 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
-    if (section == DZ_DONE && a.admission && DzStripes()) {
+    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
         // The striped dW1 path uses its own readiness lines. All remaining
         // consumers of DZ_DONE require every AIV producer to have retired.
         auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0));
@@ -85,7 +85,7 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
-    if (section == DZ_DONE && a.admission && DzStripes()) {
+    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
         WaitFlagValue(section, e, 0, count);
         return;
     }
@@ -392,7 +392,7 @@ __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) c
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
     const uint32_t block = GetBlockIdx();
-    if (!a.admission || (a.udmaStages && !UsesReplicaSchedule()) || GetBlockNum() != 32 ||
+    if (!a.flexbalFastPath || (a.udmaStages && !UsesReplicaSchedule()) || GetBlockNum() != 32 ||
         a.hidden != 7168 || a.ffn != 2560) {
         return block;
     }
@@ -720,7 +720,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                                                         bool replayPerExpert)
 {
     const bool prepareDyOnReplayLane = UsesReplicaSchedule() && (!UsesWholeDxRows() || UsesBackwardUdma());
-    const bool retireEmptyWithoutWait = replayPerExpert && prepareDyOnReplayLane && a.balanceMap && a.admission &&
+    const bool retireEmptyWithoutWait = replayPerExpert && prepareDyOnReplayLane && a.balanceMap && a.flexbalFastPath &&
                                         a.shared.mxDy.data && !a.dispatchBf16;
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
@@ -909,7 +909,7 @@ __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
     if (!a.balanceMap) return Dw1Start(dw1Expert_);
     const uint32_t block = GetBlockIdx();
     const uint32_t tiles = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-    if (!a.balanceMap || !a.admission || priorityDw1_ || dw1Expert_ >= a.experts / 2 ||
+    if (!a.balanceMap || !a.flexbalFastPath || priorityDw1_ || dw1Expert_ >= a.experts / 2 ||
         GetBlockNum() != 32 || tiles % 32 != 16) {
         return block;
     }
@@ -1111,7 +1111,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        if (a.balanceMap && a.admission && !priorityDw1_ && !a.fp32WeightGrad &&
+        if (a.balanceMap && a.flexbalFastPath && !priorityDw1_ && !a.fp32WeightGrad &&
             dw1Expert_ < a.experts / 2 && !gradientTiles_.SharedHome(dw1Expert_)) {
             // Local tiles need only the FIX retirement at the end of the expert.
             // Keep the same tile order while reusing the GEMM views for the range.
@@ -1312,9 +1312,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     if (a.balanceMap) {
         GM_ADDR windows[MegaMoeBalance::kMaxWorld];
         for (uint32_t rank = 0; rank < a.world; ++rank) windows[rank] = Peer(rank, 0);
-        replica_.Bind(Addr(a.replica));
+        replica_.Bind(a.replica);
         replica_.weightSlotBase = a.dgradSlotBase;
         replica_.timer = timer_;
+        if constexpr (g_coreType == AIV) {
+            if (VCore() % 2) replica_.ResetReady(VCore() / 2);
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+        SyncAll<false>();
         const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,

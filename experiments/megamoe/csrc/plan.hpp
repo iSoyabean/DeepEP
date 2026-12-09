@@ -13,6 +13,7 @@
 #include <vector>
 #include <torch/extension.h>
 #include "host_utils.hpp"
+#include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 
@@ -79,8 +80,7 @@ public:
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
-                                      c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
-                                      c10::optional<torch::Tensor> admission);
+                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home);
 
     int64_t workspace_bytes() const
     {
@@ -99,6 +99,7 @@ private:
     c10::optional<c10::Stream> training_plan_stream_;
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
     torch::Tensor workspace_;
+    torch::Tensor forward_staging_;
     torch::Tensor context_;
     torch::Tensor local_buffer_;
     torch::Tensor replay_counts_;
@@ -129,10 +130,9 @@ public:
         bool source_replay, const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages,
         bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
-        c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home_weights,
-        c10::optional<torch::Tensor> admission, bool route_weights_from_maps);
+        c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home_weights,
+        bool flexbal_fast_path, bool route_weights_from_maps);
 
-    void finish_admission(bool accepted);
 
 private:
     PlatformInfo platform_;
@@ -145,7 +145,6 @@ private:
     uint32_t topk_;
     uint32_t experts_;
     uint32_t generation_ = 0;
-    bool admission_pending_ = false;
     int64_t window_bytes_ = 0;
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;

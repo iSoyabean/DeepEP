@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include <torch/extension.h>
+#include <torch_npu/csrc/aten/common/from_blob.h>
 #include "plan.hpp"
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
@@ -22,8 +23,15 @@ PYBIND11_MODULE(_C, module)
         return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
     });
 #endif
-    module.attr("api_protocol") = 14;
+    module.attr("api_protocol") = 15;
     module.attr("quantized_enabled") = true;
+    module.def("_symmetric_weight_view", [](const torch::Tensor& like, uintptr_t address,
+                                           const std::vector<int64_t>& shape, torch::ScalarType dtype,
+                                           const py::capsule& capsule) {
+        auto owner = *capsule.get_pointer<std::shared_ptr<void>>();
+        return at_npu::native::from_blob(reinterpret_cast<void*>(address), shape,
+                                        [owner = std::move(owner)](void*) {}, like.options().dtype(dtype));
+    });
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -41,24 +49,23 @@ PYBIND11_MODULE(_C, module)
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"));
     using deepep::megamoe::bf16::BalancePlan;
+    py::class_<MegaMoeBalance::ReplicaDescriptor>(module, "_ReplicaDescriptor");
     py::class_<BalancePlan>(module, "BalancePlan")
         .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t>(),
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
-        .def("rank_control", &BalancePlan::rank_control, py::arg("signature"), py::arg("error"),
-             py::arg("deferred") = false)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
-             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
+             py::arg("fixed_owner") = false)
         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
-             py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt,
-             py::arg("publication_epoch") = 0, py::arg("replica_ready") = c10::nullopt)
+             py::arg("s2"), py::arg("mapping"), py::arg("publication_epoch") = 0)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
              py::arg("mapping"), py::arg("ready"), py::arg("owner_push") = false,
-             py::arg("replica_cache") = c10::nullopt, py::arg("staged_udma_pull") = false)
+             py::arg("replica_cache") = c10::nullopt, py::arg("staged_udma_pull") = false,
+             py::arg("symmetric_weights") = std::vector<uint64_t>{})
         .def("_read_mx_publication", &BalancePlan::read_mx_publication)
         .def_property_readonly("aic_workers", &BalancePlan::aic_workers)
         .def("close", &BalancePlan::close);
@@ -105,7 +112,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt,
-             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("admission") = c10::nullopt)
+             py::arg("home") = std::vector<torch::Tensor>{})
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
@@ -134,8 +141,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
              py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("admission") = c10::nullopt, py::arg("route_weights_from_maps") = false)
-        .def("finish_admission", &W8A8BackwardPlan::finish_admission, py::arg("accepted"));
+             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false);
     module.attr("bf16_enabled") = true;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),

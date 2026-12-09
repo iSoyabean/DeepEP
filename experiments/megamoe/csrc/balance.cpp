@@ -22,8 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner);
-extern "C" void moonep_control_do(void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -156,7 +155,6 @@ void BalancePlan::enable_rank_planner()
                 offset + bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        bytes, 0, bytes));
-    admission_result_ = torch::empty({config_.world}, context_.options().dtype(torch::kInt32));
     rank_enabled_ = true;
 }
 
@@ -175,22 +173,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
             torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
 }
 
-torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error, bool deferred)
-{
-    CheckAlive();
-    TORCH_CHECK(rank_enabled_, "rank planner is not initialized");
-    const auto stream = c10_npu::getCurrentNPUStream();
-    auto result = deferred ? torch::empty_like(admission_result_) : admission_result_;
-    moonep_control_do(stream.stream(), Ptr(context_), Ptr(result),
-                      config_.rank, config_.world, config_.home, config_.baseOffset + layout_.totalBytes, signature, error);
-    Record(result);
-    Record(context_);
-    return deferred ? result : result.narrow(0, 0, 1);
-}
-
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
-                            int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
-                            c10::optional<torch::Tensor> probabilities, bool fixed_owner)
+                            int64_t capacity, bool proportional, bool fixed_owner)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -210,25 +194,14 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
-    TORCH_CHECK(signature.has_value() == probabilities.has_value(), "admission requires route weights and signature");
-    if (probabilities) {
-        CheckTensor(*probabilities, 2, "rank route weights");
-        TORCH_CHECK(probabilities->device() == ids.device() && probabilities->sizes() == ids.sizes() &&
-                    (probabilities->scalar_type() == torch::kBFloat16 || probabilities->scalar_type() == torch::kFloat),
-                    "invalid rank route weights");
-        Record(*probabilities);
-    }
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture, proportional, signature.has_value(), signature.value_or(0),
-                   probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
-                   probabilities && probabilities->scalar_type() == torch::kFloat, fixed_owner);
+                   config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
-                             torch::Tensor mapping, c10::optional<torch::Tensor> admission, uint64_t publication_epoch,
-                             c10::optional<torch::Tensor> replica_ready)
+                             torch::Tensor mapping, uint64_t publication_epoch)
 {
     CheckAlive();
     CheckMap(mapping);
@@ -246,19 +219,6 @@ void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s
                 s1.numel() * 32 == w1.numel() && s2.numel() * 32 == w2.numel(), "Invalid MX weight/scale layout");
     auto cfg = config_;
     cfg.publicationEpoch = publication_epoch;
-    if (replica_ready) {
-        CheckReplicaReady(*replica_ready);
-        cfg.readyToClear = reinterpret_cast<uint64_t>(replica_ready->data_ptr());
-        cfg.readyLines = replica_ready->numel() / MegaMoeBalance::kReadyLineInts;
-        Record(*replica_ready);
-    }
-    if (admission) {
-        CheckTensor(*admission, 1, "rank admission");
-        TORCH_CHECK(admission->device() == context_.device() && admission->scalar_type() == torch::kInt32 &&
-                    admission->numel() == config_.world, "Invalid rank admission");
-        cfg.admission = reinterpret_cast<uint64_t>(admission->data_ptr());
-        Record(*admission);
-    }
     mega_moe_balance_kernel_do(platform_.aic, c10_npu::getCurrentNPUStream().stream(), Ptr(context_),
                                Ptr(w1), Ptr(w2), Ptr(mapping), Ptr(s1), Ptr(s2), &cfg, false);
     Record(mapping);
@@ -287,8 +247,9 @@ void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
                 "replica ready must be int32 [2, physical_experts, aic_workers, 16]");
 }
 
-torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
-                                                    c10::optional<torch::Tensor> replica_cache, bool staged_udma_pull)
+MegaMoeBalance::ReplicaDescriptor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready, bool owner_push,
+                                                    c10::optional<torch::Tensor> replica_cache, bool staged_udma_pull,
+                                                    const std::vector<uint64_t>& symmetric_weights)
 {
     CheckAlive();
     CheckMap(physical_to_logical);
@@ -302,23 +263,18 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
                     "resident replica cache must be int64 [2, replica_slots, aic_workers, 8]");
         Record(*replica_cache);
     }
-    const std::array<int64_t, MegaMoeBalance::kForwardDescriptorWords> words{
+    TORCH_CHECK(symmetric_weights.empty() || (symmetric_weights.size() == 4 && !owner_push && !replica_cache),
+                "Symmetric MXFP8 planes require receiver Pull and independent replica weights");
+    MegaMoeBalance::ReplicaDescriptor descriptor{{
         static_cast<int64_t>(config_.baseOffset),
         owner_push ? -static_cast<int64_t>(layout_.grad1Offset) : static_cast<int64_t>(layout_.weight1Offset),
         static_cast<int64_t>(owner_push ? layout_.grad2Offset : layout_.weight2Offset), reinterpret_cast<int64_t>(physical_to_logical.data_ptr()),
         reinterpret_cast<int64_t>(ready.data_ptr()), static_cast<int64_t>(config_.home),
         static_cast<int64_t>(config_.home + config_.replicas), static_cast<int64_t>(platform_.aic),
         replica_cache ? reinterpret_cast<int64_t>(replica_cache->data_ptr()) : 0,
-        static_cast<int64_t>(layout_.publicationOffset), static_cast<int64_t>(staged_udma_pull)};
-    // A device allocation may reuse storage still referenced by earlier work on
-    // this stream. Enqueue the write on that same stream and let the copy retain
-    // the pinned source until DMA completes.
-    auto host = torch::empty({MegaMoeBalance::kForwardDescriptorWords},
-                             torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64).pinned_memory(true));
-    std::copy(words.begin(), words.end(), host.data_ptr<int64_t>());
-    auto descriptor = host.to(context_.device(), torch::kInt64, /*non_blocking=*/true);
-    // The wrapper retains all three tensors through forward launch. Record
-    // their current stream as well for allocator-safe cross-stream destruction.
+        static_cast<int64_t>(layout_.publicationOffset), static_cast<int64_t>(staged_udma_pull)}};
+    for (size_t i = 0; i < symmetric_weights.size(); ++i)
+        descriptor.words[MegaMoeBalance::kSymW1 + i] = static_cast<int64_t>(symmetric_weights[i]);
     Record(physical_to_logical);
     Record(ready);
     return descriptor;

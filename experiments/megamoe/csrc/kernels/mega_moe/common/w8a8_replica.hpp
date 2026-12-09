@@ -3,6 +3,7 @@
 #include "mega_moe_peer_slots.hpp"
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
+#include "shmem.h"
 #include "timer/ascend_timer_device.hpp"
 
 namespace MegaMoeBalance {
@@ -11,11 +12,45 @@ using namespace AscendC;
 // Each AIV owns disjoint DMA chunks and one monotonic cache line per
 // (projection, replica). A Cube can use a completed stripe immediately.
 struct MxReplica {
-    __gm__ int64_t* desc = nullptr;
+    ReplicaDescriptor desc;
     MegaMoeTrainTimerDevice* timer = nullptr;
     uint32_t weightSlotBase = 0;
 
-    __aicore__ inline void Bind(GM_ADDR descriptor) { desc = reinterpret_cast<__gm__ int64_t*>(descriptor); }
+    __aicore__ inline void Bind(const ReplicaDescriptor& descriptor) { desc = descriptor; }
+
+    __aicore__ inline bool UsesSymmetricWeights() const { return desc[kSymW1] != 0; }
+
+    struct Source {
+        GM_ADDR data;
+        GM_ADDR scale;
+    };
+
+    // GET receives the local symmetric address; MTE uses the translated peer address.
+    __aicore__ inline Source WeightSource(GM_ADDR window, uint32_t matrix, uint32_t expert,
+                                          uint64_t plane, int32_t peer = -1) const
+    {
+        const auto slot = uint64_t(expert % desc[kHomeExperts]);
+        if (UsesSymmetricWeights()) {
+            auto* data = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymW2 : kSymW1]) + slot * plane;
+            auto* scale = reinterpret_cast<GM_ADDR>(desc[matrix ? kSymS2 : kSymS1]) + slot * (plane / 32);
+            if (peer >= 0) {
+                data = reinterpret_cast<GM_ADDR>(aclshmem_ptr(data, peer));
+                scale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(scale, peer));
+            }
+            return {data, scale};
+        }
+        auto* data = window + desc[kBaseOffset] + desc[matrix ? kWeight2Offset : kWeight1Offset] + slot * 2 * plane;
+        return {data, data + plane};
+    }
+
+    __aicore__ inline void ResetReady(uint32_t worker) const
+    {
+        if (!desc) return;
+        for (uint32_t slot = desc[kHomeExperts]; slot < desc[kPhysicalExperts]; ++slot) {
+            WriteGmByPassDCache(Line(0, slot, worker), int32_t{0});
+            WriteGmByPassDCache(Line(1, slot, worker), int32_t{0});
+        }
+    }
     __aicore__ inline __gm__ int32_t* Line(uint32_t matrix, uint32_t slot, uint32_t worker) const
     {
         return reinterpret_cast<__gm__ int32_t*>(desc[kReady]) +
@@ -221,8 +256,9 @@ struct MxReplica {
                 // Inbox readiness is per sender lane. Match Push's byte ownership
                 // when consuming a partially published stripe.
                 const uint32_t transferBytes = pushed ? 1024 : scratchBytes;
-                const auto src = pushed ? Inbox(windows[rank], m, slot - home, plane) : windows[expert / home] + base + desc[m ? kWeight2Offset : kWeight1Offset]
-                                 + uint64_t(expert % home) * plane * 2;
+                const auto inbox = pushed ? Inbox(windows[rank], m, slot - home, plane) : nullptr;
+                const auto source = pushed ? Source{inbox, inbox + plane}
+                                           : WeightSource(windows[expert / home], m, expert, plane, expert / home);
                 const uint64_t offset = (slot - weightSlotBase) * plane;
                 const auto data = (m ? w2 : w1) + offset;
                 const auto scale = (m ? s2 : s1) + offset / 32;
@@ -248,7 +284,7 @@ struct MxReplica {
                 }
                 for (; row < end; row += 256) {
                     if (pushed) {
-                        while (ReadGmByPassDCache(InboxLine(src, plane, worker)) < int32_t(row / 256 + 1)) {}
+                        while (ReadGmByPassDCache(InboxLine(inbox, plane, worker)) < int32_t(row / 256 + 1)) {}
                         DataSyncBarrier<MemDsbT::ALL>();
                     }
                     MegaMoeTrainTimerPassiveScope transfer(timer, m ? MegaMoeTrainTimer::AIV_REPLICA_W2
@@ -256,8 +292,8 @@ struct MxReplica {
                                                             slot, row, 256, 0, 256, 256, depth, depth);
                     for (uint32_t half = 0; half < halves; ++half) {
                         const uint64_t offset = uint64_t(half * rows + row) * depth;
-                        Move(data + offset, src + offset, 256 * depth, ub, worker, workers, false, transferBytes);
-                        Move(scale + offset / 32, src + plane + offset / 32, 8 * depth, ub, worker, workers, false, transferBytes);
+                        Move(data + offset, source.data + offset, 256 * depth, ub, worker, workers, false, transferBytes);
+                        Move(scale + offset / 32, source.scale + offset / 32, 8 * depth, ub, worker, workers, false, transferBytes);
                     }
                     SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);

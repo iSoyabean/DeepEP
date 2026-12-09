@@ -174,15 +174,13 @@ def test_autograd_shared_save_and_native_replay(
     mapping = torch.zeros((8, 2), dtype=torch.int32)
     placement = SimpleNamespace(uses_physical=True, mapping=mapping) if physical else None
     replica = torch.zeros(1, dtype=torch.int64)
-    admitted = physical and use_prepared and not legacy and save_shared and not framework_backward and route_mode == "mxfp8"
+    fast_path = physical and use_prepared and not legacy and save_shared and not framework_backward and route_mode == "mxfp8"
     ready = torch.empty_like(replica)
     events = []
     shared_planes = tuple(torch.empty(1) for _ in range(4))
-    rank_plan = importlib.import_module("deep_ep_experimental.megamoe._rank_plan")
-    monkeypatch.setattr(rank_plan, "rank_control", lambda *args: None)
     monkeypatch.setattr(op, "_execution_weights",
                         lambda owner, q1, q2, placement, allocations, **kwargs:
-                        (q1, q2, (replica, ready) if admitted else (replica,)))
+                        (q1, q2, (replica, ready)))
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, plan, prepared):
         assert plan is placement
@@ -238,13 +236,14 @@ def test_autograd_shared_save_and_native_replay(
         assert source_replay and not token_pair
         assert scale is None and source.data_ptr() == x.data_ptr()
         assert torch.equal(maps[:, 1], route_order.int()) and offsets.tolist() == [0, m]
-        if admitted:
+        assert "admission" not in balance_args
+        assert not any(event == "counts" for event in events)
+        if fast_path:
             assert packed_p.numel() == 0 and balance_args["route_weights_from_maps"]
-            assert balance_args["admission"] is status
-            assert events == [("weight", "caller"), "prepare", "counts", "publish", ("caller", "planner"),
-                              ("caller", "weight"), *[("caller", plane.data_ptr()) for plane in shared_planes]]
+            assert balance_args["flexbal_fast_path"]
             assert [plane.data_ptr() for plane in shared[8:12]] == [plane.data_ptr() for plane in shared_planes]
         else:
+            assert not balance_args.get("flexbal_fast_path", False)
             assert torch.equal(packed_p, p.detach().flatten()[route_order])
         assert len(weights) == (6 if route_mode == "none" else 4)
         if use_prepared:
@@ -307,49 +306,12 @@ def test_autograd_shared_save_and_native_replay(
         shared_backward=start_external if framework_backward else None,
         gmm1_save_type=route_mode,
         intermediate_hidden=f,
+        max_recv_tokens=m,
     )
-    if admitted:
-        status = torch.zeros(1, dtype=torch.int32)
-        current = stream
-        planner_stream = SimpleNamespace(name="planner", wait_stream=lambda _: None)
-        weight_stream = SimpleNamespace(name="weight", wait_stream=lambda producer: events.append(("weight", producer.name)))
-
-        @contextmanager
-        def use_stream(new_stream):
-            nonlocal current
-            previous, current = current, new_stream
-            try:
-                yield
-            finally:
-                current = previous
-
-        def prepare_shared(owner, first, second, *, backward=False, cacheable):
-            if backward:
-                assert current is weight_stream and not cacheable
-                events.append("prepare")
-            return shared_planes
-
-        def publish(owner, q1, q2, mapping, admission, *, cacheable, replica_ready):
-            assert current is planner_stream and admission is status and replica_ready is ready
-            events.append("publish")
-
-        plane_addresses = {plane.data_ptr() for plane in shared_planes}
-
-        def record(tensor, consumer):
-            if tensor.data_ptr() in plane_addresses:
-                events.append((consumer.name, tensor.data_ptr()))
-
-        plan = SimpleNamespace(backward=backward, finish_admission=lambda ok: events.append(ok))
-        owner._prepare_w8a8_backward = lambda dy: plan
-        owner._w8a8_backward_plan = plan
-        owner._balance = SimpleNamespace(rank_control=lambda *args: status)
-        owner._w8a8_standalone = owner.fuse_shared_and_redispatch = True
+    if fast_path:
+        owner._w8a8_standalone = owner.fuse_shared_and_redispatch = owner.flexbal = True
         owner.shared_precision = "mxfp8"
-        owner._weight_stream, owner._planner_stream = weight_stream, planner_stream
-        monkeypatch.setattr(torch.npu, "stream", use_stream, raising=False)
-        monkeypatch.setattr(torch.Tensor, "record_stream", record)
-        monkeypatch.setattr(op, "_shared_weight_planes", prepare_shared)
-        monkeypatch.setattr(op, "_publish_mx", publish)
+        monkeypatch.setattr(op, "_shared_weight_planes", lambda *args, **kwargs: shared_planes)
         monkeypatch.setattr(op, "_shared_operand", lambda value: (value, value))
         monkeypatch.setattr(op, "_token_operand", lambda value: (value, value))
     prepared = None
@@ -489,12 +451,14 @@ def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
     plan = DeviceRankPlan(mapping[0, :1], mapping, work, home, capacity=2, proportional=True)
 
     assert plan.is_identity
-    assert plan.admission.shape == (world,)
+    assert plan.uses_physical
+    assert plan.planner_status.shape == (world,)
     assert torch.equal(plan.source_counts(), sources[:, :experts])
     assert (plan.snapshot.source_counts == sources[:, :experts].numpy()).all()
-    plan.admission[-1] = -(16 + (world - 1) * 16 + 9)
-    with pytest.raises(ValueError, match=rf"rank={world - 1}: ranks disagree"):
-        plan.check_status()
+    plan.planner_status[-1] = -2
+    invalid = DeviceRankPlan(mapping[0, :1], mapping, work, home, capacity=2, proportional=True)
+    with pytest.raises(ValueError, match="exceeds max_recv_tokens"):
+        _ = invalid.snapshot
 
 
 def test_weight_grad_out_allows_disjoint_views():
@@ -512,10 +476,9 @@ def test_weight_grad_out_allows_disjoint_views():
 @pytest.mark.parametrize("standalone", [False, True])
 def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
-    epochs, ready_tables = [], []
+    epochs = []
     def publish(*args):
-        epochs.append(args[-2])
-        ready_tables.append(args[-1])
+        epochs.append(args[-1])
 
     owner = SimpleNamespace(_balance=SimpleNamespace(publish_mx=publish),
                             _mx_publication=(0, (), ()), _w8a8_standalone=standalone)
@@ -523,8 +486,7 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
     q1 = (torch.zeros(1), torch.zeros(1))
     q2 = (torch.zeros(1), torch.zeros(1))
 
-    ready = torch.zeros((2, 2, 1, 16), dtype=torch.int32)
-    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True, replica_ready=ready)
+    implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
     q1[0].add_(1)
     implementation._publish_mx(owner, q1, q2, mapping, cacheable=True)
@@ -538,7 +500,6 @@ def test_owner_publication_epoch_tracks_weight_identity_and_version(standalone):
 
     assert epochs == ([0] * 9 if standalone else [1, 1, 2, 3, 0, 4, 5, 6, 7])
 
-    assert ready_tables[0] is ready and all(value is None for value in ready_tables[1:])
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
@@ -618,7 +579,7 @@ def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatc
 )
 def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
     implementation = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
-    def make_descriptor(mapping, ready, push, tags, staged_udma_pull):
+    def make_descriptor(mapping, ready, push, tags, staged_udma_pull, symmetric_weights):
         assert (tags is not None) == resident
         assert staged_udma_pull == (standalone and mask == 31)
         return mapping
@@ -627,7 +588,7 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
     owner = SimpleNamespace(
         _balance=balance, _mx_replica_scratch=None,
         fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8", _udma_stages=mask,
-        _w8a8_standalone=standalone, _udma_replica_pipeline=standalone and mask == 31,
+        _w8a8_standalone=standalone, _p1_udma_replica_pipeline=standalone and mask == 31,
     )
     mapping = torch.empty((8, 16), dtype=torch.int32)
 
@@ -644,7 +605,7 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
         assert (forward.untyped_storage().data_ptr() == backward.untyped_storage().data_ptr()) == resident
         assert forward.shape[0] == 16
         assert backward.shape[0] == (8 if mask == 31 else 16)
-    assert first[2][1] is not second[2][1]
+    assert first[2][1] is second[2][1]
     assert len(first[2]) == len(second[2]) == (3 if resident else 2)
     if resident:
         assert first[2][2] is execution(False)[2][2]
@@ -703,3 +664,42 @@ def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
                 )
             for actual, expected in zip(pair, (q, scale)):
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_registered_weight_planes_bypass_publication_and_reuse_only_ready(monkeypatch):
+    from deep_ep_experimental.megamoe import api
+    from deep_ep_experimental.megamoe import _w8a8_flexbal as implementation
+
+    slab = torch.empty(8 * 32, dtype=torch.uint8)
+    planes = tuple(slab[index:index + 32].view(1, 32) for index in range(0, 128, 32))
+    registered = tuple(0x400000 + index for index in range(0, 128, 32))
+    mapping = torch.tensor([[0, -1], [1, 0]], dtype=torch.int32)
+    published = []
+    descriptors = []
+    def descriptor(mapping, ready, push, tags, staged, sources):
+        assert not push and tags is None and staged
+        descriptors.append(sources)
+        return object()
+
+    owner = api.SymmBuffer.__new__(api.SymmBuffer)
+    owner._symmetric_weight_range = slab.data_ptr(), 0x400000, slab.nbytes
+    owner._balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=descriptor,
+                                     publish_mx=lambda *args: published.append(args))
+    owner._p1_udma_replica_pipeline = owner._w8a8_standalone = True
+    owner._mx_replica_scratch = None
+    owner._udma_stages = 31
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: None), raising=False)
+    allocations = SimpleNamespace(remember=lambda tensors: None)
+    placement = SimpleNamespace(uses_physical=True, mapping=mapping)
+
+    first = implementation._execution_weights(owner, planes[:2], planes[2:], placement, allocations, direct_home=True)
+    ordinary = tuple(plane.clone() for plane in planes)
+    second = implementation._execution_weights(owner, ordinary[:2], ordinary[2:], placement, allocations, direct_home=True)
+    assert descriptors == [registered, ()]
+    assert len(published) == 1 and published[0][-1] == 0
+    assert first[2][1] is second[2][1]
+    assert first[0][0].data_ptr() != second[0][0].data_ptr()
+    assert owner._mx_replica_scratch is None
+    with pytest.raises(ValueError, match="All four"):
+        owner._symmetric_weight_addresses((*planes[:3], ordinary[3]))

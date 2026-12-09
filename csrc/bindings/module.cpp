@@ -70,16 +70,27 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("sparse_qp_enabled", &deepep::Session::sparse_qp_enabled)
         .def_property_readonly("peer_table", &deepep::Session::peer_table);
 #ifdef DEEPEP_BUILD_MEGAMOE
+    using deepep::SymmetricWeightArena;
+    py::class_<SymmetricWeightArena, std::shared_ptr<SymmetricWeightArena>>(module, "_SymmetricWeightArena")
+        .def(py::init<uint64_t, int32_t>(), py::arg("bytes"), py::arg("physical_device"))
+        .def_property_readonly("size", &SymmetricWeightArena::size)
+        .def("local_address", &SymmetricWeightArena::local_address)
+        .def("symmetric_address", &SymmetricWeightArena::symmetric_address)
+        .def("keepalive", [](const std::shared_ptr<SymmetricWeightArena>& arena) {
+            return py::capsule(new std::shared_ptr<void>(arena), "deepep.weight_arena",
+                               [](void* ptr) { delete static_cast<std::shared_ptr<void>*>(ptr); });
+        });
     module.def(
         "create_megamoe_runtime",
         [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16,
-           uint32_t udma_qps, bool udma_port_weighted_qps) {
+           uint32_t udma_qps, bool udma_port_weighted_qps, std::shared_ptr<SymmetricWeightArena> weight_arena) {
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
                                                      false, std::vector<uint8_t>{}, bf16, udma_qps,
-                                                     udma_port_weighted_qps);
+                                                     udma_port_weighted_qps, std::move(weight_arena));
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
         py::arg("bf16") = false, py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
+        py::arg("weight_arena") = nullptr,
         py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif

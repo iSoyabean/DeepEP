@@ -52,13 +52,18 @@ def _weight_directions(source, weight_quant):
 
 
 @torch.no_grad()
-def _prepare_local_weight(weight, stream, weight_quant, legacy):
+def _prepare_local_weight(weight, stream, weight_quant, legacy, allocate):
     experts, rows, cols = weight.shape
 
     def allocate_pair(n, k):
         # Activation offload recognizes frozen weight operands through Parameter.
-        values = weight.new_empty((experts, n, k), dtype=torch.float8_e4m3fn)
-        scales = weight.new_empty((experts, n, k // 64, 2), dtype=torch.float8_e8m0fnu)
+        value_shape, scale_shape = (experts, n, k), (experts, n, k // 64, 2)
+        if allocate is None:
+            values = weight.new_empty(value_shape, dtype=torch.float8_e4m3fn)
+            scales = weight.new_empty(scale_shape, dtype=torch.float8_e8m0fnu)
+        else:
+            values = allocate(weight, value_shape, torch.float8_e4m3fn)
+            scales = allocate(weight, scale_shape, torch.float8_e8m0fnu)
         return torch.nn.Parameter(values, requires_grad=False), torch.nn.Parameter(scales, requires_grad=False)
 
     original = allocate_pair(rows, cols)
@@ -75,7 +80,7 @@ def _prepare_local_weight(weight, stream, weight_quant, legacy):
     return PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
 
 
-def prepare_weights(w1, w2, weight_quant):
+def prepare_weights(w1, w2, weight_quant, *, allocate=None):
     if weight_quant not in ("2d", "1d"):
         raise ValueError("weight_quant must be '2d' or '1d'")
     if w1.device != w2.device or any(
@@ -88,7 +93,7 @@ def prepare_weights(w1, w2, weight_quant):
         raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
     legacy, _ = _routed_weight_layout(w1, w2)
     stream = torch.npu.current_stream(w1.device)
-    return tuple(_prepare_local_weight(w, stream, weight_quant, legacy) for w in (w1, w2))
+    return tuple(_prepare_local_weight(w, stream, weight_quant, legacy, allocate) for w in (w1, w2))
 
 
 def _shared_operand(value):

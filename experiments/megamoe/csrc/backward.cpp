@@ -272,8 +272,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
     bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, c10::optional<torch::Tensor> balance_map,
-    int64_t balance_offset, int64_t balance_epoch, c10::optional<torch::Tensor> replica,
-    const std::vector<torch::Tensor>& home_weights, c10::optional<torch::Tensor> admission, bool route_weights_from_maps)
+    int64_t balance_offset, int64_t balance_epoch, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
+    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -281,8 +281,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const bool raw = dispatch.scalar_type() == torch::kBFloat16;
     const bool recompute = compressed.empty();
     const bool packed_gate_up = compressed.size() == 1;
-    TORCH_CHECK(!admission_pending_, "Previous W8A8 backward admission has not been resolved");
-    TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_) &&
+    TORCH_CHECK(n > 0 && n <= max_tokens_ && r <= std::numeric_limits<int32_t>::max() &&
+                    (source_replay || r <= int64_t(world_) * max_tokens_ * std::min<int64_t>(e, topk_)) &&
                     std::isfinite(limit) && limit >= 0 && limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 backward shape or activation limit");
     TORCH_CHECK(generation_ < (1U << 31) - 1U, "W8A8 backward generation exhausted");
@@ -326,9 +326,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                                  n % 64 == 0 && h % 256 == 0 && f % 256 == 0;
     TORCH_CHECK(mapStride == 3 || mapStride == MegaMoeImpl::META_INFO_SIZE, "Invalid W8A8 route record width");
     TORCH_CHECK(!route_weights_from_maps ||
-                    (balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) && !recompute &&
-                     !shared.empty() && mapStride == MegaMoeImpl::META_INFO_SIZE),
-                "Reading route weights from metadata requires saved fused FlexBal backward with supported transport");
+                    (balance_map && source_replay && mapStride == MegaMoeImpl::META_INFO_SIZE),
+                "Reading route weights from metadata requires native FlexBal replay");
     check(maps, {r, mapStride}, torch::kInt32, "route metadata");
     check(offsets, {e + 1}, torch::kInt32, "expert offsets");
 
@@ -390,12 +389,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
     a.transposeWeightGrad = transpose_weight_grad;
-    if (admission) {
-        TORCH_CHECK(balance_map.has_value(), "Backward device admission requires physical FlexBal slots");
-        check(*admission, {world_}, torch::kInt32, "rank admission");
-        a.admission = inputAddress(*admission);
-    }
-    a.dgradSlotBase = e - dgradSlots;
+    a.flexbalFastPath = flexbal_fast_path;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
@@ -407,8 +401,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                     balance_offset <= window_bytes_ && layout.totalBytes <= uint64_t(window_bytes_ - balance_offset),
                     "Invalid FlexBal gradient window");
         TORCH_CHECK(replica.has_value(), "FlexBal requires MX replica state");
-        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
-        a.replica = inputAddress(*replica);
+        a.replica = *replica;
         a.balanceMap = inputAddress(*balance_map);
         a.balanceOffset = balance_offset;
         a.balanceEpoch = balance_epoch;
@@ -423,7 +416,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     }
     const bool allowSharedTokenQuant = balance_map && source_replay && !dispatch_bf16 && (!udma_stages || replicaPipeline) &&
                                       !recompute && n % 64 == 0;
-    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && admission && !recompute_shared &&
+    const bool allowRoutedQuantizedDy = allowSharedTokenQuant && flexbal_fast_path && !recompute_shared &&
         n % MegaMoeImpl::kMxSharedBackwardRows == 0 && n % (2 * platform_.aic) == 0 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
     a.fp32WeightGrad = fp32_weight_grad;
@@ -468,7 +461,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.capacity = r;
     a.mapStride = mapStride;
     a.saveMode = recompute ? kSaveNone : kSaveMxFp8;
-    a.generation = admission ? generation_ + 1 : ++generation_;
+    a.generation = ++generation_;
     a.limit = static_cast<float>(limit);
     a.topkWeightType = p_type == torch::kFloat32;
     if (stream.unwrap() != peers_stream_) {
@@ -584,16 +577,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     mega_moe_w8a8_backward_do(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
-    admission_pending_ = admission.has_value();
     return {dx, dp, dw1, dw2, timer};
-}
-
-void W8A8BackwardPlan::finish_admission(bool accepted)
-{
-    TORCH_CHECK(admission_pending_, "No W8A8 backward admission to resolve");
-    // A rejected device launch has not consumed any peer or gradient epochs.
-    if (accepted) ++generation_;
-    admission_pending_ = false;
 }
 
 }  // namespace deepep::megamoe

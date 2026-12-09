@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include "mega_moe_transport.hpp"
+#include "mega_moe_balance_layout.hpp"
 #include "mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeTrainW8A8 {
@@ -23,8 +24,10 @@ struct TrainParams {
     uint32_t dispatchBf16;
     uint32_t udmaStages;
     uint64_t pipeline;
-    uint64_t balanceMap, balanceOffset, balanceEpoch, replica;
-    uint64_t admission;
+    uint64_t balanceMap, balanceOffset, balanceEpoch;
+    MegaMoeBalance::ReplicaDescriptor replica;
+    uint32_t flexbalFastPath;
+    uint32_t reserved;
     uint64_t homeWeights[4]; // W1.T, its scales, W2.T, its scales.
     MegaMoeImpl::SharedBF16Args shared;
     uint32_t transposeWeightGrad;
@@ -32,7 +35,7 @@ struct TrainParams {
     uint32_t fp32WeightGrad;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
 };
-static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 576 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

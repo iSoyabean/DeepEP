@@ -23,7 +23,7 @@
 
 namespace deepep::megamoe {
 
-static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const torch::TensorOptions& options)
+static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
 {
     const int64_t readyBytes = (CeilDiv<int64_t>(t.maxOutputSize, 256) + t.moeExpertPerRank) * 64;
     int64_t dispatchScratch = 0;
@@ -33,9 +33,7 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
     }
 #endif
-    auto staging = torch::empty({readyBytes + dispatchScratch}, options.dtype(torch::kUInt8));
-    staging.narrow(0, 0, readyBytes).zero_();
-    return staging;
+    return readyBytes + dispatchScratch;
 }
 
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
@@ -205,7 +203,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
         if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
-        auto staging = is_a8w4 ? torch::Tensor{} : AllocateW8ForwardStaging(launch_tiling, x.options());
+        auto staging = is_a8w4 ? torch::Tensor{} : torch::empty({W8ForwardStagingBytes(launch_tiling)}, x.options().dtype(torch::kUInt8));
+        if (staging.defined()) {
+            const int64_t readyBytes = (CeilDiv<int64_t>(launch_tiling.maxOutputSize, 256) +
+                                        launch_tiling.moeExpertPerRank) * 64;
+            staging.narrow(0, 0, readyBytes).zero_();
+        }
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
                            ptr(weight_scales1), ptr(weight_scales2), opt(shared_weight1), opt(shared_weight2),
@@ -309,8 +312,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                         bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
-                                      c10::optional<torch::Tensor> replica, const std::vector<torch::Tensor>& home,
-                                      c10::optional<torch::Tensor> admission)
+                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home)
 {
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
@@ -384,11 +386,6 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
         }
     }
-    if (admission) {
-        check(*admission, {tiling.epWorldSize}, torch::kInt32, "rank admission");
-        inputs.RecordIfForeign(*admission);
-        tiling.rankAdmission = reinterpret_cast<uint64_t>(admission->data_ptr());
-    }
     if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
         const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
@@ -399,19 +396,20 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     const bool flexbal = replica.has_value();
     // FlexBal's MTE wave overlaps column-ready returns with the next wave.
     constexpr uint32_t forwardUdma = MegaMoeTransport::ForwardDispatch | MegaMoeTransport::ForwardCombine;
-    auto staging = !flexbal || (tiling.udmaStages & forwardUdma)
-                       ? AllocateW8ForwardStaging(tiling, options)
-                       : torch::Tensor{};
-    if (replica) {
-        check(*replica, {MegaMoeBalance::kForwardDescriptorWords}, torch::kInt64, "FlexBal replica descriptor");
-        inputs.RecordIfForeign(*replica);
+    uint8_t* staging = nullptr;
+    if (!flexbal || (tiling.udmaStages & forwardUdma)) {
+        const auto bytes = W8ForwardStagingBytes(tiling);
+        if (!forward_staging_.defined() || forward_staging_.numel() < bytes)
+            forward_staging_ = torch::empty({bytes}, options.dtype(torch::kUInt8));
+        c10_npu::NPUCachingAllocator::recordStream(forward_staging_.storage().data_ptr(), stream);
+        staging = ptr(forward_staging_);
     }
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     mega_moe_w8a8_training_forward_do(
         platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
         ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
-        ptr(saved.routes), ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
-        ptr(saved.timer), &local.args, replica ? ptr(*replica) : nullptr);
+        ptr(saved.routes), ptr(saved.gate_up), staging, reinterpret_cast<const uint8_t*>(&tiling), ffts_,
+        ptr(saved.timer), &local.args, replica.value_or(MegaMoeBalance::ReplicaDescriptor{}));
     return saved;
 }
 

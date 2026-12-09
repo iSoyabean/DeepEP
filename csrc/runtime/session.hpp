@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
 #include <memory>
@@ -15,6 +16,34 @@
 #endif
 
 namespace deepep {
+
+class SymmetricWeightArena {
+public:
+    SymmetricWeightArena(uint64_t bytes, int32_t physical_device);
+    ~SymmetricWeightArena();
+    SymmetricWeightArena(const SymmetricWeightArena&) = delete;
+    SymmetricWeightArena& operator=(const SymmetricWeightArena&) = delete;
+    uint64_t size() const { return size_; }
+    uintptr_t local_address(uint64_t offset, uint64_t bytes) const;
+    uintptr_t symmetric_address(uint64_t offset, uint64_t bytes) const;
+
+private:
+    friend class Session;
+    struct Segment {
+        void* source = nullptr;
+        aclrtDrvMemHandle handle = nullptr;
+        uint64_t bytes = 0;
+        bool mapped = false;
+        aclrtMemFabricHandle fabric{};
+    };
+    void release() noexcept;
+    aclrtContext context_ = nullptr;
+    void* source_ = nullptr;
+    uintptr_t symmetric_ = 0;
+    uint64_t size_ = 0;
+    std::vector<Segment> segments_;
+};
+
 // The framework owns ACL initialization, device and context. Only this workspace
 // and the SHMEM instance are owned here. Destruction is an explicit collective.
 class Session {
@@ -23,7 +52,7 @@ public:
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
             const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false, uint32_t megamoe_udma_qps = 0,
-            bool udma_port_weighted_qps = false);
+            bool udma_port_weighted_qps = false, std::shared_ptr<SymmetricWeightArena> weight_arena = {});
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
@@ -117,6 +146,7 @@ private:
     void check_context() const;
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
+    std::shared_ptr<SymmetricWeightArena> weight_arena_;
     uint32_t instance_id_ = 0;
     aclrtContext context_ = nullptr;
     void* workspace_ = nullptr;

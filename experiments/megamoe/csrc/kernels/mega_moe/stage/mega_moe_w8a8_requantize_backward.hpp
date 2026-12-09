@@ -19,7 +19,7 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
     static_assert(tileElements <= scaleOffset && scaleOffset + TileRows * 32 <= decodedOffset);
     static_assert(quantOffset <= Layout::gateData && Layout::totalBytes <= Catlass::Arch::Ascend950::UB_SIZE);
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout, !wide> tokenQuant;
-    const bool prefetch = gradient && a.admission && !waitReplay;
+    const bool prefetch = gradient && a.flexbalFastPath && !waitReplay;
     LocalTensor<int8_t> data{TPosition::VECIN, 0, tileElements};
     // Short per-row scale DMA occupies one 32-byte UB block per row.
     LocalTensor<int8_t> scales{TPosition::VECIN, scaleOffset, TileRows * 32};
@@ -109,7 +109,7 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
     if (!workers || worker >= workers) return;
     // Admitted FlexBal dY can feed the wider panel from its current-call
     // feature planes. Other routes use the upstream double-buffered decoder.
-    if (gradient && a.admission) {
+    if (gradient && a.flexbalFastPath) {
         if (expert < a.experts && width % 256 == 0 &&
             uint64_t(width / 256) * ((uint64_t(Rows(expert)) + 127U) / 128U) >= workers) {
             RequantizeTokenTiles<128, 256>(input, inputScale, output, outputScale, width, worker, workers, expert,

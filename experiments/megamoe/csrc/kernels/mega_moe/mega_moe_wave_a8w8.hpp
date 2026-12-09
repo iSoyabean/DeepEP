@@ -106,7 +106,7 @@ public:
         trainingTimer_ = timer;
         replica_.timer = timer;
     }
-    __aicore__ inline void BindReplica(GM_ADDR descriptor) { replica_.Bind(descriptor); }
+    __aicore__ inline void BindReplica(const MegaMoeBalance::ReplicaDescriptor& descriptor) { replica_.Bind(descriptor); }
     __aicore__ inline void BindForwardStaging(GM_ADDR staging)
     {
         if (staging) {
@@ -922,13 +922,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     auto* data = matrix ? w.weight2 : w.weight1;
     auto* scale = matrix ? w.weightScales2 : w.weightScales1;
     const auto localWindow = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]);
-    const auto published = localWindow + replica_.desc[kBaseOffset] +
-                           replica_.desc[matrix ? kWeight2Offset : kWeight1Offset];
     for (uint32_t slot = home; slot < slots; ++slot) {
         const int expert = ReadGmByPassDCache(map + slot);
         if (expert < 0) continue;
         const uint32_t owner = expert / home;
-        auto* slotSrc = published + uint64_t(expert % home) * plane * 2;
+        const auto source = replica_.WeightSource(localWindow, matrix, expert, plane);
         const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
         for (uint32_t row = begin; row < end; row += 256U) {
             MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
@@ -952,8 +950,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
             };
             for (uint32_t half = 0; half < halves; ++half) {
                 const uint64_t offset = uint64_t(half * rows + row) * depth;
-                get(data + dstOffset + offset, slotSrc + offset, 256U * depth, false);
-                get(scale + (dstOffset + offset) / 32U, slotSrc + plane + offset / 32U,
+                get(data + dstOffset + offset, source.data + offset, 256U * depth, false);
+                get(scale + (dstOffset + offset) / 32U, source.scale + offset / 32U,
                     8U * depth, half + 1 == halves);
             }
         }
@@ -1812,6 +1810,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
     if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
+        if (GetSubBlockIdx() == 1U) {
+            replica_.ResetReady(GetBlockIdx() / 2);
+        }
+        if (params_.workspaceInfo.combineRowsReady) {
+            auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
+            const uint32_t groups = CeilDiv(params_.tilingData->maxOutputSize, 256U) + moeExpertPerRank_;
+            for (uint32_t group = GetBlockIdx(); group < groups; group += GetBlockNum() * 2U)
+                WriteGmByPassDCache(ready + group * INT_CACHELINE, int32_t{0});
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
         if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
             replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
                                 params_.tilingData->hiddenDim / 2);
