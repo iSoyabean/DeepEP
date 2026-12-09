@@ -51,15 +51,15 @@ def make_rebuilder(group, x, ids, p, local_experts, *, dispatch_bf16=True):
         dist.all_to_all_single(recv, value, splits_out, splits_in, group=group)
         return recv.index_select(0, row_order)
 
-    def rebuild():
+    def rebuild(source=x, probabilities=p):
         token_indices = order // ids.shape[1]
-        weights = exchange(p.detach().reshape(-1).index_select(0, order))
+        weights = exchange(probabilities.detach().reshape(-1).index_select(0, order))
         if dispatch_bf16:
-            return exchange(x.detach().index_select(0, token_indices)), weights
+            return exchange(source.detach().index_select(0, token_indices)), weights
         from deep_ep_experimental.megamoe._w8a8 import _quantize
 
-        values, scales = _quantize(x.detach())
-        h = x.shape[1]
+        values, scales = _quantize(source.detach())
+        h = source.shape[1]
         packets = torch.cat((values.view(torch.uint8), scales.reshape(-1, h // 32).view(torch.uint8)), dim=1)
         received = exchange(packets.index_select(0, token_indices))
         values, scales = received.split((h, h // 32), dim=1)

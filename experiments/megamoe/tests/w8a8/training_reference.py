@@ -148,7 +148,7 @@ def run_shared_mx_reference(
 @torch.no_grad()
 def run_reference(
     inputs, device, expert_start, save_mode="mxfp8", swiglu_limit=0.0, *, x_wire="bf16",
-    weight_quant=None, weight_grad_dtype=torch.float32,
+    weight_quant=None, weight_grad_dtype=torch.float32, weight_grads_only=False,
 ):
     """Return route results and rank-local weight gradients on CPU."""
     if save_mode not in ("mxfp8", "none"):
@@ -178,8 +178,9 @@ def run_reference(
         w1e, w2e = w1[expert].to(device), w2[expert].to(device)
         x_feature, w1_forward = feature_quant(xr), weight_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
-        forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
-        y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
+        if not weight_grads_only:
+            forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
+            y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
 
         clip_source = None
         if save_mode == "mxfp8":
@@ -193,7 +194,6 @@ def run_reference(
         h = _swiglu_fp32(z, swiglu_limit, clip_source)
         hp = (h * prob.float()).to(z.dtype)
         dz = _swiglu_backward_fp32(dhp.float() * prob.float(), z, swiglu_limit, clip_source)
-        products.append(dhp.float() * h)
         dy_wgrad = decode_feature(do_feature) if x_wire == "mxfp8" else do
         result["dw2"][expert].copy_(
             mx_matmul(token_quant(dy_wgrad), token_quant(hp), output_dtype=weight_grad_dtype).cpu()
@@ -204,8 +204,10 @@ def run_reference(
         result["dw1"][expert].copy_(
             mx_matmul(token_quant(dz), token_quant(x_wgrad), output_dtype=weight_grad_dtype).cpu()
         )
-        dx = mx_matmul(feature_quant(dz), weight_quant(w1e.T))
-        result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu()))
+        if not weight_grads_only:
+            products.append(dhp.float() * h)
+            dx = mx_matmul(feature_quant(dz), weight_quant(w1e.T))
+            result["routes"].append(dict(rows=rows, slots=slots, y=y.cpu(), dx=dx.cpu()))
 
     if products:
         # The small-op ReduceSum chooses its tree using the rank's routed row

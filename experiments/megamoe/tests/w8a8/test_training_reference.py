@@ -33,6 +33,111 @@ def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
     assert samples["redispatch"] == [1, 2, 3, 1, 2, 3]
 
 
+def test_flexbal_native_bytes_and_legacy_shared_projection(monkeypatch):
+    from experiments.megamoe.tests.w8a8 import flexbal_reference
+
+    monkeypatch.setattr(flexbal_reference, "_CHUNK_ELEMENTS", 2)
+    check_outputs = flexbal_reference.check_outputs
+    validation_passed = flexbal_reference.validation_passed
+    expected = torch.tensor([[1., 2.], [3., 0.], [4., 5.]], dtype=torch.bfloat16).T
+    actual = expected.contiguous()
+    check = check_outputs({"dw1": actual}, {"dw1": expected})
+    assert check["bitwise_equal"]["dw1"]
+    assert check["output_layout"]["dw1"]["actual"] == {
+        "shape": [2, 3], "dtype": "torch.bfloat16", "nbytes": 12,
+    }
+    assert not check_outputs({"dw1": actual.reshape(3, 2)}, {"dw1": expected})["bitwise_equal"]["dw1"]
+
+    fp32 = actual.float()
+    fp32[0, 0] = 1.003
+    assert torch.equal(fp32.bfloat16(), expected)
+    check = check_outputs({"dw1": fp32}, {"dw1": expected.float()})
+    assert not check["bitwise_equal"]["dw1"]
+    assert check["mismatch"]["dw1"]["elements"] == 1
+    assert check["mismatch"]["dw1"]["first_flat_index"] == 0
+    check = check_outputs({"dw1": fp32}, {"dw1": expected})
+    assert not validation_passed(check)
+    assert check["mismatch"]["dw1"]["max_abs"] == pytest.approx(0.003, abs=1e-7)
+    check = check_outputs({"shared_dw1": fp32}, {"shared_dw1": expected}, legacy_shared_bf16=True)
+    assert not check["bitwise_equal"]["shared_dw1"]
+    assert check["legacy_shared_bf16_bitwise_equal"]["shared_dw1"]
+    assert validation_passed(check)
+    assert not validation_passed(check_outputs({"shared_dw1": fp32}, {"shared_dw1": expected}))
+
+    actual[1, 1] = -0.
+    check = check_outputs({"dw1": actual}, {"dw1": expected})
+    mismatch = check["mismatch"]["dw1"]
+    assert not validation_passed(check)
+    assert mismatch["elements"] == 1
+    assert mismatch["first_flat_index"] == 4
+    assert mismatch["max_abs"] == 0
+    singleton = torch.arange(8, dtype=torch.float32)[::2][-1:]
+    assert singleton.is_contiguous() and singleton.stride() == (2,)
+    check = check_outputs({"dw1": singleton}, {"dw1": torch.tensor([6.])})
+    assert check["bitwise_equal"]["dw1"]
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_flexbal_fixed_reference_is_native_and_reuses_fp32(grad_dtype):
+    from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
+
+    canonical = torch.ones(2, 3, 2)
+    actual = {name: canonical.to(grad_dtype).transpose(-1, -2) for name in ("dw1", "dw2")}
+    calls = []
+
+    def fixed_reference(index, dtype):
+        calls.append((index, dtype))
+        value = (canonical[index:index + 1] * 1.003).to(dtype)
+        return {"dw1": value, "dw2": value}
+
+    same, fp32 = compare_home_gradients(actual, fixed_reference, 4, {5}, grad_dtype, transposed=True)
+    dtypes = [torch.bfloat16, torch.float32] if grad_dtype == torch.bfloat16 else [torch.float32]
+    assert calls == [(index, dtype) for index in range(2) for dtype in dtypes]
+    assert [expert["split"] for expert in fp32["dw1"]] == [False, True]
+    metrics = fp32["dw2"][1]
+    assert metrics["expert"] == 5
+    assert metrics["max_abs"] == pytest.approx(0.003, abs=1e-7)
+    assert metrics["mean_abs"] == metrics["max_abs"]
+    assert metrics["relative_l2"] == pytest.approx(0.003 / 1.003, abs=1e-7)
+    assert metrics["cosine"] == pytest.approx(1)
+    if grad_dtype == torch.bfloat16:
+        assert same["dw1"][1]["max_abs"] == 0
+    else:
+        assert same is fp32
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_flexbal_owner_gradients_add_replica_bytes_in_rank_order(monkeypatch, grad_dtype):
+    import numpy as np
+    from deep_ep_experimental.megamoe.balancing_plan import plan_from_quota
+    from experiments.megamoe.tests.w8a8 import flexbal_reference
+
+    quota = np.zeros((4, 8, 4), dtype=np.int32)
+    quota[0, 0, [0, 1, 3]] = 1
+    quota[0, 1, 0] = 1
+    copies = np.array([[-1], [0], [-1], [0]], dtype=np.int32)
+    plan = plan_from_quota(quota.sum(axis=2), copies, quota, home_experts=2, max_recv_tokens=4)
+    got = []
+
+    def receive(bytes_, src, group):
+        got.append(src)
+        values = {1: 0.125, 3: -32.0}
+        bytes_.view(grad_dtype).fill_(values[src])
+
+    monkeypatch.setattr(flexbal_reference.dist, "recv", receive)
+    partial = {
+        "dw1": torch.full((3, 3, 2), 32., dtype=grad_dtype),
+        "dw2": torch.full((3, 2, 3), 32., dtype=grad_dtype),
+    }
+    flexbal_reference.owner_gradients(partial, plan, 0, None)
+    assert got == [1, 3, 1, 3]
+    assert partial["counts"].tolist() == [3, 1]
+    for grad in (partial["dw1"], partial["dw2"]):
+        assert grad.shape[0] == 2 and grad.dtype == grad_dtype
+        assert (grad[0] == 0.125).all()
+        assert (grad[1] == 32).all()
+
+
 def make_inputs(p_dtype):
     g = torch.Generator().manual_seed(39)
     x = torch.randn(33, 256, generator=g).to(torch.bfloat16) / 16
@@ -44,6 +149,28 @@ def make_inputs(p_dtype):
         w2=torch.randn(3, 256, 256, generator=g).to(torch.bfloat16) / 16,
         ids=torch.tensor([[0, 3]] * 32 + [[1, 0]], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_flexbal_fixed_weight_grad_only_keeps_native_output(monkeypatch, grad_dtype):
+    inputs = make_inputs(torch.float32)
+    inputs["w1"], inputs["w2"] = inputs["w1"][:1], inputs["w2"][:1]
+
+    def quant(value):
+        return value, None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
+
+    monkeypatch.setattr(reference, "feature_quant", quant)
+    monkeypatch.setattr(reference, "mx_matmul", mm)
+    kwargs = dict(weight_quant=quant, weight_grad_dtype=grad_dtype)
+    full = reference.run_reference(inputs, "cpu", 0, **kwargs)
+    fixed = reference.run_reference(inputs, "cpu", 0, weight_grads_only=True, **kwargs)
+    assert not fixed["routes"]
+    for name in ("dw1", "dw2"):
+        assert fixed[name].dtype == grad_dtype
+        assert torch.equal(fixed[name], full[name])
 
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "none"])

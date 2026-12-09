@@ -131,11 +131,13 @@ def main():
     from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
-    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
+    from experiments.megamoe.tests.w8a8.training_reference import (
+        SharedMXLinear, run_reference, run_shared_mx_reference, weight_quantizer,
+    )
     from experiments.megamoe.tests.w8a8.run_training import kernel_samples, regression_routes
     from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import grouped_samples
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches
-    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, block_quant
+    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -192,22 +194,18 @@ def main():
         leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
-        shared_blocks = reference_weight_quant = None
+        shared_blocks = None
+        reference_weight_quant = weight_quantizer(args.weight_quant)
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
         start.record()
         prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
-        if args.weight_quant == "2d":
-            if shared_weights and args.shared_precision == "mxfp8":
-                shared_blocks = BlockWeights()
-                with torch.no_grad():
-                    shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
-                    shared_blocks.prepare(shared_weights[1])
-                shared_blocks.install(weight_hooks)
-
-            # Independently quantize the original BF16 view, including W.T, for the oracle.
-            def reference_weight_quant(weight):
-                return block_quant(weight)[:2]
+        if args.weight_quant == "2d" and shared_weights and args.shared_precision == "mxfp8":
+            shared_blocks = BlockWeights()
+            with torch.no_grad():
+                shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
+                shared_blocks.prepare(shared_weights[1])
+            shared_blocks.install(weight_hooks)
 
         end.record()
         end.synchronize()
@@ -292,23 +290,25 @@ def main():
 
         grad_mode = args.weight_grad_dtype or "fp32"
         grad_dtype = torch.float32 if grad_mode == "fp32" else torch.bfloat16
-        grad_destinations = ()
-        weight_options = {"weight_grad_dtype": grad_dtype}
-        if args.weight_grad_out:
-            fused_shared = operator_shared and args.shared_backward == "fused"
+        fused_shared = operator_shared and args.shared_backward == "fused"
+
+        def make_grad_destinations():
             weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)
-            slab = torch.empty(sum(w.numel() for w in weights), dtype=grad_dtype, device=x.device)
-            grad_destinations = tuple(
-                dest.view(w.shape) for dest, w in zip(slab.split([w.numel() for w in weights]), weights, strict=True)
-            )
+            sizes = [w.numel() for w in weights]
+            slab = torch.empty(sum(sizes), dtype=grad_dtype, device=x.device)
+            return tuple(dest.view(w.shape) for dest, w in zip(slab.split(sizes), weights, strict=True))
+
+        grad_destinations = make_grad_destinations() if args.weight_grad_out else ()
+        weight_options = {"weight_grad_dtype": grad_dtype}
+        if grad_destinations:
             weight_options["weight_grad_out"] = grad_destinations
 
-        def get_gradients(output, params, grad):
-            if not grad_destinations:
+        def get_gradients(output, params, grad, destinations=grad_destinations):
+            if not destinations:
                 return torch.autograd.grad(output, params, grad)
-            skip = 2 + len(grad_destinations)
+            skip = 2 + len(destinations)
             dx, dp, *remaining = torch.autograd.grad(output, (*params[:2], *params[skip:]), grad)
-            return dx, dp, *grad_destinations, *remaining
+            return dx, dp, *destinations, *remaining
 
         def local_mlp(local_x, local_w1, local_w2, *, reference=False):
             import torch.nn.functional as F
@@ -335,7 +335,7 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
-        def forward(with_counts=False, microbatch=0):
+        def forward(with_counts=False, microbatch=0, *, grad_options=weight_options, rebuild_inputs=None):
             if route_batches is not None:
                 op.topk_idx = local_routes[microbatch]
             y = torch.empty_like(x)
@@ -343,6 +343,11 @@ def main():
             if args.framework_rebuild:
                 rebuilt = completion = None
                 rebuild = None if args.flexbal else rebuilders[microbatch if route_batches is not None else 0]
+                if rebuild_inputs is not None and rebuild is not None:
+                    prepared_rebuild = rebuild
+
+                    def rebuild():
+                        return prepared_rebuild(*rebuild_inputs)
 
                 def prefetch(grad=None):
                     nonlocal rebuilt, completion
@@ -382,7 +387,7 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
-                **weight_options,
+                **grad_options,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -424,23 +429,25 @@ def main():
             report['regression_receive_bound'] = world * args.seq
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
 
-        def comparable(name, value, expected):
-            # The reference wgrad GEMM writes BF16. Preserve the raw dW hash for FP32 A/B.
-            if "dw" in name and value.dtype == torch.float32 and expected.dtype == torch.bfloat16:
-                return value.to(expected.dtype)
-            return value
-
-        def matches(name, value, expected, raw_hash=None):
-            converted = comparable(name, value, expected)
-            return converted.dtype == expected.dtype and converted.shape == expected.shape and (
-                (raw_hash if raw_hash is not None and converted is value else digest(converted)) == digest(expected)
+        def routed_reference(ref_inputs, expert_start, dtype, *, weight_grads_only=False):
+            return run_reference(
+                ref_inputs,
+                x.device,
+                expert_start,
+                args.save_gmm1_output,
+                args.swiglu_limit,
+                x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
+                weight_quant=reference_weight_quant,
+                weight_grad_dtype=dtype,
+                weight_grads_only=weight_grads_only,
             )
 
         def check_microbatch(values, placement, check):
-            ref_inputs, expert_start = inputs, rank * args.expert_per_rank
-            if placement:
-                import numpy as np
+            import numpy as np
 
+            home_start = rank * args.expert_per_rank
+            ref_inputs, expert_start = inputs, home_start
+            if placement is not None:
                 snapshot = placement.snapshot
                 observed = placement.physical_counts.detach().cpu().numpy()
                 np.testing.assert_array_equal(observed, snapshot.execution_counts[rank, :len(observed)])
@@ -449,30 +456,30 @@ def main():
                 check["replica_copies"] = snapshot.copies.tolist()
                 check["plan_digest"] = snapshot.digest
                 check["identity_execution"] = placement.is_identity
-            if placement and not placement.is_identity:
-                from experiments.megamoe.tests.w8a8.flexbal_reference import physical_inputs, owner_gradients
-
-                ref_inputs = physical_inputs(inputs, placement.snapshot, rank, report_group)
-                expert_start = rank * placement.snapshot.physical_slots
-            partial = run_reference(
-                ref_inputs,
-                x.device,
-                expert_start,
-                args.save_gmm1_output,
-                args.swiglu_limit,
-                x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
-                weight_quant=reference_weight_quant,
-            )
-            if placement and not placement.is_identity:
-                owner_gradients(partial, placement.snapshot, rank, report_group)
-                import numpy as np
-                np.testing.assert_array_equal(ref_inputs["ids"].reshape(world, args.seq, args.topk)[rank].numpy(),
-                                              placement.physical_ids.cpu().numpy())
+                if not placement.is_identity:
+                    ref_inputs = physical_inputs(inputs, snapshot, rank, report_group)
+                    expert_start = rank * snapshot.physical_slots
+                    expected_ids = ref_inputs["ids"].reshape(world, args.seq, args.topk)[rank]
+                    np.testing.assert_array_equal(expected_ids.numpy(), placement.physical_ids.cpu().numpy())
+            partial = routed_reference(ref_inputs, expert_start, grad_dtype)
+            del ref_inputs
+            if placement is not None and not placement.is_identity:
+                owner_gradients(partial, snapshot, rank, report_group)
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
+            del partial
+            if transposed_weights:
+                for name in ("dw1", "dw2"):
+                    reference[name] = reference[name].transpose(-1, -2)
             if shared_weights:
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(x, *shared_weights, dy, activate)
+                elif fused_shared:
+                    sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
+                        x, *shared_weights, dy, args.swiglu_limit,
+                        weight_quant=reference_weight_quant, weight_grad_dtype=grad_dtype,
+                        forward_activation=activate if external_forward else None,
+                    )
                 else:
                     sy = local_mlp(x, *shared_weights, reference=True)
                     sdx, sdw1, sdw2 = torch.autograd.grad(sy, (x, *shared_weights), dy)
@@ -480,57 +487,46 @@ def main():
                 reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
                 del sy, sdx, sdw1, sdw2
-            del ref_inputs
-            check["output_sha256"] = {name: digest(value) for name, value in values.items()}
-            check["weight_grad_dtypes"] = {name: str(value.dtype) for name, value in values.items() if "dw" in name}
-            check["bitwise_equal"] = {
-                name: matches(name, value, reference[name], check["output_sha256"][name])
-                for name, value in values.items()
-            }
-            for name, same in check["bitwise_equal"].items():
-                if same:
-                    continue
-                actual = comparable(name, values[name], reference[name]).detach().contiguous().cpu()
-                expected = reference[name].detach().contiguous().cpu()
-                if actual.dtype != expected.dtype or actual.shape != expected.shape:
-                    check.setdefault("mismatch", {})[name] = {
-                        "actual": str((actual.shape, actual.dtype)),
-                        "expected": str((expected.shape, expected.dtype)),
-                    }
-                    continue
-                width = actual.element_size()
-                a, b = actual.view(torch.uint8).reshape(-1, width), expected.view(torch.uint8).reshape(-1, width)
-                count, first, max_error, difference_sq, reference_sq = 0, None, 0.0, 0.0, 0.0
-                for start in range(0, len(a), 1 << 20):
-                    end = start + (1 << 20)
-                    different = (a[start:end] != b[start:end]).any(dim=1)
-                    n = int(different.sum())
-                    if n and first is None:
-                        first = start + int(different.nonzero()[0].item())
-                    count += n
-                    target = expected.flatten()[start:end].float()
-                    error = actual.flatten()[start:end].float() - target
-                    max_error = max(max_error, error.abs().max().item())
-                    difference_sq += error.square().sum(dtype=torch.float64).item()
-                    reference_sq += target.square().sum(dtype=torch.float64).item()
-                check.setdefault("mismatch", {})[name] = {
-                    "elements": count,
-                    "max_abs": max_error,
-                    "relative_l2": (difference_sq / max(reference_sq, 1e-30)) ** 0.5,
-                    "first_flat_index": first,
-                    "actual": actual.flatten()[first].item(),
-                    "expected": expected.flatten()[first].item(),
+            check.update(check_outputs(values, reference, legacy_shared_bf16=fused_shared
+                                       and args.shared_precision == "bf16"))
+            del reference
+            if args.compare_fixed_dw:
+                if placement is None:
+                    check["fixed_owner_dw_status"] = "no_flexbal"
+                    return
+                split_experts = {
+                    expert for expert, contributors in enumerate(snapshot.contributors)
+                    if any(slot >= snapshot.home_experts for _, slot in contributors)
                 }
-            del reference, partial
-            if args.compare_fixed_dw and placement and not placement.is_identity:
-                from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
+                if not split_experts:
+                    check["fixed_owner_dw_status"] = "identity" if placement.is_identity else "no_replicas"
+                    return
 
-                fixed = run_reference(inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
-                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8", weight_quant=reference_weight_quant)
-                check["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
-                del fixed
+                def fixed_reference(index, dtype):
+                    fixed_inputs = dict(inputs, w1=inputs["w1"][index:index + 1], w2=inputs["w2"][index:index + 1])
+                    return routed_reference(fixed_inputs, home_start + index, dtype, weight_grads_only=True)
+
+                check["fixed_owner_dw_status"] = "compared"
+                same_dtype, common_fp32 = compare_home_gradients(
+                    values, fixed_reference, home_start, split_experts, grad_dtype, transposed=transposed_weights,
+                )
+                check["fixed_owner_dw"] = same_dtype
+                check["fixed_owner_dw_reference_dtype"] = str(grad_dtype)
+                if grad_dtype == torch.float32:
+                    check["fixed_owner_dw_fp32_reference"] = "fixed_owner_dw"
+                else:
+                    check["fixed_owner_dw_fp32_reference"] = "fixed_owner_dw_fp32"
+                    check["fixed_owner_dw_fp32"] = common_fp32
 
         if precision:
+            from deep_ep_experimental.megamoe.api import _routed_weight_layout
+            from experiments.megamoe.tests.w8a8.flexbal_reference import (
+                check_outputs, compare_home_gradients, owner_gradients, physical_inputs, validation_passed,
+            )
+
+            transposed_weights, _ = _routed_weight_layout(w1, w2, (args.expert_per_rank, args.hidden, args.ffn))
+            validation_destinations = grad_destinations or make_grad_destinations()
+            validation_options = dict(weight_options, weight_grad_out=validation_destinations)
             n_batches = len(route_batches) if route_batches is not None else 1
             original = inputs, x, p, dy, leaves
             if args.reverse_check:
@@ -551,21 +547,27 @@ def main():
                     op.x, op.topk_weights = x, p
                 if route_batches is not None:
                     inputs["ids"] = route_batches[batch].flatten(0, 1)
-                y, counts = forward(with_counts=True, microbatch=batch)
+                rebuild_inputs = (x, p) if args.reverse_check and mb else None
+                y, counts = forward(with_counts=True, microbatch=batch, grad_options=validation_options,
+                                    rebuild_inputs=rebuild_inputs)
                 pending.append((y, counts, op.last_plan if args.flexbal else None, inputs, x, p, dy, leaves))
             checks = [{} for _ in pending]
             for mb in reversed(range(n_batches)):
                 y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
-                gradients = get_gradients(y, leaves, dy)
+                gradients = get_gradients(y, leaves, dy, validation_destinations)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
+                # Read and report this backward before the next one overwrites the slab.
                 check_microbatch(actual, placement, checks[mb])
                 del y, counts, gradients, actual
             inputs, x, p, dy, leaves = original
             op.x, op.topk_weights = x, p
+            del validation_destinations, validation_options
+            precision_passed = all(validation_passed(check) for check in checks)
             if args.reverse_check:
                 report["reverse_microbatches"] = checks
-                report["reverse_microbatches_passed"] = all(all(v["bitwise_equal"].values()) for v in checks)
+                report["reverse_microbatches_passed"] = precision_passed
             report.update(checks[0])
+            report["precision_passed"] = precision_passed
             if n_batches > 1:
                 report["microbatch_checks"] = checks
                 report["bitwise_equal"] = {key: all(check["bitwise_equal"][key] for check in checks)
@@ -648,7 +650,7 @@ def main():
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(
-            all(r.get("bitwise_equal", {}).values())
+            r.get("precision_passed", True)
             and r.get("timer_exact", True)
             and r.get("entry_exact", True)
             and r.get("reverse_microbatches_passed", True)
