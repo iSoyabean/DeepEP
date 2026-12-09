@@ -56,6 +56,7 @@
 #include "epilogue/block_epilogue_swiglu_bf16_backward.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_udma_qp.hpp"
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -114,7 +115,7 @@ using L1TileShape = L1TileShapeForM<L1_TILE_M>;
 // GmOutput selects L0C -> GM for recompute, saved-mode data gradients
 // and weight gradients; otherwise Fixpipe targets the paired AIV UB
 // for save=none data gradients.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput, class OutputT>
 struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB,
                                                                      bfloat16_t, RowMajor, void> {
     using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
@@ -143,11 +144,11 @@ struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bf
 };
 
 // L0C -> GM specialization for recompute, saved data gradients and dW.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx>
-struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
-    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t, RowMajor,
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, class OutputT>
+struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true, OutputT>
+    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT, RowMajor,
                                              void> {
-    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
+    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT,
                                                         RowMajor, void>;
     using TensorL0C = typename Base::TensorL0C;
 
@@ -156,13 +157,14 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, uint32_t TileM = L1_TILE_M>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false,
+          uint32_t TileM = L1_TILE_M, class OutputT = bfloat16_t>
 class BackwardGroupMatmulParam {
 public:
-    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
+    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput, OutputT>;
     using L0TileShape = tla::Shape<tla::Int<TileM>, tla::Int<L1_TILE_N>, tla::Int<64>>;
     using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShapeForM<TileM>, L0TileShape,
-                                                          bfloat16_t, bfloat16_t, bfloat16_t, void, TileCopy>;
+                                                          bfloat16_t, bfloat16_t, OutputT, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
         __aicore__ inline explicit BlockMmad(Catlass::Arch::Resource<ArchTag>& r) : BaseBlockMmad(r) {}
@@ -636,7 +638,10 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
 #ifdef DEEPEP_MEGAMOE_UDMA
                     if (peer != params.tilingData->rankId &&
                         (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine)) {
-                        MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, mm.blockIdx);
+                        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
+                            mm.blockIdx, params.tilingData->rankId, params.tilingData->epWorldSize,
+                            params.tilingData->dispatchRanksPerNode, mm.blockNum);
+                        MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
                         return;
                     }
 #endif
@@ -672,8 +677,8 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
 }
 
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-template <uint32_t TileM>
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, TileM>& gmm1Params,
+template <uint32_t TileM, class OutputT>
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, TileM, OutputT>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -688,15 +693,15 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     const uint32_t k = static_cast<uint32_t>(Get<K_VALUE>(problemShape));  // Me
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal, bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     // A is canonical dZ.T or legacy Xpacked.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
@@ -730,7 +735,8 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
 
 // GMM2 dW: canonical dO.T@Hp -> [K,F]; legacy Hp.T@dO -> [F,K].
 // Saved modes run this before per-expert P2 dO reuse; none runs it in P4.
-__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true>& gmm2Params,
+template <class OutputT>
+__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT>& gmm2Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U,
@@ -747,15 +753,15 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal;
     AscendC::GlobalTensor<bfloat16_t> bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     // A is canonical dO.T or legacy Hp.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});

@@ -195,7 +195,8 @@ public:
                             torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
                             const std::string& save_gmm1_output, bool capture_timer,
                             const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
-                            bool source_replay = false);
+                            bool source_replay = false, bool fp32_weight_grad = true,
+                            const std::vector<torch::Tensor>& weight_grad_out = {});
 
 private:
     struct WeightLayout {

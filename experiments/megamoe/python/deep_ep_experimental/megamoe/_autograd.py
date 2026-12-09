@@ -10,9 +10,10 @@ from torch.autograd.function import once_differentiable
 
 class BF16Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, plan, config, x, ids, p, w1, w2, out, *shared_weights):
+    def forward(ctx, owner, plan, config, x, ids, p, w1, w2, out, grad_dtype, destinations, *shared_weights):
         capture = getattr(owner, "_timer_capture", None)
         ctx.capture = capture
+        ctx.grad_dtype, ctx.destinations = grad_dtype, destinations
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         if ctx.rebuild_dispatch is not None and not callable(ctx.rebuild_dispatch):
             raise ValueError("dispatch_rebuilder must be a callable or None")
@@ -67,7 +68,8 @@ class BF16Function(torch.autograd.Function):
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
             shared_grads = ()
-            options = {}
+            destinations = ctx.destinations
+            options = {"fp32_weight_grad": ctx.grad_dtype == torch.float32, "weight_grad_out": destinations[:2]}
             finish = None
             if shared:
                 x, sw1, sw2, gate_up = shared
@@ -77,7 +79,9 @@ class BF16Function(torch.autograd.Function):
                     recompute = gate_up is None
                     if recompute:
                         shared[-1] = x.new_empty((2, x.shape[0], sw2.shape[-1]))
-                    shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
+                    shared_grads = destinations[2:] if len(destinations) == 4 else (
+                        torch.empty_like(sw1, dtype=ctx.grad_dtype), torch.empty_like(sw2, dtype=ctx.grad_dtype)
+                    )
                     options.update(shared=[*shared, *shared_grads], recompute_shared=recompute)
             if ctx.replay_x:
                 dispatched = shared[0] if shared else replay_x
@@ -98,10 +102,12 @@ class BF16Function(torch.autograd.Function):
                 capture is not None,
                 **options,
             )
+            if destinations:
+                torch.autograd.graph.increment_version(destinations)
             if capture is not None:
                 capture.backward = result.timer
             dx = result.dx
             if finish is not None:
                 shared_dx, *shared_grads = finish()
                 dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        return None, None, None, dx, None, result.dtopk_weights, result.dw1, result.dw2, None, *shared_grads
+        return None, None, None, dx, None, result.dtopk_weights, result.dw1, result.dw2, None, None, None, *shared_grads

@@ -10,6 +10,7 @@ import math
 
 import torch
 from ._autograd import BF16Function
+from .validation import resolve_weight_grad_dtype, validate_weight_grad_out
 
 from deep_ep._native import require_native
 from deep_ep._runtime import integer
@@ -91,7 +92,8 @@ def prepare_plan(b, bs, limit, save_type):
     return b._plan
 
 
-def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math):
+def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
+        weight_grad_dtype=None, weight_grad_out=None):
     from .api import SymmBuffer
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
@@ -157,6 +159,14 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
+    if not gradients and (weight_grad_dtype is not None or weight_grad_out is not None):
+        raise ValueError("Weight gradient options require an autograd-enabled BF16 training call")
+    grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
+    destinations = validate_weight_grad_out(
+        weight_grad_out, grad_dtype, (w1, w2, *shared),
+        (x, ids, p, y, w1, w2, *shared) + (() if stats is None else (stats,)),
+        bool(shared) and getattr(b, "shared_backward", None) is None,
+    )
     mode = b.gmm1_save_type if gradients else "none"
     config = Call(b.max_recv_tokens, limit, mode)
     with b._lock:
@@ -165,7 +175,7 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
         caller = runtime.use_caller_stream()
         plan = prepare_plan(b, bs, limit, mode)
         if gradients:
-            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y, *shared)
+            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y, grad_dtype, destinations, *shared)
         else:
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:

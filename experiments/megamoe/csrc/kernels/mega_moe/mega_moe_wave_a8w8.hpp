@@ -672,18 +672,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         if (wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>()) return;
         const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
-        const auto flushWord = [&](uint32_t word) __aicore__ {
-            uint64_t mask = dirtyUrmaPeers.words[word];
-            while (mask != 0ULL) {
-                const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
-                                      static_cast<uint32_t>(__builtin_ctzll(mask));
-                aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
-                mask &= (mask - 1ULL);
-            }
-            dirtyUrmaPeers.words[word] = 0ULL;
-        };
-        flushWord(0U);
-        if (wideUrmaPeers) flushWord(1U);
+        if (wideUrmaPeers) MegaMoeUrma::DrainForwardPeers<true>(dirtyUrmaPeers, qp);
+        else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
 #endif
     };
     constexpr uint32_t maxNonblockingGroups = 2U;

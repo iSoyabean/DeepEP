@@ -2,14 +2,31 @@
 
 #include "kernel_operator.h"
 #include "shmem.h"
+#include "../mega_moe/common/mega_moe_forward_combine_peers.hpp"
 
 namespace MegaMoeUrma {
 
-// One AIV owns this QP. Its source rows can be reused as soon as this call returns.
+// One AIV owns this QP. Deferred sends retain their source until the peer is drained.
+template <bool WaitForCompletion = true>
 __aicore__ inline void PutSpan(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t bytes, int peer, uint32_t qp)
 {
     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S>(symmetricDst, src, nullptr, bytes, peer, qp);
-    aclshmemx_udma_qp_quiet(peer, qp);
+    if constexpr (WaitForCompletion) aclshmemx_udma_qp_quiet(peer, qp);
+}
+
+template <bool Wide>
+__aicore__ inline void DrainForwardPeers(MegaMoeImpl::ForwardCombinePendingPeers& pending, uint32_t qp)
+{
+    for (uint32_t word = 0; word < (Wide ? 2U : 1U); ++word) {
+        uint64_t mask = pending.words[word];
+        while (mask != 0ULL) {
+            const uint32_t peer = word * MegaMoeImpl::ForwardCombinePendingPeers::kWordBits +
+                                  static_cast<uint32_t>(__builtin_ctzll(mask));
+            aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+            mask &= mask - 1ULL;
+        }
+        pending.words[word] = 0ULL;
+    }
 }
 
 // Forward Dispatch and Combine interleave on the same AIV and QP. Use the

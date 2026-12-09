@@ -34,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 13:
+    if getattr(extension, "api_protocol", None) != 14:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -49,6 +49,7 @@ class _MegaRuntime(Runtime):
         timeout=120,
         *,
         bf16=False,
+        bf16_training=False,
         w8a8_training=False,
         udma_qps=0,
         debug_collectives=False,
@@ -57,7 +58,7 @@ class _MegaRuntime(Runtime):
         self._megamoe_train = bf16 or w8a8_training
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
-        self._megamoe_udma_port_weighted_qps = w8a8_training and udma_qps > 0
+        self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
         self._use_caller_stream = bf16 or w8a8_training
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
@@ -161,9 +162,10 @@ class SymmBuffer:
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
+        bf16_training = bf16 and need_grad is True
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
         if ranks_per_node is None:
-            ranks_per_node = 8 if w8a8_training else 0
+            ranks_per_node = 8 if bf16_training or w8a8_training else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
         qp_weights = ()
@@ -366,6 +368,7 @@ class SymmBuffer:
             capacity,
             timeout,
             bf16=bf16,
+            bf16_training=bf16_training,
             w8a8_training=w8a8_training,
             udma_qps=ext.training_udma_qps() if udma_stages else 0,
             debug_collectives=debug_collectives,
@@ -1309,8 +1312,15 @@ def bf16_mega_moe(
     activation="swiglu",
     activation_clamp=None,
     fast_math=True,
+    *,
+    weight_grad_dtype: dtype | None = None,
+    weight_grad_out: tuple[Tensor, ...] | None = None,
 ) -> None:
-    """Write BF16 y in place; inputs and save configuration belong to sym_buffer."""
+    """Write BF16 y in place. Native dW defaults to FP32.
+
+    With autograd, weight_grad_out may supply the routed dW pair and the
+    optional fused shared dW pair. PyTorch .grad keeps the parameter dtype.
+    """
     from ._bf16 import run
 
     run(
@@ -1324,4 +1334,6 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
+        weight_grad_dtype=weight_grad_dtype,
+        weight_grad_out=weight_grad_out,
     )

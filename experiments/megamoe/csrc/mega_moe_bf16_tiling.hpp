@@ -55,6 +55,8 @@ struct MegaMoeBf16TilingData {
     uint32_t backwardSplitExperts{0};
     uint32_t dispatchRanksPerNode{0};
     uint32_t udmaStages{0};
+    uint32_t fp32WeightGrad{0};
+    uint32_t doubleBufferDxUnpermute{0};
     uint64_t replaySourceX{0};
     MegaMoeImpl::SharedBF16Args shared{};
 };
