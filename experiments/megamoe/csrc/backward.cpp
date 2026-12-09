@@ -390,6 +390,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
     a.transposeWeightGrad = transpose_weight_grad;
     a.flexbalFastPath = flexbal_fast_path;
+    a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&

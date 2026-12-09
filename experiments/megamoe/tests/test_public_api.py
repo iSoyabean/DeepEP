@@ -149,8 +149,10 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.rank = world - 1
+            self.world_size = world
 
     monkeypatch.setattr(api, "_MegaRuntime", Runtime)
+    backend.ext.W8A8BackwardPlan = Mock()
     buffer = api.SymmBuffer(
         backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
         ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
@@ -163,6 +165,8 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 6, 17, 2, 1024, False)
         assert backend.ext.BalancePlan.call_args.args[3:5] == (world - 1, world)
         buffer._balance.enable_rank_planner.assert_called_once()
+        backend.ext.W8A8BackwardPlan.assert_called_once()
+        assert buffer._prepare_w8a8_backward(buffer.x) is backend.ext.W8A8BackwardPlan.return_value
         assert buffer._udma_stages == 31 and buffer._w8a8_standalone
         assert buffer._p1_udma_replica_pipeline is fused
     finally:

@@ -478,6 +478,8 @@ class SymmBuffer:
                 error = str(failure)
             try:
                 collective_check(group, "FlexBal window setup", error)
+                if w8a8_training:
+                    self._prepare_w8a8_backward(self.x)
             except Exception:
                 self.destroy()
                 raise
