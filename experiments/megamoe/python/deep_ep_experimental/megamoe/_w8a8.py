@@ -10,6 +10,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .api import _extension, _routed_weight_layout
+from .validation import resolve_weight_grad_dtype, validate_weight_grad_out as _validate_weight_grad_out
 
 
 def _quantize(value):
@@ -542,35 +543,6 @@ def validate_shared(buffer, sw1, sw2, match):
     return sw1, sw2
 
 
-def _validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
-    if destinations is None:
-        return ()
-    if not isinstance(destinations, (tuple, list)) or (
-        len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
-    ):
-        raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
-    ranges = []
-    for value in inputs:
-        storage = value.untyped_storage()
-        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
-    for grad, weight in zip(destinations, weights):
-        if (
-            not isinstance(grad, torch.Tensor)
-            or grad.shape != weight.shape
-            or grad.device != weight.device
-            or grad.dtype != dtype
-            or not grad.is_contiguous()
-            or grad.requires_grad
-        ):
-            raise ValueError("Each weight_grad_out tensor must match the weight shape, device and requested dW dtype")
-        start = grad.data_ptr()
-        end = start + grad.numel() * grad.element_size()
-        if any(start < other_end and other_start < end for other_start, other_end in ranges):
-            raise ValueError("weight_grad_out tensors must not overlap inputs, y or each other")
-        ranges.append((start, end))
-    return tuple(destinations)
-
-
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
         weight_grad_dtype=None, weight_grad_out=None):
     limit = 0.0 if activation_clamp is None else float(activation_clamp)
@@ -603,16 +575,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if stats.untyped_storage().data_ptr() in (input_storage | {y_storage}):
             raise ValueError("Cumulative stats must not alias inputs or output")
     gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
-    if weight_grad_dtype is None:
-        bf16_destination = (
-            isinstance(weight_grad_out, (tuple, list))
-            and bool(weight_grad_out)
-            and isinstance(weight_grad_out[0], torch.Tensor)
-            and weight_grad_out[0].dtype == torch.bfloat16
-        )
-        weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
-    if weight_grad_dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+    weight_grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
     destinations = ()
     if weight_grad_out is not None:
         if not gradients:

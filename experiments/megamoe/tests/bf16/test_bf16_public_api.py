@@ -62,6 +62,8 @@ def buffer(monkeypatch):
             shared=(),
             recompute_shared=False,
             source_replay=False,
+            fp32_weight_grad=True,
+            weight_grad_out=(),
         ):
             assert mode == self.spec[-2]
             self.replay_source = dispatch if source_replay else None
@@ -70,11 +72,15 @@ def buffer(monkeypatch):
                     assert shared[3].eq(7).all()
                 shared[4].fill_(5)
                 shared[5].fill_(6)
+            dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
+            self.grad_outputs = weight_grad_out or (torch.empty_like(w1, dtype=dtype), torch.empty_like(w2, dtype=dtype))
+            self.grad_outputs[0].fill_(3.003)
+            self.grad_outputs[1].fill_(4.003)
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
-                dw1=torch.full_like(w1, 3),
-                dw2=torch.full_like(w2, 4),
+                dw1=self.grad_outputs[0],
+                dw2=self.grad_outputs[1],
                 timer=torch.ones(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
@@ -156,9 +162,39 @@ def test_public_signature_and_export():
         "activation",
         "activation_clamp",
         "fast_math",
+        "weight_grad_dtype",
+        "weight_grad_out",
     ]
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
+
+
+@pytest.mark.parametrize("requested,slab_dtype,native_dtype", [
+    (None, None, torch.float32),
+    (None, torch.float32, torch.float32),
+    (None, torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, None, torch.bfloat16),
+])
+def test_bf16_native_weight_gradient_defaults_and_destinations(buffer, requested, slab_dtype, native_dtype):
+    b, _, plans = buffer
+    b.num_shared_experts = 1
+    w1, w2 = inputs(b)[-2:]
+    sw1 = torch.ones(1, 128, b.hidden, dtype=torch.bfloat16, requires_grad=True)
+    sw2 = torch.ones(1, b.hidden, 64, dtype=torch.bfloat16, requires_grad=True)
+    slabs = None if slab_dtype is None else tuple(torch.empty_like(w, dtype=slab_dtype) for w in (w1, w2, sw1, sw2))
+    versions = () if slabs is None else tuple(s._version for s in slabs)
+    y = call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2,
+             weight_grad_dtype=requested, weight_grad_out=slabs)
+    y.sum().backward()
+    native = plans[-1].grad_outputs
+    assert all(out.dtype == native_dtype for out in native)
+    assert all(w.grad.dtype == torch.bfloat16 for w in (w1, w2, sw1, sw2))
+    if native_dtype == torch.float32:
+        assert not torch.equal(native[0], native[0].bfloat16().float())
+    if slabs is not None:
+        assert native[0] is slabs[0] and native[1] is slabs[1]
+        assert all(out._version > version for out, version in zip(slabs, versions))
+        assert slabs[2].eq(5).all() and slabs[3].eq(6).all()
 
 
 def test_bf16_waits_only_when_caller_changes_stream(buffer, monkeypatch):

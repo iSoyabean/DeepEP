@@ -22,7 +22,7 @@ PYBIND11_MODULE(_C, module)
         return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
     });
 #endif
-    module.attr("api_protocol") = 13;
+    module.attr("api_protocol") = 14;
     module.attr("quantized_enabled") = true;
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
@@ -169,7 +169,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
-             py::arg("source_replay") = false)
+             py::arg("source_replay") = false, py::arg("fp32_weight_grad") = true,
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{})
         .def("close", &BF16Plan::close);
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
     module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;

@@ -139,7 +139,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - W8A8 训练的路由权重默认按 `32×32` 块量化，每块共用一个 E8M0 scale。框架可调用 `prepare_w8a8_weights(W1, W2)`，从本地 FP32/BF16 权重的 BF16 数值准备正向和转置布局，反向使用同一份 FP8 值的转置。需要逐行量化时传 `weight_quant="1d"`，正向和转置各自沿 K 每 32 个值量化。将结果作为 `prepared_weights=` 传给 `fp8_fp4_mega_moe`，同一参数版本的多个 microbatch 可复用，优化器更新后重新准备。位置参数 W1/W2 承接梯度。
 - W8A8 训练的权重准备函数直接接受 Canonical 或 Megatron 权重。两者共用正向和 dgrad 的量化操作数格式，反向按传入的 W1/W2 形状返回梯度。
 
-W8A8 训练的 `ranks_per_node` 默认为 `8`。EP rank 按节点连续编号且每台机器的 rank 数相同时，可传入实际数量，EP 组大小须能被它整除。其他分组布局显式传 `0`。
+BF16 和 W8A8 训练的 `ranks_per_node` 默认为 `8`。EP rank 按节点连续编号且每台机器的 rank 数相同时，可传入实际数量，EP 组大小须能被它整除。其他分组布局显式传 `0`。
 
 W8A8 训练的权重量化、前向和反向均在调用方当前 NPU 流上执行。同一 buffer 切换调用流时，新流等待上一条流已提交的工作。MXFP8 反向复用解码后的 Gate/Up；开启裁剪时，梯度沿用前向保存的裁剪掩码。
 
@@ -158,6 +158,7 @@ def bf16_mega_moe(
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     activation="swiglu", activation_clamp=None, fast_math=True,
+    *, weight_grad_dtype=None, weight_grad_out=None,
 ) -> None: ...
 ```
 
@@ -170,6 +171,7 @@ def bf16_mega_moe(
 | `shared_l1_weights` / `shared_l2_weights` | 连续 BF16 张量 `[1,2I_shared,H]` / `[1,H,I_shared]`。第一份权重按 Gate、Up 排列，`I_shared` 为 64 的倍数 |
 | `cumulative_local_expert_recv_stats` | 可选的 int32 `[L]`，在原值上累加各本地专家接收的行数 |
 | `activation_clamp` | `None` 或 0 表示不截断；正值对 Gate 作上界截断、对 Up 作双侧截断。激活使用 `"swiglu"`，`fast_math=True` |
+| `weight_grad_dtype` / `weight_grad_out` | 训练原生 dW 默认 FP32，可显式选择 BF16。可传入两个路由 dW 输出缓冲，融合共享反向时也可一并传入两个共享 dW。PyTorch 的 `.grad` 遵循参数 dtype |
 
 | `need_grad` | 前向乘权位置 | 反向 |
 | --- | --- | --- |
@@ -272,7 +274,7 @@ BF16 和 W8A8 训练共用编译开关 `DEEPEP_MEGAMOE_UDMA`。`build.sh` 默认
 | 训练类型 | 前向 Dispatch X (`forward_dispatch`) | 前向 Combine Y (`forward_combine`) | 反向重传 X (`backward_redispatch`) | 反向 Dispatch dY (`backward_dispatch`) | 反向 Combine dX (`backward_combine`) |
 |---|---|---|---|---|---|
 | W8A8（mask 31） | UDMA | UDMA | UDMA | UDMA | UDMA |
-| BF16 | UDMA | UDMA | MTE | MTE | UDMA |
+| BF16（mask 31） | UDMA | UDMA | UDMA | UDMA | UDMA |
 
 W8A8 和 BF16 推理默认使用 MTE。开启 UDMA 构建后，`forward_dispatch` 和 `forward_combine` 可以分别选择前向通信方式。普通 W8A8 训练以完整 token 行发送 Y 和 dX，反向按 256 行及尾组发布就绪。FlexBal 的物理专家使用 MTE Combine 时，前向 Y 和反向 dX 会在列块就绪后发送，对应的 UDMA Combine 使用整行。BF16 反向保存 Gate/Up 时按专家发布，重算时按 GM 缓冲区的行段发布。
 

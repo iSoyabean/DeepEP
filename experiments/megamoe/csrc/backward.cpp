@@ -57,7 +57,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   torch::Tensor weight2, torch::Tensor expertTokenNums,
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
                                   double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
-                                  const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay)
+                                  const std::vector<torch::Tensor>& shared, bool recompute_shared, bool source_replay,
+                                  bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -90,7 +91,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
     TORCH_CHECK(shared.empty() || shared.size() == 6, "Expected shared X, W1, W2, Gate/Up, dW1 and dW2");
-    SharedBF16Launch local(shared, gradY, swigluLimit, allocations_, true, recompute_shared);
+    SharedBF16Launch local(shared, gradY, swigluLimit, allocations_, true, recompute_shared, 0, fp32_weight_grad);
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
                                 topkWeightType, weightLayout.transW);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
@@ -109,6 +110,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     }
 
     tiling.shared = local.args;
+    tiling.fp32WeightGrad = fp32_weight_grad;
     using SwigluUb = MegaMoeBF16Impl::BackwardSwigluUbLayout;
     const std::size_t ubRestoreBytes = AlignUp(static_cast<std::size_t>(worldSize) * expertPerRank, 128ULL) * 4ULL;
     const std::size_t dispatchElements =
@@ -135,6 +137,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const uint64_t ubBudget = std::min<uint64_t>(platform_.ub, 248ULL * 1024ULL);
     TORCH_CHECK(ubFootprint <= ubBudget, "MegaMoe BF16 backward k=", k, " exceeds the UB budget (kernel needs ",
                 ubFootprint, " bytes, have ", ubBudget, ")");
+    const auto extraWritebackRow = AlignUp(2ULL * static_cast<std::size_t>(k), 32ULL);
+    tiling.doubleBufferDxUnpermute = ubUnpermuteBytes + extraWritebackRow <= ubBudget;
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=
@@ -151,8 +155,23 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     // count is zero, so none of these outputs needs a full pre-clear here.
     auto gradX = torch::empty({m, k}, gradY.options());
     auto gradTopkWeights = torch::empty_like(topkWeights);
-    auto gradWeight1 = torch::empty_like(weight1);
-    auto gradWeight2 = torch::empty_like(weight2);
+    const auto dwDtype = fp32_weight_grad ? torch::kFloat32 : torch::kBFloat16;
+    TORCH_CHECK(weight_grad_out.empty() || weight_grad_out.size() == 2,
+                "BF16 weight_grad_out must contain both routed gradients");
+    auto weightGrad = [&](size_t index, const torch::Tensor& weight, const char* name) {
+        if (weight_grad_out.empty()) {
+            return torch::empty(weight.sizes(), weight.options().dtype(dwDtype));
+        }
+        const auto& output = weight_grad_out[index];
+        CheckTensor(output, 3, name);
+        TORCH_CHECK(output.device() == weight.device() && output.scalar_type() == dwDtype &&
+                        output.sizes() == weight.sizes(),
+                    name, " must match the weight shape, device and requested gradient dtype");
+        allocations_.RecordIfForeign(output);
+        return output;
+    };
+    auto gradWeight1 = weightGrad(0, weight1, "routed dW1 output");
+    auto gradWeight2 = weightGrad(1, weight2, "routed dW2 output");
     ClearWindowControl();
 
     const auto stream = c10_npu::getCurrentNPUStream();

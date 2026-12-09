@@ -6,6 +6,19 @@
 
 namespace MegaMoeUrma {
 
+// Forward GET and deferred Combine PUT share a QP and use the scalar WQE writer.
+template <class SourceRow>
+__aicore__ inline void GetForwardRows(__gm__ uint8_t* destination, __gm__ uint8_t* symmetricSource, uint32_t rows,
+                                     uint32_t rowBytes, int peer, uint32_t qp, SourceRow sourceRow)
+{
+    for (uint32_t row = 0; row < rows; ++row) {
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+            destination + uint64_t(row) * rowBytes, symmetricSource + uint64_t(sourceRow(row)) * rowBytes,
+            nullptr, rowBytes, peer, qp);
+    }
+    if (rows != 0U) aclshmemx_udma_qp_quiet(peer, qp);
+}
+
 // Pull one peer's rows into the caller's contiguous expert-row slice. sourceRow(i)
 // returns a token index in that peer's symmetric payload. The caller owns the
 // (peer, qp) queue and supplies 64 * RowsPerBatch bytes of WQE scratch and a

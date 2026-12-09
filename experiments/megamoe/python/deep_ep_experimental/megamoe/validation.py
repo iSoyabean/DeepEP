@@ -42,3 +42,50 @@ def collective_check(group, stage, error, signature=None):
             f"MegaMoE {stage}: ranks disagree: "
             + "; ".join(f"rank={rank}: {value[1]}" for rank, value in enumerate(peers))
         )
+
+
+def resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out):
+    import torch
+
+    if weight_grad_dtype is None:
+        bf16_destination = (
+            isinstance(weight_grad_out, (tuple, list))
+            and bool(weight_grad_out)
+            and isinstance(weight_grad_out[0], torch.Tensor)
+            and weight_grad_out[0].dtype == torch.bfloat16
+        )
+        weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
+    if weight_grad_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+    return weight_grad_dtype
+
+
+def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared):
+    import torch
+
+    if destinations is None:
+        return ()
+    if not isinstance(destinations, (tuple, list)) or (
+        len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
+    ):
+        raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
+    ranges = []
+    for value in inputs:
+        storage = value.untyped_storage()
+        ranges.append((storage.data_ptr(), storage.data_ptr() + storage.nbytes()))
+    for grad, weight in zip(destinations, weights):
+        if (
+            not isinstance(grad, torch.Tensor)
+            or grad.shape != weight.shape
+            or grad.device != weight.device
+            or grad.dtype != dtype
+            or not grad.is_contiguous()
+            or grad.requires_grad
+        ):
+            raise ValueError("Each weight_grad_out tensor must match the weight shape, device and requested dW dtype")
+        start = grad.data_ptr()
+        end = start + grad.numel() * grad.element_size()
+        if any(start < other_end and other_start < end for other_start, other_end in ranges):
+            raise ValueError("weight_grad_out tensors must not overlap inputs, y or each other")
+        ranges.append((start, end))
+    return tuple(destinations)
