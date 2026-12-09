@@ -146,7 +146,7 @@ public:
         (void)p; (void)nextJob; (void)explicitM; (void)explicitN; (void)weightOrder; (void)cacheScaleB; (void)prefetchA;
 #endif
     }
-    template <bool TransposeWeightGrad = false, class Result = Output>
+    template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false>
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
@@ -182,7 +182,8 @@ public:
             sb, TransposeWeightGrad ? tla::MakeMxScaleLayout<Scale, Col, true>(sk, m) : p.layoutMxScaleB,
             Catlass::Arch::PositionGM{});
         auto c = tla::MakeTensor(gc,
-                                 tla::MakeLayout<Result, Row>(TransposeWeightGrad ? n : m, TransposeWeightGrad ? m : n),
+                                 tla::MakeLayout<Result, Row>(PackedPartial ? m * (n / 256) : (TransposeWeightGrad ? n : m),
+                                                              PackedPartial ? 256U : (TransposeWeightGrad ? m : n)),
                                  Catlass::Arch::PositionGM{});
         Scheduler scheduler(p.problemShape, Catlass::MatrixCoord{256U, 256U});
 #if !DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
@@ -206,8 +207,11 @@ public:
             auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
             auto avs = tla::GetTile(as, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k() / 32));
             auto bvs = tla::GetTile(bs, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k() / 32, shape.n()));
-            auto cv =
-                tla::GetTile(c, tla::MakeCoord(coord.m() * 256, coord.n() * 256), tla::MakeShape(shape.m(), shape.n()));
+            // Remote readers fetch a contiguous 256x256 FP32 partial. Only the
+            // symmetric replica plane uses this layout. Final dW stays row-major.
+            const uint32_t outRow = PackedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
+            const uint32_t outCol = PackedPartial ? 0U : coord.n() * 256;
+            auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
             mm(av, bv, cv, shape, avs, bvs);
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
             const uint32_t nextJob = job + AscendC::GetBlockNum();
@@ -250,8 +254,12 @@ public:
             Run<false>(p, job, 0xffffffffU, 0, lastJob, weightOrder, false, false);
         }
     }
-    __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed, bool fp32)
+    __aicore__ inline void RunWeightTile(const Gemm::Params& p, uint32_t job, bool transposed, bool fp32, bool packed)
     {
+        if (packed) {
+            Run<false, float, true>(p, job, 0xffffffffU, 0, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER), false);
+            return;
+        }
         RunWeight(p, transposed, fp32, job, job + 1, bool(DEEPEP_MEGAMOE_W8A8_WEIGHT_ORDER));
     }
     __aicore__ inline void RunWeightRange(const Gemm::Params& p, uint32_t first, bool transposed, bool fp32)
@@ -269,7 +277,7 @@ struct VectorNoGemm {
                                uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
     __aicore__ inline void RunWeight(const Gemm::Params&, bool, bool, uint32_t = 0xffffffffU,
                                      uint32_t = 0xffffffffU, bool = false) {}
-    __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool) {}
+    __aicore__ inline void RunWeightTile(const Gemm::Params&, uint32_t, bool, bool, bool) {}
     __aicore__ inline void RunWeightRange(const Gemm::Params&, uint32_t, bool, bool) {}
 };
 using KernelGemm = std::conditional_t<g_coreType == AscendC::AIC, FullKGemm, VectorNoGemm>;

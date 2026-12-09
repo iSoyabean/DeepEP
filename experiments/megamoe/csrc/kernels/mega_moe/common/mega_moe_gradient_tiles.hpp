@@ -31,11 +31,11 @@ struct GradientTiles {
     uint64_t epochOffset = 0, activeOffset = 0, flagOffset = 0, partialOffset[2]{};
     uint64_t tileCount[2]{};
     uint32_t sharedHomes = 0;
-    bool prefetchRemote = false, fp32 = false;
+    bool prefetchRemote = false, fp32 = false, packedPartials = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient)
+                                uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -47,6 +47,7 @@ struct GradientTiles {
         ffn = f;
         prefetchRemote = prefetch;
         fp32 = fp32Gradient;
+        packedPartials = fp32 && !transposed && h % 256 == 0 && f % 256 == 0;
         const WindowLayout layout(world, h, f, home, slots - home);
         for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
         epochOffset = layout.epochOffset;
@@ -267,7 +268,19 @@ struct GradientTiles {
             PipeBarrier<PIPE_V>();
             for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
                 const uint32_t id = table.ids.Get(i);
-                Load<vectorRows>(value, Partial(id / slots, id % slots, matrix), start, cols);
+                GM_ADDR partial = Partial(id / slots, id % slots, matrix);
+                if (packedPartials) {
+                    const uint64_t block = uint64_t(row / 256) * (cols / 256) + col / 256;
+                    const uint64_t packedStart = block * 256 * 256 + (row % 256 + j) * 256;
+                    GlobalTensor<float> source;
+                    source.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + packedStart);
+                    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    Fence<HardEvent::V_MTE2>();
+                    DataCopy(value, source, vectorElements);
+                    Fence<HardEvent::MTE2_V>();
+                } else {
+                    Load<vectorRows>(value, partial, start, cols);
+                }
                 Add(sum, sum, value, vectorElements);
                 PipeBarrier<PIPE_V>();
             }
