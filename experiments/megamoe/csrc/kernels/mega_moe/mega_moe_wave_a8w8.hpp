@@ -882,12 +882,11 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesSta
 {
     const auto* tiling = params_.tilingData;
     return TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
-           tiling->udmaStages == MegaMoeTransport::kW8A8Default && worldSize_ == 8 &&
-           tiling->bs == 4096 && tiling->topK == 8 && k_ == 7168 && tiling->hiddenDim == 5120 &&
+           tiling->udmaStages == MegaMoeTransport::kW8A8Default &&
+           k_ % 256U == 0 && tiling->hiddenDim % 512U == 0 &&
            tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
            params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
-           replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] &&
-           replica_.desc[MegaMoeBalance::kHomeExperts] == 8 && !replica_.OwnerPush();
+           replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] && !replica_.OwnerPush();
 }
 
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -1855,8 +1854,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                                 replica_.desc && (!params_.tilingData->udmaStages || UsesStagedUdmaReplicaPull()) &&
                                 shared_ && shared_->mxW2.data &&
                                 commonConfig_.sharedExpertNum == 0 && commonConfig_.topK == kPackedForwardRoutes &&
-                                commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols && commonConfig_.tokenNum == 4096 &&
-                                worldSize_ == 8 && tokenUnpermuteConfig_.sharedOutput &&
+                                commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols &&
+                                tokenUnpermuteConfig_.sharedOutput &&
                                 tokenUnpermuteConfig_.sharedDownReady;
             if (packed) {
                 UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_);

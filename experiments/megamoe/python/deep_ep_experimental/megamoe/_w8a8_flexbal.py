@@ -99,7 +99,7 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
     inputs = (*q1, *q2)
     shapes = tuple((2 * home, *value.shape[1:]) for value in inputs)
     tags = None
-    staged_udma_pull = direct_home and not owner_push and getattr(owner, "_p1_udma_replica_pipeline", False)
+    staged_udma_pull = direct_home and not owner_push and owner._udma_replica_pipeline
     if (cacheable and not getattr(owner, "_w8a8_standalone", False)
             and direct_home and not owner_push and owner.fuse_shared_and_redispatch
             and owner.gmm1_save_type == "mxfp8" and not owner._udma_stages
@@ -308,7 +308,7 @@ class W8A8Function(torch.autograd.Function):
             admission_stream = None
             # Plan creation on the first backward still uses synchronous admission.
             replica_pipeline = not owner._udma_stages or (
-                owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] == 4096
+                owner._udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
             )
             if placement:
                 from ._rank_plan import call_signature, check_admission, rank_control
@@ -406,7 +406,7 @@ class W8A8Function(torch.autograd.Function):
                         native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
                                          and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                          and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
-                        routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and admission_stream is not None and source.shape[0] % 256 == 0
+                        routed_dy = (native_tokens and owner._udma_replica_pipeline and admission_stream is not None and source.shape[0] % 256 == 0
                                      and source.shape[0] % (2 * owner._balance.aic_workers) == 0
                                      and source.shape[1] % 256 == 0)
                         dy_planes = () if routed_dy else _shared_operand(contiguous_dy)

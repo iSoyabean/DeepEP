@@ -172,6 +172,9 @@ class SymmBuffer:
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
         if ranks_per_node is None:
             ranks_per_node = 8 if w8a8_training else 0
+            if w8a8_training and flexbal:
+                # Incomplete or non-node-major groups can use generic peer order.
+                ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
         qp_weights = ()
@@ -386,11 +389,9 @@ class SymmBuffer:
             self._balance = self.last_plan = None
             self._mx_replica_scratch = None
             self._w8a8_standalone = True
-            self._p1_udma_replica_pipeline = (
-                size == 8 and ranks_per_node in (0, 8)
-                and num_experts == 64 and num_topk == 8 and num_max_tokens_per_rank == 4096
-                and hidden == 7168 and intermediate_hidden == 2560
-                and udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
+            # FlexBal configuration validation already requires 256-aligned H/F.
+            self._udma_replica_pipeline = (
+                udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
                 and num_shared_experts == 1 and shared_precision == "mxfp8"
                 and save_shared_gate_up and gmm1_save_type == "mxfp8"
                 and not save_dispatched_x and not dispatch_bf16

@@ -212,8 +212,8 @@ private:
         return !UsesBackwardUdma() ||
                (a.udmaStages == MegaMoeTransport::kW8A8Default && a.balanceMap && a.homeWeights[0] &&
                 a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
-                a.saveMode == kSaveMxFp8 && a.world == 8 && a.tokens == 4096 && a.hidden == 7168 &&
-                a.ffn == 2560 && a.topk == 8 && a.experts == 16);
+                a.saveMode == kSaveMxFp8 && a.tokens % 64U == 0 &&
+                a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const

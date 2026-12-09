@@ -627,7 +627,7 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
     owner = SimpleNamespace(
         _balance=balance, _mx_replica_scratch=None,
         fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8", _udma_stages=mask,
-        _w8a8_standalone=standalone, _p1_udma_replica_pipeline=standalone and mask == 31,
+        _w8a8_standalone=standalone, _udma_replica_pipeline=standalone and mask == 31,
     )
     mapping = torch.empty((8, 16), dtype=torch.int32)
 

@@ -392,12 +392,12 @@ __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) c
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
     const uint32_t block = GetBlockIdx();
-    if (!a.admission || (a.udmaStages && !UsesReplicaSchedule()) || a.world != 8 || GetBlockNum() != 32 ||
-        a.tokens != 4096 || a.hidden != 7168 || a.ffn != 2560 || a.experts != 16) {
+    if (!a.admission || (a.udmaStages && !UsesReplicaSchedule()) || GetBlockNum() != 32 ||
+        a.hidden != 7168 || a.ffn != 2560) {
         return block;
     }
-    // dW2 has 24 leftover jobs. The frozen shape's dX experts have eight.
-    // Assign complementary remainder bands and rotate both across expert slots.
+    // For this H/F, dW2 has 24 leftover jobs per expert. Offset the dX
+    // assignment and rotate both by expert slot to distribute the remainder.
     return (block + (expert % 4U) * 8U + (dx ? 8U : 0U)) % 32U;
 }
 
