@@ -620,6 +620,23 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, resident):
         assert all(one is two for one, two in zip((*second[0], *second[1]), (*again[0], *again[1])))
 
 
+def test_replica_recompute_forward_preserves_a_private_weight_snapshot():
+    from deep_ep_experimental.megamoe import _w8a8_flexbal as op
+
+    mapping = torch.zeros(2, 2, dtype=torch.int32)
+    owner = SimpleNamespace(
+        _balance=SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda *_: None),
+        gmm1_save_type="none",
+    )
+    w1, s1, w2, s2 = (torch.ones(1, 64) for _ in range(4))
+    first, _, _ = op._physical_weight_planes(owner, mapping, (w1, s1), (w2, s2))
+    w1.mul_(2)
+    second, _, _ = op._physical_weight_planes(owner, mapping, (w1, s1), (w2, s2))
+    assert first[0].data_ptr() != second[0].data_ptr()
+    assert torch.equal(first[0][:1], torch.ones_like(w1))
+    assert torch.equal(second[0][:1], w1)
+
+
 def test_shared_block_dgrad_reuses_gate_and_up_scales_in_transposed_order():
     from deep_ep_experimental.megamoe._w8a8_flexbal import _shared_dgrad_from_blocks
 

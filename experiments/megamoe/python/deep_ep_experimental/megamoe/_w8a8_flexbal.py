@@ -33,11 +33,14 @@ def _shared_block_operand(value):
 def _shared_dgrad_from_blocks(first, second):
     q1, _, st1 = first
     q2, _, st2 = second
-    gate, up = q1.view(torch.uint8).chunk(2)
-    gate_scale, up_scale = st1.view(torch.uint8).chunk(2)
+    # Treat Gate/Up as a batch of two matrices. Transpose directly into
+    # consumer order so neither plane needs a separate transpose and concat.
+    rows, hidden = q1.shape
+    w1 = q1.view(torch.uint8).view(2, rows // 2, hidden).transpose(1, 2).contiguous()
+    s1 = st1.view(torch.uint8).reshape(2, -1, hidden, 2).transpose(1, 2).contiguous()
     return (
-        torch.cat((gate.T, up.T)).view(q1.dtype),
-        torch.cat((gate_scale.transpose(0, 1), up_scale.transpose(0, 1))).flatten(1),
+        w1.view(2 * hidden, rows // 2).view(q1.dtype),
+        s1.view(2 * hidden, -1),
         q2.view(torch.uint8).T.contiguous().view(q2.dtype),
         st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
     )
@@ -132,7 +135,10 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
         if compact:
             shapes = tuple(value.shape for value in inputs)
         key = tuple((tuple(shape), value.dtype) for shape, value in zip(shapes, inputs))
-        arena, views = getattr(owner, "_replica_execution_arena", (None, {}))
+        # GMM1 recompute saves the invocation's physical W1 in autograd.
+        # Only launch-local buffers can be overwritten by the next invocation.
+        save_for_recompute = not backward and not direct_home and owner.gmm1_save_type == "none"
+        arena, views = (None, {}) if save_for_recompute else getattr(owner, "_replica_execution_arena", (None, {}))
         planes = views.get(key)
         if planes is None:
             sizes = tuple(math.prod(shape) * value.element_size() for shape, value in zip(shapes, inputs))
@@ -147,7 +153,8 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
                     planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
                     offset += stride
                 planes = views[key] = tuple(planes)
-                owner._replica_execution_arena = arena, views
+                if not save_for_recompute:
+                    owner._replica_execution_arena = arena, views
         if not direct_home:
             for result, source in zip(planes, inputs):
                 result[:home].view(torch.uint8).copy_(source.view(torch.uint8))
@@ -187,7 +194,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         for operand in prepared:
             if caller != operand.stream:
                 caller.wait_event(operand.ready)
-            for value in (*operand.forward_pair, *operand.dgrad_pair):
+            for value in operand.forward_pair:
                 value.record_stream(caller)
         q1, q2 = (operand.forward_pair for operand in prepared)
     elif pending is not None:
