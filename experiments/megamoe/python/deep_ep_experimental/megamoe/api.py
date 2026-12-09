@@ -807,6 +807,7 @@ class SymmBuffer:
                     self._balance.close()
                     self._balance = self.last_plan = None
                 self._mx_replica_scratch = self._mx_replica_ready = None
+                self._replica_execution_arena = (None, {})
                 self._symmetric_weight_range = self._symmetric_weight_arena = None
                 self._runtime._weight_arena = None
                 self._mx_shared_weight_planes.clear()
@@ -1432,11 +1433,14 @@ def fp8_fp4_mega_moe(
 
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
+        ids, p = sym_buffer.topk_idx, sym_buffer.topk_weights
+        # An identity slice introduces a SliceBackward which clears and
+        # copies the full dP buffer even when the batch consumes all rows.
         run(
             y,
             sym_buffer.x[:bs] if x is None else x,
-            sym_buffer.topk_idx[:bs],
-            sym_buffer.topk_weights[:bs],
+            ids if ids.shape[0] == bs else ids[:bs],
+            p if p.shape[0] == bs else p[:bs],
             l1_weights,
             l2_weights,
             sym_buffer,

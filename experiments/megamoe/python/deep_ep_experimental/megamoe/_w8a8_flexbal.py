@@ -138,15 +138,16 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
             sizes = tuple(math.prod(shape) * value.element_size() for shape, value in zip(shapes, inputs))
             strides = tuple((size + 511) // 512 * 512 for size in sizes)
             required = sum(strides)
-            if arena is None or arena.numel() < required:
-                arena, views = inputs[0].new_empty((required,), dtype=torch.uint8), {}
-            planes = []
-            offset = 0
-            for shape, value, size, stride in zip(shapes, inputs, sizes, strides):
-                planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
-                offset += stride
-            planes = views[key] = tuple(planes)
-            owner._replica_execution_arena = arena, views
+            with torch.inference_mode(False):
+                if arena is None or arena.numel() < required:
+                    arena, views = inputs[0].new_empty((required,), dtype=torch.uint8), {}
+                planes = []
+                offset = 0
+                for shape, value, size, stride in zip(shapes, inputs, sizes, strides):
+                    planes.append(arena[offset:offset + size].view(value.dtype).view(shape))
+                    offset += stride
+                planes = views[key] = tuple(planes)
+                owner._replica_execution_arena = arena, views
         if not direct_home:
             for result, source in zip(planes, inputs):
                 result[:home].view(torch.uint8).copy_(source.view(torch.uint8))

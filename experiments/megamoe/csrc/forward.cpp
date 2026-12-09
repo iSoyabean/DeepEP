@@ -320,9 +320,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     const int64_t m = tiling_.bs, h = tiling_.h, n = tiling_.hiddenDim;
     const int64_t e = tiling_.moeExpertPerRank, k = tiling_.topK, capacity = tiling_.maxOutputSize;
     auto check = [&](const torch::Tensor& t, torch::IntArrayRef dimensions, torch::ScalarType dtype, const char* name) {
-        CheckTensor(t, dimensions.size(), name);
-        TORCH_CHECK(t.device() == workspace_.device() && t.sizes() == dimensions && t.scalar_type() == dtype, name,
-                    " must match the prepared W8A8 training plan");
+        TORCH_CHECK(t.defined() && t.device() == workspace_.device() && t.is_contiguous() &&
+                        t.sizes() == dimensions && t.scalar_type() == dtype, name,
+                    " must be contiguous and match the prepared W8A8 training plan");
     };
     constexpr auto fp8 = c10::ScalarType::Float8_e4m3fn;
     constexpr auto e8m0 = c10::ScalarType::Float8_e8m0fnu;
@@ -330,7 +330,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     check(out, {m, h}, torch::kBFloat16, "out");
     check(ids, {m, k}, torch::kInt32, "topk_idx");
     check(p, {m, k}, fp32_topk ? torch::kFloat32 : torch::kBFloat16, "topk_weights");
-    const auto slots = w1.size(0);
+    const auto slots = w1.defined() && w1.dim() == 3 ? w1.size(0) : 0;
     TORCH_CHECK(slots == e || (replica && !home.empty() && slots == e / 2 && e % 2 == 0),
                 "Compact replica weights require direct home weights");
     check(w1, {slots, n, h}, fp8, "l1_weights");

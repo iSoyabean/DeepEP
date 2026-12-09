@@ -169,8 +169,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
     #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(!capture, "rank planner capture requires a Timer wheel");
 #endif
-    return {torch::empty_like(ids), torch::empty({config_.world, 2 * config_.home}, ids.options()),
-            torch::empty({ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0)}, ids.options())};
+    // Planner outputs are invocation-owned, including mapping retained for replay.
+    // Keep separate, DMA-aligned views without three device allocations.
+    const int64_t physicalWords = ids.numel();
+    const int64_t mapWords = int64_t{config_.world} * 2 * config_.home;
+    const int64_t mapStart = MegaMoeBalance::Align(physicalWords, 128);
+    const int64_t workStart = mapStart + MegaMoeBalance::Align(mapWords, 128);
+    const int64_t workWords = ws.size + (capture ? MegaMoeBalance::kRankTimerInts : 0);
+    auto scratch = torch::empty({workStart + workWords}, ids.options());
+    return {scratch.narrow(0, 0, physicalWords).view(ids.sizes()),
+            scratch.narrow(0, mapStart, mapWords).view({config_.world, 2 * config_.home}),
+            scratch.narrow(0, workStart, workWords)};
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
