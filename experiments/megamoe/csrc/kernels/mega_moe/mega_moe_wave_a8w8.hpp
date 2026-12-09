@@ -168,6 +168,12 @@ private:
     __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin);
     __aicore__ inline void DispatchAndSendReadyRows();
     __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    __aicore__ inline bool UsesForwardReplicaGet() const;
+    __aicore__ inline void SubmitForwardReplicaGet(uint32_t matrix, uint32_t begin, uint32_t end,
+                                                   ForwardCombinePendingPeers& peers);
+    __aicore__ inline void PublishForwardReplicaGet(uint32_t w1Rows, uint32_t w2Rows);
+#endif
     __aicore__ inline void ReplicaWindows(GM_ADDR* windows) const;
     __aicore__ inline uint32_t ReplicaCopyBytes() const;
     __aicore__ inline bool TryPublishForwardReplicaReady(uint32_t matrix, uint32_t rows);
@@ -705,6 +711,42 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (wideUrmaPeers) flushWord(1U);
 #endif
     };
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    const bool replicaGet = UsesForwardReplicaGet();
+    ForwardCombinePendingPeers replicaPeers{};
+    uint32_t w1Rows = 0, w2Rows = 0;
+    const auto retireReplica = [&]() __aicore__ {
+        if (wideUrmaPeers ? replicaPeers.Empty<true>() : replicaPeers.Empty<false>()) return;
+        const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+        const auto retireWord = [&](uint32_t word) __aicore__ {
+            uint64_t mask = replicaPeers.words[word];
+            while (mask != 0ULL) {
+                const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
+                                      static_cast<uint32_t>(__builtin_ctzll(mask));
+                aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+                mask &= mask - 1ULL;
+            }
+            // Quiet retires every submitted operation on this peer and QP,
+            // including Combine puts. The Combine wave still owns slot release.
+            dirtyUrmaPeers.words[word] &= ~replicaPeers.words[word];
+            replicaPeers.words[word] = 0ULL;
+        };
+        MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
+                                            0, 0, 1, 0, 0, 0, 0, 0, 0x4712U);
+        retireWord(0U);
+        if (wideUrmaPeers) retireWord(1U);
+        PublishForwardReplicaGet(w1Rows, w2Rows);
+    };
+    const auto submitReplica = [&](bool lastHomeWave) __aicore__ {
+        const uint32_t f = params_.tilingData->hiddenDim / 2;
+        const uint32_t w1End = lastHomeWave ? f : Min(f, w1Rows + 256U);
+        const uint32_t w2End = lastHomeWave ? k_ : Min(k_, w2Rows + 1024U);
+        SubmitForwardReplicaGet(0U, w1Rows, w1End, replicaPeers);
+        SubmitForwardReplicaGet(1U, w2Rows, w2End, replicaPeers);
+        w1Rows = w1End;
+        w2Rows = w2End;
+    };
+#endif
     constexpr uint32_t maxNonblockingGroups = 2U;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
@@ -780,6 +822,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             WaitUntilGmFlagAtLeast(released + (producedWaves % slots) * INT_CACHELINE, int32_t(expected));
         }
         const auto range = PlanWave(produced);
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        // Enqueue the remaining stripes before dispatching the first wave
+        // that can consume them. Previous home waves leave one batch in flight.
+        const bool reachesReplica = replicaGet &&
+            range.end.expertIdx >= static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+        if (reachesReplica) {
+            retireReplica();
+            submitReplica(true);
+        }
+#endif
         BindWaveScratch(producedWaves, produced.globalTokenIndex);
         // Retain the full-Wave peer and owner mapping while advancing each
         // owner's part in bounded turns. Shorter Dispatch turns balance the
@@ -801,12 +853,21 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!more) break;
             if (sentWaves < producedWaves) send(false);
         }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (replicaGet) {
+            retireReplica();
+            if (!reachesReplica) submitReplica(false);
+        } else
+#endif
         // The last dispatch turn has retired its transfers before W1 reuses the UB.
         PullWaveReplicaW1(range, producedWaves, true);
         produced = range.end;
         ++producedWaves;
         if (sentWaves < producedWaves) send(false);
     }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    if (replicaGet) retireReplica();
+#endif
     while (sentWaves < producedWaves) send(true);
     flushUrmaCombine();
     if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
@@ -824,6 +885,91 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesSta
            replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] &&
            replica_.desc[MegaMoeBalance::kHomeExperts] == 8 && !replica_.OwnerPush();
 }
+
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesForwardReplicaGet() const
+{
+    return TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+           (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+           params_.workspaceInfo.combineRowsReady && tokenDispatchScratch_.wqeScratch &&
+           replica_.desc && !replica_.OwnerPush() &&
+           !replica_.desc[MegaMoeBalance::kReplicaCache] &&
+           ForwardCombinePendingPeers::CanDefer(worldSize_) &&
+           k_ % (blockNum_ * 4U) == 0 && params_.tilingData->hiddenDim % (blockNum_ * 8U) == 0 &&
+           k_ % 256U == 0 && params_.tilingData->hiddenDim % 512U == 0;
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitForwardReplicaGet(
+    uint32_t matrix, uint32_t begin, uint32_t end, ForwardCombinePendingPeers& peers)
+{
+    if (begin == end) return;
+    using namespace MegaMoeBalance;
+    const uint32_t home = replica_.desc[kHomeExperts], slots = replica_.desc[kPhysicalExperts];
+    auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[kPhysicalMap]) + rankId_ * slots;
+    const uint32_t f = params_.tilingData->hiddenDim / 2;
+    const uint32_t depth = matrix ? f : k_, rows = matrix ? k_ : f;
+    const uint32_t halves = matrix ? 1U : 2U;
+    const uint64_t plane = uint64_t(halves) * rows * depth;
+    const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+    auto* scratch = tokenDispatchScratch_.wqeScratch;
+    const auto& w = moeWeightTensorListAddrs_;
+    auto* data = matrix ? w.weight2 : w.weight1;
+    auto* scale = matrix ? w.weightScales2 : w.weightScales1;
+    const auto localWindow = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]);
+    const auto published = localWindow + replica_.desc[kBaseOffset] +
+                           replica_.desc[matrix ? kWeight2Offset : kWeight1Offset];
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        const int expert = ReadGmByPassDCache(map + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = expert / home;
+        auto* slotSrc = published + uint64_t(expert % home) * plane * 2;
+        const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
+        for (uint32_t row = begin; row < end; row += 256U) {
+            MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                                        : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                                 slot, row, 256, 0, 256, 256, depth, depth, 0x4711U, owner);
+            aclshmemx_submit_state_t batch{};
+            const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
+                const uint32_t perWorker = CeilDiv(bytes, blockNum_ * 32U) * 32U;
+                const uint32_t offset = blockIdx_ * perWorker;
+                const uint32_t count = Min(bytes - offset, perWorker);
+                if (submit) {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
+                                                      EVENT_ID7, aclshmemx_submit_t(batch));
+                } else {
+                    aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
+                                                      EVENT_ID7, aclshmemx_defer_t(batch));
+                }
+            };
+            for (uint32_t half = 0; half < halves; ++half) {
+                const uint64_t offset = uint64_t(half * rows + row) * depth;
+                get(data + dstOffset + offset, slotSrc + offset, 256U * depth, false);
+                get(scale + (dstOffset + offset) / 32U, slotSrc + plane + offset / 32U,
+                    8U * depth, half + 1 == halves);
+            }
+        }
+        if (worldSize_ <= ForwardCombinePendingPeers::kWordBits) peers.Mark<false>(owner);
+        else peers.Mark<true>(owner);
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PublishForwardReplicaGet(
+    uint32_t w1Rows, uint32_t w2Rows)
+{
+    using namespace MegaMoeBalance;
+    DataSyncBarrier<MemDsbT::ALL>();
+    const uint32_t home = replica_.desc[kHomeExperts], slots = replica_.desc[kPhysicalExperts];
+    auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[kPhysicalMap]) + rankId_ * slots;
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (ReadGmByPassDCache(map + slot) < 0) continue;
+        WriteGmByPassDCache(replica_.Line(0, slot, blockIdx_), int32_t(w1Rows / 256U));
+        WriteGmByPassDCache(replica_.Line(1, slot, blockIdx_), int32_t(w2Rows / 256U));
+    }
+}
+#endif
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ReplicaWindows(GM_ADDR* windows) const
@@ -1257,7 +1403,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     bool stagedW2 = false;
     uint32_t nextW2Row = 0;
     if constexpr (g_coreType == AIV) {
-        if (replica_.desc && GetSubBlockIdx() == 0U) {
+        if (replica_.desc && GetSubBlockIdx() == 0U
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            && !UsesForwardReplicaGet()
+#endif
+        ) {
             const bool stagedUdmaW2 = UsesStagedUdmaReplicaPull();
             const bool stagedMteW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
                                      shared_ && shared_->mxW2.data && !params_.tilingData->udmaStages &&

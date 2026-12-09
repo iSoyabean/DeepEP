@@ -130,6 +130,8 @@ def decode(path, rank):
                 task.pop("expert_id")
             if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
                 name = "AIV_BW_REDISPATCH_X"
+            if name == "AIV_OWNER_W1_PUSH" and task.get("task_flags") == 0x4712:
+                name = "AIV_REPLICA_UDMA_RETIRE"
             name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
             if "_BW_SHARED_" in name and "expert_id" in task:
                 task.pop("expert_id")
