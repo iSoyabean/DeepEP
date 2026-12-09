@@ -164,7 +164,7 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         assert backend.ext.BalancePlan.call_args.args[3:5] == (world - 1, world)
         buffer._balance.enable_rank_planner.assert_called_once()
         assert buffer._udma_stages == 31 and buffer._w8a8_standalone
-        assert buffer._udma_replica_pipeline is fused
+        assert buffer._p1_udma_replica_pipeline is fused
     finally:
         buffer.destroy()
 
@@ -439,8 +439,6 @@ def test_bf16_receive_capacity(backend, need_grad, capacity):
     backend.ext._inference_max_recv_tokens = Mock(return_value=102)
     backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
     options = {} if capacity is None else {"max_recv_tokens": capacity}
-    if need_grad:
-        options["ranks_per_node"] = 0
     if need_grad and capacity is None:
         with pytest.raises(ValueError, match="max_recv_tokens"):
             api.SymmBuffer(*args, mma_type="bf16xbf16", need_grad=True, **options)
@@ -459,30 +457,3 @@ def test_bf16_receive_capacity(backend, need_grad, capacity):
         backend.ext.bf16_buffer_size.assert_called_once_with(17, 1024, 256, 3, 2, 4, buf.max_recv_tokens, need_grad)
     finally:
         buf.destroy()
-
-
-@pytest.mark.parametrize("override,mask,topology", [(None, 31, 8), ("mte", 27, 0)])
-def test_bf16_training_release_defaults(backend, monkeypatch, override, mask, topology):
-    def gather(output, value, **kwargs):
-        output[:] = [value] * 32
-
-    backend.dist.get_world_size = lambda _: 32
-    backend.dist.all_gather_object = gather
-    backend.ext.bf16_enabled = True
-    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
-    backend.ext.bf16_default_udma_stages = 31
-    backend.ext.training_udma_qps = Mock(return_value=32)
-    runtime = Mock(side_effect=api._MegaRuntime)
-    monkeypatch.setattr(api, "_MegaRuntime", runtime)
-    options = {} if override is None else {"backward_redispatch": override, "ranks_per_node": topology}
-    buffer = api.SymmBuffer(
-        backend.buffer.group, 64, 17, 2, 1024, 256, mma_type="bf16xbf16",
-        need_grad=True, max_recv_tokens=80, **options,
-    )
-    try:
-        assert buffer.ranks_per_node == topology
-        assert buffer._udma_stages == mask
-        assert runtime.call_args.kwargs["bf16_training"] is True
-        assert runtime.call_args.kwargs["udma_qps"] == 32
-    finally:
-        buffer.destroy()

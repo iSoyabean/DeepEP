@@ -392,7 +392,7 @@ class SymmBuffer:
             self._mx_replica_scratch = None
             self._w8a8_standalone = True
             # FlexBal configuration validation already requires 256-aligned H/F.
-            self._udma_replica_pipeline = (
+            self._p1_udma_replica_pipeline = (
                 udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
                 and num_shared_experts == 1 and shared_precision == "mxfp8"
                 and save_shared_gate_up and gmm1_save_type == "mxfp8"
