@@ -317,24 +317,31 @@ struct GradientTiles {
         uint32_t count = 0, pending = 0, next = 0;
     };
 
+    enum class DrainPart : uint32_t { All, Leading, Trailing };
+
     __aicore__ inline void StartDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
-                                  bool dw2First) const
+                                  bool dw2First, DrainPart part = DrainPart::All) const
     {
         if (!sharedHomes) return;
         auto& table = drain.table;
-        table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker);
+        table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
         drain.epoch = Epoch();
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = m ? ffn : hidden;
             const uint32_t rows = m ? hidden : 2 * ffn;
-            if (worker >= tileCount[m]) continue;
+            // Reserve a disjoint tail for the sister lane after it has delivered
+            // dX/dP and finished unpermute. The split is a whole worker round.
+            const uint64_t cut = ((tileCount[m] / workers) * 3 / 4) * workers;
+            const uint64_t begin = worker + (part == DrainPart::Trailing ? cut : 0);
+            const uint64_t end = part == DrainPart::Leading ? cut : tileCount[m];
+            if (begin >= end) continue;
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
-                drain.queues[drain.count++] = {e, m, cols, worker, tileCount[m], 0, local, output};
+                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
             }
         }
         // Retain static tile ownership and the exact contributor summation order.

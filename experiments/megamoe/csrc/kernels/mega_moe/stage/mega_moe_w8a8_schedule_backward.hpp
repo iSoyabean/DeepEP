@@ -1413,9 +1413,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Every DZ/X/dY consumer has published its per-expert readiness on this
         // lane. Owner dW2 depends only on the participating FIX tiles and epoch;
         // its sister lane can still be returning dX across the fabric.
+        using DrainPart = MegaMoeBalance::GradientTiles::DrainPart;
+        const bool assistOwner = earlyOwner && a.fp32WeightGrad &&
+                                 VCores() <= MegaMoeBalance::kMaxVectorCores &&
+                                 gradientTiles_.tileCount[1] >= 8 * GetBlockNum();
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
         if (ownerLane) {
-            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true);
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+                                      assistOwner ? DrainPart::Leading : DrainPart::All);
             // Return to dP and the rank handshake as soon as every queue stalls.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
@@ -1462,6 +1467,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 CombinePipelined(true, VCore() / 2, GetBlockNum());
             else
                 Combine(true);
+        }
+        // The final fence protects both scratch and published partials.
+        // No helper may delay delivery of the dX/dP payloads to its peers.
+        if (assistOwner && !ownerLane) {
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+                                      DrainPart::Trailing);
+            gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         }
         RankFence(2);
         WaitWorkers(DW_DONE, 0, GetBlockNum());
