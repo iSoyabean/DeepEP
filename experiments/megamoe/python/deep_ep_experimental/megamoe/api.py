@@ -426,13 +426,18 @@ class SymmBuffer:
             from ._dispatch_qp_routes import DispatchQpRouteLog
 
             route_log = DispatchQpRouteLog()
+        udma_qps = ext.training_udma_qps() if udma_stages else 0
+        if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
+            # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
+            # Preserve every original token QP and use spare IDs for forward weights.
+            udma_qps = max(udma_qps, min(2 * udma_qps, 56))
         self._runtime = _MegaRuntime(
             group,
             capacity,
             timeout,
             bf16=bf16,
             w8a8_training=w8a8_training,
-            udma_qps=ext.training_udma_qps() if udma_stages else 0,
+            udma_qps=udma_qps,
             debug_collectives=debug_collectives,
         )
         if route_log is not None:
