@@ -359,7 +359,8 @@ def test_flexbal_autograd_shared_save_and_native_replay(
         w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
     mapping = torch.zeros((8, 2), dtype=torch.int32)
-    placement = SimpleNamespace(uses_physical=True, mapping=mapping) if physical else None
+    from deep_ep_experimental.megamoe._rank_plan import Invocation
+    placement = Invocation(SimpleNamespace(mapping=mapping)) if physical else None
     replica = torch.zeros(1, dtype=torch.int64)
     fast_path = physical and use_prepared and not legacy and save_shared and not framework_backward and route_mode == "mxfp8"
     ready = torch.empty_like(replica)
@@ -882,7 +883,7 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
 
 @pytest.mark.parametrize(("world", "home"), [(2, 1), (3, 3), (8, 8), (64, 8), (128, 4)])
 def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
-    from deep_ep_experimental.megamoe._rank_plan import DeviceRankPlan
+    from deep_ep_experimental.megamoe._rank_plan import DeviceRankPlan, PlanSpec, STABLE_ORDINAL
 
     experts = world * home
     stride = (experts + 7) // 8 * 8
@@ -898,11 +899,12 @@ def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
     work[alloc:alloc + world * stride].copy_(sources.flatten())
     plan = DeviceRankPlan(mapping[0, :1], mapping, work, home, capacity=2, proportional=True)
 
-    assert plan.is_identity
-    assert plan.uses_physical
-    assert plan.planner_status.shape == (world,)
-    assert torch.equal(plan.source_counts(), sources[:, :experts])
-    assert (plan.snapshot.source_counts == sources[:, :experts].numpy()).all()
+    spec = PlanSpec(tuple(range(world)), 0, home, home, 1, 1, 2, STABLE_ORDINAL)
+    body = plan.body(spec)
+    assert body.is_identity
+    assert body.status.shape == (world,)
+    assert torch.equal(body.logical_counts, sources[:, :experts])
+    assert (body.snapshot.source_counts == sources[:, :experts].numpy()).all()
     plan.planner_status[-1] = -2
     invalid = DeviceRankPlan(mapping[0, :1], mapping, work, home, capacity=2, proportional=True)
     with pytest.raises(ValueError, match="exceeds max_recv_tokens"):
@@ -1124,14 +1126,10 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
     caller = SimpleNamespace(record_event=object)
     stream = SimpleNamespace(wait_event=lambda _: launches.append("weight-wait"), record_event=object)
 
-    class Placement:
-        uses_physical = True
-
-        def source_counts(self):
-            launches.append("counts")
-            return torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
-
-    monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: Placement())
+    spec = _rank_plan.PlanSpec((0, 1), 2, 1, 1, 1, 2, 2, _rank_plan.STABLE_ORDINAL)
+    logical_counts = torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
+    body = _rank_plan.PlanBody(spec, ids, ids, ids, logical_counts, lambda: None)
+    monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: SimpleNamespace(body=lambda _: body))
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     from contextlib import nullcontext
@@ -1141,7 +1139,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
     buffer = SimpleNamespace(
         hidden=64, intermediate_hidden=64, num_experts=2, num_shared_experts=0,
         num_topk=1, num_max_tokens_per_rank=2, _device=x.device, _lock=threading.Lock(),
-        _sequence=0, _prepare=lambda *args, **kwargs: None, max_recv_tokens=2,
+        _sequence=0, _prepare=lambda *args, **kwargs: None, _plan_spec=lambda _: spec, max_recv_tokens=2,
         _runtime=SimpleNamespace(rank=0, world_size=2, ensure_alive=lambda: None, use_caller_stream=lambda: caller),
         _balance=SimpleNamespace(rank_outputs=lambda *args: (ids, ids, ids),
                                  rank_plan=lambda *args, **kwargs: launches.append("plan")),
@@ -1150,7 +1148,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
     )
     _, count = op.run(torch.empty_like(x), x, ids, p, w1, w2, buffer, stats, 0, return_counts=return_counts)
     assert launches[:2] == ["plan", "weight-wait"]
-    assert ("counts" in launches) == (return_counts or with_stats)
+    assert buffer.last_plan.body is body
     assert (count.tolist() if return_counts else count) == ([3] if return_counts else None)
     if with_stats:
         assert stats.tolist() == [3]
@@ -1231,11 +1229,9 @@ def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: None), raising=False)
     allocations = SimpleNamespace(remember=lambda tensors: None)
-    placement = SimpleNamespace(uses_physical=True, mapping=mapping)
-
-    first = implementation._execution_weights(owner, planes[:2], planes[2:], placement, allocations, direct_home=True)
+    first = implementation._execution_weights(owner, planes[:2], planes[2:], mapping, allocations, direct_home=True)
     ordinary = tuple(plane.clone() for plane in planes)
-    second = implementation._execution_weights(owner, ordinary[:2], ordinary[2:], placement, allocations, direct_home=True)
+    second = implementation._execution_weights(owner, ordinary[:2], ordinary[2:], mapping, allocations, direct_home=True)
     assert descriptors == [registered, ()]
     assert len(published) == 1 and published[0][-1] == 0
     assert first[2][1] is second[2][1]

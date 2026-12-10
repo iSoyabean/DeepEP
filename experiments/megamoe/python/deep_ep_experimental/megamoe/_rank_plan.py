@@ -1,6 +1,94 @@
 """Ascend/MoonEP rank planner adapter. Diagnostic materialization is explicit."""
+from dataclasses import dataclass
 from functools import cached_property
+from typing import Callable
+
+from torch import Tensor
+
 from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
+
+
+STABLE_ORDINAL = "stable_ordinal_v1"
+EXPLICIT_IDS = "explicit_ids_v1"
+
+
+@dataclass(frozen=True)
+class PlanSpec:
+    group_ranks: tuple[int, ...]
+    ranks_per_node: int
+    home: int
+    replica_slots: int
+    topk: int
+    source_tokens: int
+    max_recv_tokens: int
+    row_order_version: str
+    abi: int = 1
+
+    @property
+    def world(self):
+        return len(self.group_ranks)
+
+
+def group_ranks(group):
+    import torch.distributed as dist
+    from deep_ep._store import StoreGroup
+
+    return tuple(range(group.size())) if isinstance(group, StoreGroup) else tuple(dist.get_process_group_ranks(group))
+
+
+@dataclass(frozen=True, eq=False)
+class PlanBody:
+    spec: PlanSpec
+    physical_ids: Tensor
+    mapping: Tensor
+    status: Tensor
+    logical_counts: Tensor
+    snapshot_provider: Callable
+    fixed_owner: bool = False
+
+    @cached_property
+    def snapshot(self):
+        return self.snapshot_provider()
+
+    @cached_property
+    def is_identity(self):
+        status = self.status.tolist()
+        _check_status(status)
+        return not self.fixed_owner and not any(status)
+
+
+@dataclass(eq=False)
+class Invocation:
+    body: PlanBody
+    forward_weights: tuple | None = None
+    shared_weight_planes: tuple | None = None
+    shared_blocks: tuple | None = None
+    physical_counts: Tensor | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class PlanDiagnostics:
+    body: PlanBody
+    physical_counts: Tensor
+
+    @property
+    def snapshot(self):
+        return self.body.snapshot
+
+    @property
+    def physical_ids(self):
+        return self.body.physical_ids
+
+    @property
+    def is_identity(self):
+        return self.body.is_identity
+
+
+def _check_status(status):
+    if -2 in status:
+        raise ValueError("FlexBal placement exceeds max_recv_tokens")
+    if min(status) < 0:
+        raise ValueError("FlexBal placement requires more replica slots than available")
 
 
 class DeviceRankPlan:
@@ -14,7 +102,10 @@ class DeviceRankPlan:
         self._home = home
         self._capacity = capacity
         self._fixed_owner = fixed_owner
-        self.uses_physical = True
+
+    def body(self, spec):
+        return PlanBody(spec, self.physical_ids, self.mapping, self.planner_status,
+                        self.source_counts(), lambda: self.snapshot, fixed_owner=self._fixed_owner)
 
     @property
     def planner_status(self):
@@ -26,10 +117,7 @@ class DeviceRankPlan:
     @cached_property
     def _status(self):
         status = self.planner_status.tolist()
-        if -2 in status:
-            raise ValueError("FlexBal placement exceeds max_recv_tokens")
-        if min(status) < 0:
-            raise ValueError("FlexBal placement requires more replica slots than available")
+        _check_status(status)
         return status
 
     @cached_property

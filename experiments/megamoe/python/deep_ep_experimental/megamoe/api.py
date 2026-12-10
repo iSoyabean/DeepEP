@@ -395,6 +395,7 @@ class SymmBuffer:
             self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
             self.dispatch_rebuilder_factory = None
             self._balance = self.last_plan = None
+            self._rank_group_ranks = None
             self._mx_replica_scratch = None
             self._mx_replica_ready = None
             self._w8a8_standalone = True
@@ -609,6 +610,16 @@ class SymmBuffer:
         )
         self._plan_bs = bs
         self._plan_key = key
+
+    def _plan_spec(self, source_tokens, row_order_version=None):
+        from ._rank_plan import PlanSpec, STABLE_ORDINAL, group_ranks
+
+        if self._rank_group_ranks is None:
+            self._rank_group_ranks = group_ranks(self.group)
+        home = self.num_experts // len(self._rank_group_ranks)
+        return PlanSpec(self._rank_group_ranks, self.ranks_per_node, home, home,
+                        self.num_topk, source_tokens, self.max_recv_tokens,
+                        row_order_version or STABLE_ORDINAL)
 
     def _prepare_w8a8_backward(self, value):
         if self._w8a8_backward_plan is None:

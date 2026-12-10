@@ -5,11 +5,14 @@
 """FlexBal training path for the shared W8A8 kernels."""
 
 import math
+from dataclasses import dataclass
+from typing import Callable
 from weakref import ref
 
 import torch
 from torch.autograd.function import once_differentiable
 
+from ._rank_plan import Invocation, PlanDiagnostics
 from .api import _extension, _routed_weight_layout
 from ._w8a8 import (
     PreparedW8A8Weight,
@@ -163,16 +166,16 @@ def _physical_weight_planes(owner, mapping, q1, q2, *, owner_push=False, direct_
     return planes[:2], planes[2:], (descriptor, ready) if tags is None else (descriptor, ready, tags)
 
 
-def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=False, direct_home=False,
+def _execution_weights(owner, q1, q2, mapping, allocations, *, owner_push=False, direct_home=False,
                        cacheable=False, backward=False):
-    if placement is None or not placement.uses_physical:
+    if mapping is None:
         allocations.remember((*q1, *q2))
         return q1, q2, ()
     symmetric_weights = owner._symmetric_weight_addresses((*q1, *q2)) if not owner_push else ()
     if not owner_push and not symmetric_weights:
-        _publish_mx(owner, q1, q2, placement.mapping, cacheable=cacheable)
+        _publish_mx(owner, q1, q2, mapping, cacheable=cacheable)
     first, second, replica = _physical_weight_planes(
-        owner, placement.mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
+        owner, mapping, q1, q2, owner_push=owner_push, direct_home=direct_home,
         cacheable=cacheable and not symmetric_weights, backward=backward, symmetric_weights=symmetric_weights,
     )
     caller = torch.npu.current_stream()
@@ -183,13 +186,13 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
         allocations.remember((first[0], replica[1]))
     else:
         allocations.remember((*first, *second, *replica[1:]))
-    placement.mapping.record_stream(caller)
+    mapping.record_stream(caller)
     return first, second, replica
 
 
-def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None, prepared=None):
+def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, invocation=None, prepared=None):
     allocations = _extension()._StreamAllocations()
-    pending = getattr(placement, "forward_weights", None)
+    pending = invocation.forward_weights if invocation is not None else None
     if prepared is not None:
         caller = torch.npu.current_stream(x.device)
         for operand in prepared:
@@ -200,7 +203,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         q1, q2 = (operand.forward_pair for operand in prepared)
     elif pending is not None:
         q1, q2, ready = pending
-        placement.forward_weights = None
+        invocation.forward_weights = None
         caller = torch.npu.current_stream(x.device)
         caller.wait_event(ready)
         for value in (*q1, *q2):
@@ -210,12 +213,13 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         if legacy:
             w1, w2 = w1.transpose(-1, -2), w2.transpose(-1, -2)
         q1, q2 = _block_quant(w1)[:2], _block_quant(w2)[:2]
-    direct_home = (placement is not None and placement.uses_physical
+    mapping = invocation.body.mapping if invocation is not None else None
+    direct_home = (mapping is not None
                    and owner.fuse_shared_and_redispatch and owner.gmm1_save_type == "mxfp8"
                    and not owner.flexbal_owner_push and not owner.dispatch_bf16)
     home = (*q1, *q2) if direct_home else ()
     q1, q2, replica = _execution_weights(
-        owner, q1, q2, placement, allocations, owner_push=owner.flexbal_owner_push,
+        owner, q1, q2, mapping, allocations, owner_push=owner.flexbal_owner_push,
         direct_home=direct_home, cacheable=prepared is not None,
     )
     state = owner._plan.training_forward(
@@ -242,19 +246,26 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
     return state, q1, allocations
 
 
+@dataclass(frozen=True)
+class SavedExecution:
+    sequence: int
+    rebuild_dispatch: Callable | None
+    source_replay: bool
+
+
 class W8A8Function(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None,
+    def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, invocation=None, sequence=0, prepared=None,
                 weight_grad_dtype=torch.bfloat16, weight_grad_out=(), prepared_shared=None):
-        ctx.placement, ctx.sequence = placement, sequence
+        mapping = invocation.body.mapping if invocation is not None else None
         ctx.weight_grad_dtype = weight_grad_dtype
         ctx.weight_grad_out = weight_grad_out
         ctx.legacy_weights, _ = _routed_weight_layout(w1, w2)
-        ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
+        rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         factory = getattr(owner, "dispatch_rebuilder_factory", None)
         if not owner.save_dispatched_x and factory is not None:
-            ctx.rebuild_dispatch = factory(ids, w1.shape[0] * (2 if placement and placement.uses_physical else 1))
-        replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
+            rebuild_dispatch = factory(ids, w1.shape[0] * (2 if invocation is not None else 1))
+        replay_x = not owner.save_dispatched_x and rebuild_dispatch is None
         capture = getattr(owner, "_timer_capture", None)
         ctx.capture = capture
         if capture is not None:
@@ -265,43 +276,41 @@ class W8A8Function(torch.autograd.Function):
         if sw1 is not None and external_forward is not None:
             finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
         shared = () if finish_forward is not None else _shared_forward_inputs(
-            x, sw1, sw2, owner, placement, prepared_shared,
+            x, sw1, sw2, owner, invocation, prepared_shared,
         )
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
             owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
-            placement, prepared
+            invocation, prepared
         )
         shared_dgrad = ()
         ctx.shared_dgrad_ready = None
-        blocks = getattr(placement, "shared_blocks", None)
+        blocks = invocation.shared_blocks if invocation is not None else None
         if blocks is not None:
-            placement.shared_blocks = None
+            invocation.shared_blocks = None
             with torch.npu.stream(owner._weight_stream):
                 shared_dgrad = _shared_dgrad_from_blocks(*blocks)
                 ctx.shared_dgrad_ready = owner._weight_stream.record_event()
-        if placement is not None:
-            placement.physical_counts = state.counts
         if finish_forward is not None:
             sy, shared_z = finish_forward()
             out.copy_((out.float() + sy.float()).to(out.dtype))
         if capture is not None:
             capture.forward = state.timer
-        if placement is not None and placement.uses_physical:
+        if mapping is not None:
             offsets = state.offsets
         else:
             offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
         ctx.dispatch_bf16 = owner.dispatch_bf16
-        ctx.source_replay = replay_x
+        ctx.execution = SavedExecution(sequence, rebuild_dispatch, replay_x)
         routes = state.routes
         buffers = [routes, offsets]
         dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
         scales = state.scales if owner.save_dispatched_x else None
         token = ts = None
         if not replay_x:
-            layout = state.counts if ctx.rebuild_dispatch is not None else offsets[-1:]
+            layout = state.counts if rebuild_dispatch is not None else offsets[-1:]
             ctx.backward_layout = layout.to("cpu", non_blocking=True)
             ctx.counts_ready = torch.npu.current_stream().record_event()
         if owner.save_dispatched_x:
@@ -325,6 +334,7 @@ class W8A8Function(torch.autograd.Function):
             ts,
             routes,
             offsets,
+            mapping,
             x if sw1 is not None and not replay_x else None,
             sw1,
             sw2,
@@ -342,7 +352,7 @@ class W8A8Function(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, _counts=None):
-        w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
+        w1, w2, dispatch, scales, token, ts, routes, offsets, mapping, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
         shared_dgrad = ()
         prepared_shared = ()
         if ctx.has_prepared_shared:
@@ -354,8 +364,9 @@ class W8A8Function(torch.autograd.Function):
         owner = ctx.owner
         capture = ctx.capture
         runtime = owner._runtime
-        placement = ctx.placement
-        physical = placement is not None and placement.uses_physical
+        physical = mapping is not None
+        rebuild_dispatch = ctx.execution.rebuild_dispatch
+        source_replay = ctx.execution.source_replay
         destinations = ctx.weight_grad_out
         shared_destinations = destinations[2:]
         transpose_output = ctx.legacy_weights and physical
@@ -368,7 +379,7 @@ class W8A8Function(torch.autograd.Function):
             )
             flexbal_fast_path = bool(
                 physical and ctx.shared_mx and owner.fuse_shared_and_redispatch
-                and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
+                and source_replay and not ctx.dispatch_bf16 and replica_pipeline
                 and not ctx.recompute and ctx.shared_backward is None and shared_z is not None
                 and w1 is None
             )
@@ -376,20 +387,20 @@ class W8A8Function(torch.autograd.Function):
             finish_shared = None
             if sw1 is not None and ctx.shared_backward is not None:
                 finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
-            if ctx.source_replay:
+            if source_replay:
                 rows = owner.max_recv_tokens
             else:
                 ctx.counts_ready.synchronize()
-                if ctx.rebuild_dispatch is not None:
+                if rebuild_dispatch is not None:
                     counts = ctx.backward_layout.tolist()
                     rows = sum(counts)
                 else:
                     rows = int(ctx.backward_layout.item())
             maps = routes[:rows]
             token_pair = () if token is None else (token, ts)
-            if ctx.rebuild_dispatch is not None:
+            if rebuild_dispatch is not None:
                 padded_rows = sum((n + 63) // 64 * 64 for n in counts)
-                rebuilt = ctx.rebuild_dispatch()
+                rebuilt = rebuild_dispatch()
                 if ctx.dispatch_bf16 and isinstance(rebuilt, (tuple, list)) and len(rebuilt) == 3:
                     raise ValueError("dispatch_bf16 requires raw BF16 X or a directly quantized token-axis X")
                 dispatch, scales, token_pair, p = _validate_rebuilt_dispatch(
@@ -402,7 +413,7 @@ class W8A8Function(torch.autograd.Function):
                     p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
                 if dispatch is None:
                     dispatch = token
-                elif not ctx.source_replay:
+                elif not source_replay:
                     dispatch = dispatch[:rows]
                     if scales is not None:
                         scales = scales[:rows]
@@ -418,7 +429,7 @@ class W8A8Function(torch.autograd.Function):
                 weights = (*_block_quant(dgrad_w1)[:2], *_block_quant(dgrad_w2)[:2])
             home_weights = weights if physical else ()
             q1, q2, replica = _execution_weights(
-                owner, weights[:2], weights[2:], placement, ctx.allocations,
+                owner, weights[:2], weights[2:], mapping, ctx.allocations,
                 direct_home=bool(home_weights), cacheable=w1 is None,
                 backward=True,
             )
@@ -459,8 +470,8 @@ class W8A8Function(torch.autograd.Function):
                             owner, sw1, sw2, backward=True,
                             cacheable=w1 is None and owner.flexbal and owner.fuse_shared_and_redispatch,
                         )
-                    native_tokens = (placement and placement.uses_physical and owner.fuse_shared_and_redispatch
-                                     and ctx.source_replay and not ctx.dispatch_bf16 and replica_pipeline
+                    native_tokens = (physical and owner.fuse_shared_and_redispatch
+                                     and source_replay and not ctx.dispatch_bf16 and replica_pipeline
                                      and not ctx.recompute and not recompute_shared and source.shape[0] % 64 == 0)
                     routed_dy = (native_tokens and owner._p1_udma_replica_pipeline and flexbal_fast_path and source.shape[0] % 256 == 0
                                  and source.shape[0] % (2 * owner._balance.aic_workers) == 0
@@ -476,7 +487,7 @@ class W8A8Function(torch.autograd.Function):
             balance_args = {}
             if physical:
                 balance_args = {
-                    "balance_map": placement.mapping,
+                    "balance_map": mapping,
                     "balance_offset": owner._balance_offset,
                     "balance_epoch": owner._gradient_epoch + 1,
                     "replica": replica[0],
@@ -498,7 +509,7 @@ class W8A8Function(torch.autograd.Function):
                 ctx.allocations,
                 shared,
                 recompute_shared,
-                ctx.source_replay,
+                source_replay,
                 token_pair,
                 ctx.dispatch_bf16,
                 owner._udma_stages,
@@ -530,19 +541,19 @@ class W8A8Function(torch.autograd.Function):
         return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None
 
 
-def _shared_forward_inputs(x, w1, w2, owner, placement=None, prepared_shared=None):
+def _shared_forward_inputs(x, w1, w2, owner, invocation=None, prepared_shared=None):
     if w1 is None:
         return ()
     if prepared_shared is not None:
         return _prepared_shared_forward_inputs(x, w1, w2, owner, prepared_shared)
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
     if owner.shared_precision == "mxfp8":
-        prepared = getattr(placement, "shared_weight_planes", None)
+        prepared = invocation.shared_weight_planes if invocation is not None else None
         if prepared is None:
             state += _shared_weight_planes(owner, w1, w2, cacheable=False)
         else:
             planes, ready = prepared
-            placement.shared_weight_planes = None
+            invocation.shared_weight_planes = None
             caller = torch.npu.current_stream()
             caller.wait_event(ready)
             for tensor in planes:
@@ -612,7 +623,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 weight_grad_out, weight_grad_dtype, (w1, w2, *shared), saved_inputs,
                 bool(shared) and getattr(buffer, "shared_backward", None) is None,
             )
-        placement = None
+        invocation = None
         experts = e
         if buffer.fuse_shared_and_redispatch and (buffer.shared_forward or buffer.shared_backward
                 or buffer.dispatch_rebuilder or buffer.dispatch_rebuilder_factory or buffer.save_dispatched_x):
@@ -668,16 +679,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                             shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
             forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
-            placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
-                                       buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
-            placement.forward_weights = forward_weights
-            placement.shared_blocks = shared_blocks
-            if shared_planes is not None:
-                placement.shared_weight_planes = (shared_planes, weights_ready)
+            online = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
+                                    buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
+            body = online.body(buffer._plan_spec(ids.shape[0]))
+            invocation = Invocation(body, forward_weights=forward_weights, shared_blocks=shared_blocks,
+                                    shared_weight_planes=(shared_planes, weights_ready) if shared_planes is not None else None)
             if timer_capture is not None:
                 timer_capture.rank_workspace = workspace
-            if placement.uses_physical:
-                ids, experts = physical, 2 * e
+            ids, experts = body.physical_ids, e + body.spec.replica_slots
         buffer._prepare(bs, experts=experts)
         # Native forward records the tensors it reads; these originals are converted in Python.
         if prepared is None:
@@ -685,26 +694,27 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             w2.record_stream(caller)
         if gradients:
             y, counts = W8A8Function.apply(
-                buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, placement, sequence, prepared,
+                buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, invocation, sequence, prepared,
                 weight_grad_dtype, destinations, prepared_shared,
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
             shared_inputs = () if finish is not None else _shared_forward_inputs(
-                x, sw1, sw2, buffer, placement, prepared_shared,
+                x, sw1, sw2, buffer, invocation, prepared_shared,
             )
-            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, placement, prepared)[0].counts
+            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, invocation, prepared)[0].counts
             if finish is not None:
                 sy, _ = finish()
                 y.copy_((y.float() + sy.float()).to(y.dtype))
-        if placement and placement.uses_physical and (return_counts or stats is not None):
-            # Public counts describe logical home experts, including rows a replica executed.
-            totals = placement.source_counts()
-            counts = totals[:, runtime.rank * e:(runtime.rank + 1) * e].sum(0, dtype=torch.int32)
-        if placement is not None:
+        if invocation is not None:
+            invocation.physical_counts = counts
             buffer._sequence += 1
-            buffer.last_plan = placement
+            buffer.last_plan = PlanDiagnostics(body, invocation.physical_counts)
+            if return_counts or stats is not None:
+                # Public counts are logical, including rows executed by guest slots.
+                totals = body.logical_counts
+                counts = totals[:, runtime.rank * e:(runtime.rank + 1) * e].sum(0, dtype=torch.int32)
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)
