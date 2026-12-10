@@ -549,11 +549,16 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     // The token-axis dY and Hp planes are immutable after every producer publishes.
     // This Cube owns the same output tiles when it resumes dW2 in the normal phase.
     const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
+    const uint32_t workers = GetBlockNum();
     while (dw2DonorVisit_ < visit) {
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
         if (dw2Job_ < jobs) {
-            while (dw2Producers_ < GetBlockNum()) {
-                auto ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, donor, dw2Producers_));
+            const uint32_t dependencies = workers + (WaitDzAtCube(donor) ? VCores() : 0U);
+            while (dw2Producers_ < dependencies) {
+                const bool needDz = dw2Producers_ >= workers;
+                const uint32_t producer = needDz ? dw2Producers_ - workers : dw2Producers_;
+                auto ready = reinterpret_cast<__gm__ int32_t*>(
+                    FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, donor, producer));
                 if (ReadGmByPassDCache(ready) < 1) return false;
                 ++dw2Producers_;
             }
@@ -882,8 +887,9 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
         TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
     else
         RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
-    // dW2 also consumes Hp, and dX will overwrite the dHp input after publication.
-    WaitWorkers(DZ_DONE, e, VCores());
+    // X preparation does not consume dZ. In the split path, let the Cube wait
+    // for both producer sets so this lane can finish X and start the next expert.
+    if (!WaitDzAtCube(e)) WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
@@ -1018,25 +1024,28 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
 
 __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
-    for (uint32_t worker = 0; worker < GetBlockNum(); ++worker) {
-        auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, worker));
-        while (ReadGmByPassDCache(ptr) < 1) {
-            if (CanRunReadyDw1Tile()) {
-                RunReadyDw1Tile();
-
-            } else {
-                const uint64_t begin = GetSystemCycle();
-                while (GetSystemCycle() - begin < 64) {
+    const auto waitProducers = [&](uint32_t flag, uint32_t workers) __aicore__ {
+        for (uint32_t worker = 0; worker < workers; ++worker) {
+            auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, worker));
+            while (ReadGmByPassDCache(ptr) < 1) {
+                if (CanRunReadyDw1Tile()) {
+                    RunReadyDw1Tile();
+                } else {
+                    const uint64_t begin = GetSystemCycle();
+                    while (GetSystemCycle() - begin < 64) {
+                    }
                 }
             }
         }
-    }
+    };
+    waitProducers(D_WGRAD_READY, GetBlockNum());
+    if (WaitDzAtCube(e)) waitProducers(DZ_DONE, VCores());
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 {
-    // Every Cube observes all D_WGRAD_READY producers before writing dX.
-    // Those producers retire all dB readers and dq/sd -> dt/sdt transfers.
+    // Every Cube observes both the retired dB readers and dq/sd -> dt/sdt
+    // transfers before writing dX. The split path checks the two flags separately.
     // dW2 reads separate dt/sdt: no extra all-Cube retirement fence is needed
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
