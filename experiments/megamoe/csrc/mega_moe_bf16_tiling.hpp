@@ -55,6 +55,7 @@ struct MegaMoeBf16TilingData {
     uint32_t dispatchRanksPerNode{0};
     uint32_t udmaStages{0};
     uint32_t udmaQps{0};
+    uint32_t doubleBufferDxUnpermute{0};
     uint32_t homeCount{0};
     uint32_t replicaWeightOffset{0};
     uint32_t restoreReplicasInKernel{0};

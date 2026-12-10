@@ -165,6 +165,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const uint64_t ubBudget = std::min<uint64_t>(platform_.ub, 248ULL * 1024ULL);
     TORCH_CHECK(ubFootprint <= ubBudget, "MegaMoe BF16 backward k=", k, " exceeds the UB budget (kernel needs ",
                 ubFootprint, " bytes, have ", ubBudget, ")");
+    tiling.doubleBufferDxUnpermute = ubUnpermuteBytes + AlignUp(k * sizeof(uint16_t), 32ULL) <= ubBudget;
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=

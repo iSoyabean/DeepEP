@@ -694,7 +694,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBuffInit(TPipe
 {
     uint32_t unpermuteBufAlign = Ops::Base::CeilAlign(
         static_cast<uint32_t>(UNPERMUTE_LIST_NUM * k_ * sizeof(bfloat16_t)), static_cast<uint32_t>(ALIGN_32));
-    tPipe->InitBuffer(DataResBuf_, unpermuteBufAlign);
+    const uint32_t extraRowBytes = params_.tilingData->doubleBufferDxUnpermute
+                                       ? Ops::Base::CeilAlign(k_ * uint32_t(sizeof(bfloat16_t)), uint32_t(ALIGN_32))
+                                       : 0U;
+    tPipe->InitBuffer(DataResBuf_, unpermuteBufAlign + extraRowBytes);
     tPipe->InitBuffer(DataResFp32Buf_, unpermuteBufAlign * 2);
 }
 
@@ -1687,25 +1690,35 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
     gradX.SetGlobalBuffer((__gm__ QuantOutType*)params_.y2GmAddr);
     GlobalTensor<QuantOutType> sharedGrad;
     if (sharedDx) sharedGrad.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(sharedDx));
+    const bool doubleWriteback = params_.tilingData->doubleBufferDxUnpermute != 0U;
+    auto dataBf16 = DataResBuf_.Get<QuantOutType>();
+    auto dataIn0Bf16 = dataBf16[k_];
+    auto dataIn1Bf16 = dataBf16[k_ * 2];
+    auto dataResFp32 = DataResFp32Buf_.Get<float>();
+    auto dataIn0Fp32 = dataResFp32[k_];
+    auto dataIn1Fp32 = dataResFp32[k_ * 2];
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+    if (doubleWriteback) SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
     for (int32_t tokenIdx = coreOffset; tokenIdx < coreLen + coreOffset; tokenIdx++) {
-        // Retire the previous MTE3 before V overwrites its result buffer.
-        SyncFunc<AscendC::HardEvent::MTE3_V>();
-        LocalTensor<QuantOutType> dataResBf16 = DataResBuf_.Get<QuantOutType>();
-        LocalTensor<QuantOutType> dataIn0Bf16 = dataResBf16[k_];
-        LocalTensor<QuantOutType> dataIn1Bf16 = dataResBf16[k_ * 2];
-        LocalTensor<float> dataResFp32 = DataResFp32Buf_.Get<float>();
-        LocalTensor<float> dataIn0Fp32 = dataResFp32[k_];
-        LocalTensor<float> dataIn1Fp32 = dataResFp32[k_ * 2];
+        const bool secondOutput = doubleWriteback && ((tokenIdx - coreOffset) & 1);
+        const auto outputEvent = secondOutput ? EVENT_ID3 : EVENT_ID2;
+        auto dataResBf16 = secondOutput ? dataBf16[k_ * 3] : dataBf16;
+        const uint64_t indexBase = uint64_t(tokenIdx) * topK_;
+        const auto prefetch = [&](uint32_t slot) __aicore__ {
+            const int32_t row = expandedRowIdxGather.GetValue(indexBase + slot);
+            MegaMoeBF16Routing::LoadUnpermuteInput((slot & 1U) ? dataIn1Bf16 : dataIn0Bf16,
+                                                  ptrD, row, k_, slot & 1U);
+        };
+        if (topK_ != 0U) prefetch(0U);
+        if (topK_ > 1U) prefetch(1U);
 
         // Accumulate in FP32 and round once; BF16 scatter_add may use a different rounding tree.
-        for (int32_t expId = 0; expId < static_cast<int32_t>(topK_); ++expId) {
-            int32_t rowIdx = expandedRowIdxGather(tokenIdx * static_cast<int32_t>(topK_) + expId);
+        for (uint32_t expId = 0; expId < topK_; ++expId) {
             auto event = (expId % 2 == 0) ? EVENT_ID0 : EVENT_ID1;
             auto dataInBf16 = (expId % 2 == 0) ? dataIn0Bf16 : dataIn1Bf16;
             auto dataInFp32 = (expId % 2 == 0) ? dataIn0Fp32 : dataIn1Fp32;
-            MegaMoeBF16Routing::LoadUnpermuteInput(dataInBf16, ptrD, rowIdx, k_, expId % 2);
             WaitFlag<AscendC::HardEvent::MTE2_V>(event);
             if (expId == 0) {
                 // dX includes +0.0F in the first slot, including for a negative zero input.
@@ -1716,7 +1729,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
                 MegaMoeBF16Routing::AccumulateUnpermuteRoute(dataResFp32, dataInFp32, dataInBf16, k_, false);
             }
             SetFlag<AscendC::HardEvent::V_MTE2>(event);
+            if (expId + 2U < topK_) prefetch(expId + 2U);
         }
+        WaitFlag<AscendC::HardEvent::MTE3_V>(outputEvent);
         Cast(dataResBf16, dataResFp32, AscendC::RoundMode::CAST_RINT, k_);
         if (sharedDx) {
             MegaMoeBF16Routing::LoadUnpermuteInput(dataIn0Bf16, sharedGrad, tokenIdx, k_, 0);
@@ -1727,11 +1742,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
             SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             MegaMoeBF16Routing::AddSharedOutput(dataResBf16, dataResFp32, dataIn0Fp32, k_);
         }
-        SyncFunc<AscendC::HardEvent::V_MTE3>();
+        SetFlag<AscendC::HardEvent::V_MTE3>(outputEvent);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(outputEvent);
         DataCopy(gradX[tokenIdx * static_cast<int64_t>(k_)], dataResBf16, k_);
+        SetFlag<AscendC::HardEvent::MTE3_V>(outputEvent);
     }
-    // Retire the final GM write before the UB pipe is destroyed.
-    SyncFunc<AscendC::HardEvent::MTE3_V>();
+    WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+    if (doubleWriteback) WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
     WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
     PipeBarrier<PIPE_ALL>();
