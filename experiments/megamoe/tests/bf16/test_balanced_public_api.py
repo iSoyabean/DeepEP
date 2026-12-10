@@ -354,6 +354,22 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
 
+@pytest.mark.parametrize(("gradient_return", "restore"), [("staged", True), ("tile", False)])
+def test_zero_copy_requires_tile_return_and_in_kernel_restore(monkeypatch, gradient_return, restore):
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+
+    monkeypatch.setattr(balance, "collective_check", check)
+    group = StoreGroup(None, 0, 8, prefix="test")
+    with pytest.raises(ValueError, match="requires gradient_return='tile' and in_kernel_backward_restore=True"):
+        balance.BalancedBF16Buffer(
+            group, 64, 3, 2, 256, 256, replica_slots=8, max_recv_tokens=12,
+            zero_copy_home_weights=True, external_vmm_buffers=(object(),),
+            gradient_return=gradient_return, in_kernel_backward_restore=restore,
+        )
+
+
 @pytest.mark.parametrize("ep", [16, 32, 64])
 def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):
     def check(group, stage, error, signature=None):

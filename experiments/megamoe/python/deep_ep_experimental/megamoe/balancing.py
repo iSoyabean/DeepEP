@@ -188,6 +188,10 @@ class BalancedBF16Buffer:
                 raise TypeError("in_kernel_backward_restore must be bool")
             if type(zero_copy_home_weights) is not bool:
                 raise TypeError("zero_copy_home_weights must be bool")
+            if zero_copy_home_weights and (gradient_return != "tile" or not in_kernel_backward_restore):
+                raise ValueError(
+                    "zero_copy_home_weights=True requires gradient_return='tile' and in_kernel_backward_restore=True"
+                )
             if zero_copy_home_weights and not external_vmm_buffers:
                 raise ValueError("zero_copy_home_weights=True requires non-empty external_vmm_buffers")
             if external_vmm_buffers and not zero_copy_home_weights:
