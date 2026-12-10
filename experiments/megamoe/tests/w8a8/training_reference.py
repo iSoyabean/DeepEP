@@ -67,7 +67,7 @@ def mx_matmul(left, right, *, output_dtype=torch.bfloat16):
     )
 
 
-def _routed_forward_swiglu(gate_up, limit):
+def _forward_swiglu(gate_up, limit):
     if gate_up.device.type == "cpu":
         return _swiglu_fp32(gate_up, limit)
 
@@ -113,7 +113,8 @@ def run_shared_mx_reference(
     gate_weight, up_weight = w1[0].chunk(2)
     x_feature = feature_quant(x)
     gate_up = torch.cat([mx_matmul(x_feature, quant(weight)) for weight in (gate_weight, up_weight)], dim=-1)
-    hp = _swiglu_fp32(gate_up, limit).bfloat16()
+    # Fused shared forward and dW2 use the same BF16-rounded hidden activation.
+    hp = _forward_swiglu(gate_up, limit).bfloat16()
     forward_hp = hp
     if forward_activation is not None:
         gate, up = gate_up.float().chunk(2, dim=-1)
@@ -179,7 +180,7 @@ def run_reference(
         x_feature, w1_forward = feature_quant(xr), weight_quant(w1e)
         raw = mx_matmul(x_feature, w1_forward)
         if not weight_grads_only:
-            forward_hp = (_routed_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
+            forward_hp = (_forward_swiglu(raw, swiglu_limit) * prob.float()).to(raw.dtype)
             y = mx_matmul(feature_quant(forward_hp), weight_quant(w2e))
 
         clip_source = None

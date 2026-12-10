@@ -232,7 +232,7 @@ def test_routed_forward_swiglu_bf16_rounding(limit):
         pytest.skip("Ascend NPU is required")
     # The split FP32 division hits the BF16 midpoint (2.6328125) after route weighting.
     gate_up = torch.tensor([[3.0625, 2.375], [3.0625, -2.375]], dtype=torch.bfloat16, device="npu")
-    hp = (reference._routed_forward_swiglu(gate_up, limit) * 0.37890625).bfloat16().cpu()
+    hp = (reference._forward_swiglu(gate_up, limit) * 0.37890625).bfloat16().cpu()
     assert torch.equal(hp, torch.tensor([[2.640625], [-2.640625]], dtype=torch.bfloat16))
 
 
@@ -278,6 +278,32 @@ def test_shared_reference_wgrad_output_dtype(monkeypatch, grad_dtype):
     if grad_dtype == torch.float32:
         assert torch.any(dw1 != dw1.bfloat16().float())
         assert torch.any(dw2 != dw2.bfloat16().float())
+
+
+def test_shared_reference_uses_fused_activation_for_down_and_dw2(monkeypatch):
+    def quant(value):
+        return value, None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
+
+    def activation(gate_up, limit):
+        assert gate_up.tolist() == [[6.0, 10.0]] and limit == 10.0
+        return torch.full((1, 1), 1.5)
+
+    monkeypatch.setattr(reference, "feature_quant", quant)
+    monkeypatch.setattr(reference, "mx_matmul", mm)
+    monkeypatch.setattr(reference, "_forward_swiglu", activation)
+    x, w1, w2, dy = (torch.tensor(value, dtype=torch.bfloat16)
+                     for value in ([[2.0]], [[[3.0], [5.0]]], [[[2.0]]], [[4.0]]))
+
+    y, _, _, dw2 = reference.run_shared_mx_reference(x, w1, w2, dy, 10.0, weight_quant=quant)
+    assert y.item() == 3.0 and dw2.item() == 6.0
+
+    y, _, _, dw2 = reference.run_shared_mx_reference(
+        x, w1, w2, dy, 10.0, weight_quant=quant, forward_activation=lambda gate, up: torch.full_like(gate, 5.0)
+    )
+    assert y.item() == 10.0 and dw2.item() == 6.0
 
 
 @pytest.mark.parametrize("save_gate_up", [False, True])
