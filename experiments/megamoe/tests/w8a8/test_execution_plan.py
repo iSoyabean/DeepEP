@@ -84,6 +84,7 @@ def _group_worker(rank, path):
             binding = ReplayBinding.prepare("replay", group, snapshot, local, own_rank, stream)
             buffer = SimpleNamespace(_plan_spec=lambda *_: spec, dispatch_bf16=False, _udma_stages=0,
                                      _runtime=SimpleNamespace(rank=own_rank),
+                                     _balance=SimpleNamespace(publish_and_acquire_weights=lambda: None),
                                      flexbal_proportional=True, flexbal_fixed_owner=False,
                                      flexbal_owner_push=False, fuse_shared_and_redispatch=False)
             binding.check(buffer, local)
@@ -99,6 +100,10 @@ def _group_worker(rank, path):
             assert partial["dw2"].item() == (12.0 if own_rank == 0 else 3.0)
             assert partial["counts"].item() == 2
 
+            control = "independent" if own_rank else "online"
+            different_control = ReplayBinding.prepare("replay", group, snapshot, local, own_rank, stream, control=control)
+            with pytest.raises(ValueError, match="ranks disagree"):
+                different_control.check(buffer, local)
             if own_rank:
                 physical[0] = physical[0, ::-1].copy()
             other = explicit_snapshot(spec, logical, physical, mapping)
@@ -118,7 +123,8 @@ def test_subgroup_preflight_and_reference_use_global_rank_endpoints(tmp_path):
     mp.spawn(_group_worker, args=(str(tmp_path / "rendezvous"),), nprocs=3)
 
 
-def test_repeated_body_saves_routes_and_mapping_for_reverse_backward(monkeypatch):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_repeated_body_saves_routes_and_mapping_across_backward_order(monkeypatch, interleaved):
     spec, logical, physical, mapping = _case()
     body_a = ReplayBinding.prepare("replay", None, explicit_snapshot(spec, logical, physical, mapping),
                                    torch.from_numpy(logical[0]), 0, SimpleNamespace(record_event=object)).body
@@ -157,17 +163,29 @@ def test_repeated_body_saves_routes_and_mapping_for_reverse_backward(monkeypatch
         dispatch_bf16=False, gmm1_save_type="mxfp8", max_recv_tokens=2,
         save_dispatched_x=False, dispatch_rebuilder=None, shared_backward=None,
     )
-    pending = []
+    pending = {}
+    retired = []
+
+    def retire(sequence):
+        y = pending.pop(sequence)
+        torch.autograd.grad(y, (x, p, w1, w2), torch.ones_like(y))
+        retired.append(sequence)
+
     for sequence, body in enumerate((body_a, body_b, body_a)):
         owner.last_plan = body
         invocation = Invocation(body)
         y, _ = flexbal.W8A8Function.apply(owner, 0, x, body.physical_ids, p, w1, w2, torch.empty_like(x),
                                          None, None, invocation, sequence)
-        pending.append(y)
-    for y in reversed(pending):
-        torch.autograd.grad(y, (x, p, w1, w2), torch.ones_like(y))
-    assert calls == [
-        ([0, 3], body_a.mapping.data_ptr(), [0, 2, 2], 1),
-        ([3, 0], body_b.mapping.data_ptr(), [0, 2, 2], 2),
-        ([0, 3], body_a.mapping.data_ptr(), [0, 2, 2], 3),
-    ]
+        pending[sequence] = y
+        if interleaved and sequence == 1:
+            retire(0)
+    for sequence in sorted(pending, reverse=not interleaved):
+        retire(sequence)
+    assert retired == ([0, 1, 2] if interleaved else [2, 1, 0])
+    for epoch, (routes, ptr, offsets, generation) in enumerate(calls, start=1):
+        source = retired[epoch - 1]
+        expected_body = body_b if source == 1 else body_a
+        assert routes == expected_body.physical_ids.flatten().tolist()
+        assert ptr == expected_body.mapping.data_ptr()
+        assert offsets == [0, 2, 2]
+        assert generation == epoch

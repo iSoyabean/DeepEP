@@ -27,6 +27,7 @@ public:
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rank_outputs(torch::Tensor ids, bool capture = false);
     void rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work, int64_t capacity, bool proportional,
                    bool fixed_owner);
+    void publish_and_acquire_weights();
     void publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor mapping,
                     uint64_t publication_epoch = 0);
     MegaMoeBalance::ReplicaDescriptor make_forward_descriptor(torch::Tensor mapping, torch::Tensor ready, bool owner_push,

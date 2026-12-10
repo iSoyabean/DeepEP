@@ -1958,6 +1958,34 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 #endif
 }
 
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_weight_rendezvous(
+    GM_ADDR peer_context, int32_t rank, int32_t world, int32_t home, uint64_t symmetric_offset)
+{
+#if defined(__NPU_DEVICE__)
+    InitSocState();
+    const auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peer_context);
+    GM_ADDR regions[MegaMoeBalance::kMaxWorld];
+    for (int peer = 0; peer < world; ++peer) {
+        regions[peer] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[peer]) + symmetric_offset;
+    }
+    const MegaMoeBalance::RankWindow window(world, home);
+    const uint32_t lane = get_block_idx() * get_subblockdim() + get_subblockid();
+    const uint32_t workers = get_block_num() * get_subblockdim();
+    // Match the two MoonEP rank epochs and their lane ownership. The ordered
+    // caller stream has retired prior local readers and joined weight producers.
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+    MegaMoeBalance::CrossRankBarrier(regions, window.counters, rank, world, lane, workers);
+    MegaMoeBalance::CrossRankBarrier(regions, window.counters, rank, world, lane, workers);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+#endif
+}
+
+extern "C" __attribute__((visibility("default"))) void moonep_weight_rendezvous_do(
+    uint32_t blocks, void* stream, uint8_t* peers, int32_t rank, int32_t world, int32_t home, uint64_t offset)
+{
+    mega_moe_moonep_weight_rendezvous<<<blocks, nullptr, stream>>>(peers, rank, world, home, offset);
+}
+
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity,

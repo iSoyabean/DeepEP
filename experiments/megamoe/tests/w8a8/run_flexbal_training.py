@@ -34,6 +34,8 @@ def arguments():
                         help="Use MoonEP, validate an archive alongside MoonEP, or execute the archive after online control")
     parser.add_argument("--execution-plan", type=Path, action="append",
                         help="Explicit physical plan NPZ, once for all microbatches or once per logical route batch")
+    parser.add_argument("--replay-control", choices=("online", "independent"), default="online",
+                        help="Use the separate weight rendezvous with an explicit replay plan")
     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
     parser.add_argument("--route-key", choices=("balanced", "skew"), default="skew")
     parser.add_argument(
@@ -102,6 +104,8 @@ def arguments():
         parser.error("Provide --execution-plan exactly in shadow or replay mode")
     if args.execution_plan and not (args.flexbal and args.routes and args.max_recv_tokens is not None):
         parser.error("An execution plan requires --flexbal, --routes, and --max-recv-tokens")
+    if args.replay_control == "independent" and args.plan_mode != "replay":
+        parser.error("Independent weight control requires --plan-mode replay")
     if args.fuse_shared_and_redispatch:
         if args.framework_rebuild or args.shared_expert == "separate":
             parser.error("Full fusion requires native shared and native redispatch")
@@ -209,12 +213,13 @@ def main():
                 paths = args.execution_plan if len(args.execution_plan) > 1 else args.execution_plan * len(route_batches)
                 snapshots = tuple(load_execution_plan(path, spec, batch.numpy()) for path, batch in zip(paths, route_batches))
                 stream = torch.npu.current_stream(x.device)
-                bindings = tuple(ReplayBinding.prepare(args.plan_mode, report_group, snapshot, local, rank, stream)
+                bindings = tuple(ReplayBinding.prepare(args.plan_mode, report_group, snapshot, local, rank, stream,
+                                                       control=args.replay_control)
                                  for snapshot, local in zip(snapshots, local_routes))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
             plan_error = str(error)
         collective_check(report_group, "FlexBal plan files", plan_error,
-                         (args.plan_mode, tuple(binding.body.snapshot.digest for binding in bindings)))
+                         (args.plan_mode, args.replay_control, tuple(binding.body.snapshot.digest for binding in bindings)))
         shared_weights = ()
         if args.shared_expert != "off":
             g = torch.Generator().manual_seed(args.seed + 758)
@@ -456,7 +461,8 @@ def main():
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
             "plan_mode": args.plan_mode,
-            "plan_control": "moonep_rank_plan" if args.flexbal else None,
+            "plan_control": ("weight_rendezvous" if args.replay_control == "independent" else
+                             "moonep_rank_plan" if args.flexbal else None),
             "external_execution_plans": [binding.body.snapshot.digest for binding in bindings],
         }
         if regression_routing:
@@ -705,7 +711,7 @@ def main():
         if rank == 0:
             if args.timer and world == 8:
                 from experiments.megamoe.tests.w8a8.merge_rank_traces import export
-                export(args.output / "timer", expect_planner=args.flexbal)
+                export(args.output / "timer", expect_planner=args.flexbal and args.replay_control == "online")
             summary = {}
             for kind in ("event_ms", "wall_ms", "kernel_ms", "weight_quant_ms"):
                 if kind in report:

@@ -60,6 +60,7 @@ PYBIND11_MODULE(_C, module)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
              py::arg("fixed_owner") = false)
+        .def("publish_and_acquire_weights", &BalancePlan::publish_and_acquire_weights)
         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
              py::arg("s2"), py::arg("mapping"), py::arg("publication_epoch") = 0)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,

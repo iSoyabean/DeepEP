@@ -562,6 +562,26 @@ def _shared_forward_inputs(x, w1, w2, owner, invocation=None, prepared_shared=No
     return state
 
 
+def _await_registered_weights(buffer, caller, prepared):
+    if prepared is None or buffer._symmetric_weight_range is None:
+        return
+    planes = tuple(t for weight in prepared for t in weight.forward_pair)
+    if buffer._symmetric_weight_addresses(planes):
+        for weight in prepared:
+            if caller != weight.stream:
+                caller.wait_event(weight.ready)
+
+
+def _publish_and_acquire_weights(buffer, logical_ids, capture, independent):
+    if independent:
+        buffer._balance.publish_and_acquire_weights()
+        return None
+    physical, mapping, workspace = buffer._balance.rank_outputs(logical_ids, capture)
+    buffer._balance.rank_plan(logical_ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                              buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+    return physical, mapping, workspace
+
+
 def _validate_call(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1, sw2, prepared,
                    weight_grad_dtype, weight_grad_out, prepared_shared):
     runtime = buffer._runtime
@@ -654,13 +674,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if buffer.flexbal:
             from ._rank_plan import DeviceRankPlan
             timer_capture = getattr(buffer, "_timer_capture", None)
-            physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
-            # Registered weights must be visible before the Planner rendezvous.
-            if prepared is not None and buffer._symmetric_weight_range is not None:
-                if buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)):
-                    for weight in prepared:
-                        if caller != weight.stream:
-                            caller.wait_event(weight.ready)
+            # Both controls release registered weights after the producer event.
+            _await_registered_weights(buffer, caller, prepared)
             prepare_shared = (bool(shared) and prepared_shared is None
                               and buffer.shared_forward is None and buffer.shared_precision == "mxfp8")
             cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
@@ -676,8 +691,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     _, _, shared_planes, _, weights_ready = cached
             enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
             before_plan = caller.record_event() if enqueue_weights else None
-            buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
-                                      buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+            independent = execution_plan is not None and execution_plan.control == "independent"
+            online_outputs = _publish_and_acquire_weights(buffer, ids, timer_capture is not None, independent)
             if enqueue_weights:
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
@@ -699,17 +714,17 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     weights_ready = stream.record_event()
             forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
             if execution_plan is not None and execution_plan.mode == "replay":
-                # The original Planner still publishes the control rendezvous and retires its workspace.
                 caller.wait_event(execution_plan.ready)
                 body = execution_plan.body
             else:
+                physical, mapping, workspace = online_outputs
                 online = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                         buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
                 body = online.body(buffer._plan_spec(ids.shape[0]))
             invocation = Invocation(body, forward_weights=forward_weights, shared_blocks=shared_blocks,
                                     shared_weight_planes=(shared_planes, weights_ready) if shared_planes is not None else None)
-            if timer_capture is not None:
-                timer_capture.rank_workspace = workspace
+            if timer_capture is not None and online_outputs is not None:
+                timer_capture.rank_workspace = online_outputs[-1]
             ids, experts = body.physical_ids, e + body.spec.replica_slots
         buffer._prepare(bs, experts=experts)
         # Native forward records the tensors it reads; these originals are converted in Python.

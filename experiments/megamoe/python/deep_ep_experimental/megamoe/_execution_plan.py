@@ -153,6 +153,7 @@ def load_execution_plan(path, spec, logical):
 @dataclass(frozen=True, eq=False)
 class ReplayBinding:
     mode: str
+    control: str
     group: object
     rank: int
     logical_ids: torch.Tensor
@@ -161,9 +162,11 @@ class ReplayBinding:
     ready: object
 
     @classmethod
-    def prepare(cls, mode, group, snapshot, logical_ids, rank, stream):
+    def prepare(cls, mode, group, snapshot, logical_ids, rank, stream, *, control="online"):
         if mode not in ("shadow", "replay"):
             raise ValueError("Explicit plans require shadow or replay mode")
+        if control != "online" and (control != "independent" or mode != "replay"):
+            raise ValueError("Independent weight control requires replay mode")
         if group is not None and (group_ranks(group) != snapshot.spec.group_ranks or group.rank() != rank):
             raise ValueError("Execution plan binding requires the ordered group and its local rank")
         local = _routes(logical_ids.detach().cpu().numpy(),
@@ -175,7 +178,7 @@ class ReplayBinding:
         tensors = tuple(torch.from_numpy(array.copy()).to(logical_ids.device) for array in values)
         body = PlanBody(snapshot.spec, *tensors, lambda: snapshot)
         versions = tuple(t._version for t in (logical_ids, *tensors))
-        return cls(mode, group, rank, logical_ids, body, versions, stream.record_event())
+        return cls(mode, control, group, rank, logical_ids, body, versions, stream.record_event())
 
     def check(self, buffer, ids, local_error=None):
         if local_error is not None:
@@ -195,7 +198,9 @@ class ReplayBinding:
                 raise ValueError("Execution plan tensors were changed after validation")
             if self.mode == "replay" and buffer.flexbal_fixed_owner and np.any(self.body.snapshot.copies >= 0):
                 raise ValueError("A fixed-owner buffer cannot replay guest assignments")
-            signature = (self.mode, astuple(spec), self.body.snapshot.digest, buffer.dispatch_bf16, buffer._udma_stages,
+            if self.control == "independent" and not hasattr(buffer._balance, "publish_and_acquire_weights"):
+                raise ValueError("Independent replay requires a wheel with the weight rendezvous kernel")
+            signature = (self.mode, self.control, astuple(spec), self.body.snapshot.digest, buffer.dispatch_bf16, buffer._udma_stages,
                          buffer.flexbal_proportional, buffer.flexbal_fixed_owner, buffer.flexbal_owner_push,
                          buffer.fuse_shared_and_redispatch)
         except (AttributeError, RuntimeError, ValueError) as exc:

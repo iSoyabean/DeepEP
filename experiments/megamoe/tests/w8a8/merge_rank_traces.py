@@ -34,7 +34,9 @@ def linked_call(events, phase):
     start, finish = span(main)
     if finish > end:
         raise ValueError(f"{phase} call ends before its device work")
-    plans = [e for e in kernels if "mega_moe_moonep_rank" in e["name"]]
+    controls = [(kind, event) for kind, symbol in (
+        ("planner", "mega_moe_moonep_rank"), ("weight_rendezvous", "mega_moe_moonep_weight_rendezvous"),
+    ) for event in kernels if symbol in event["name"]]
     parts = {}
     handoff = []
     preparation = []
@@ -42,18 +44,19 @@ def linked_call(events, phase):
         if b < a:
             raise ValueError(f"Invalid {name} timestamps")
         parts[name] = float(b-a)
-    if plans:
-        plan, = plans
-        a, b = span(plan)
-        add("entry_to_planner", begin, a)
-        add("planner", a, b)
-        add("planner_to_megamoe", b, start)
+    if controls:
+        (kind, control), = controls
+        a, b = span(control)
+        add(f"entry_to_{kind}", begin, a)
+        add(kind, a, b)
+        add(f"{kind}_to_megamoe", b, start)
         for e in kernels:
             left, right = span(e)
-            if left >= start or e is plan:
+            if left >= start or e is control:
                 continue
             item = dict(name=e["name"], start_us=float(left-begin), duration_us=float(right-left),
-                        stream=e["tid"], task_type=e["args"]["Task Type"], planner_overlap_us=float(max(0, min(right, b) - max(left, a))))
+                        stream=e["tid"], task_type=e["args"]["Task Type"])
+            item[f"{kind}_overlap_us"] = float(max(0, min(right, b) - max(left, a)))
             preparation.append(item)
             if b <= left:
                 handoff.append(item)

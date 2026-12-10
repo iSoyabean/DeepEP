@@ -23,6 +23,8 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner);
+extern "C" void moonep_weight_rendezvous_do(uint32_t blocks, void* stream, uint8_t* peers, int32_t rank,
+                                            int32_t world, int32_t home, uint64_t offset);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -207,6 +209,16 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
                    config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner);
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
+}
+
+void BalancePlan::publish_and_acquire_weights()
+{
+    CheckAlive();
+    TORCH_CHECK(rank_enabled_, "FlexBal weight rendezvous requires an initialized rank control window");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    moonep_weight_rendezvous_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(context_),
+                                config_.rank, config_.world, config_.home, config_.baseOffset + layout_.totalBytes);
+    Record(context_);
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
