@@ -40,9 +40,8 @@ static void CheckBackwardWaveRows()
         assert(row >= i * 765 && row + firstWave.tileM <= peerEnds[i]);
     }
     std::mt19937 rng(20261120);
-    for (const auto [ep, experts] : {std::pair{8U, 4U}, std::pair{16U, 4U}, std::pair{32U, 4U},
-                                    std::pair{64U, 2U}, std::pair{128U, 4U}, std::pair{2U, 64U}, std::pair{4U, 64U},
-                                    std::pair{8U, 64U}}) {
+    for (const auto [ep, experts] : {std::pair{8U, 4U}, std::pair{16U, 4U}, std::pair{32U, 4U}, std::pair{64U, 2U},
+                                     std::pair{128U, 4U}, std::pair{2U, 64U}, std::pair{4U, 64U}, std::pair{8U, 64U}}) {
         for (uint32_t scenario = 0; scenario < (experts == 64 ? 3U : 10U); ++scenario) {
             std::vector<uint32_t> prefix(ep * experts);
             std::vector<std::vector<Row>> expected(experts);
@@ -132,7 +131,7 @@ static void CheckDhpWaveOwnership()
         for (uint32_t cols : {1U, 9U, 12U, 32U, 37U, 67U}) {
             unsigned previous = 0;
             std::vector<unsigned> work(cores);
-            for (uint32_t m : {0U, 33U, 511U, 16384U, 65U, 1025U}) {
+            for (uint32_t m : {0U, 33U, 511U, 16384U, 49152U, 65536U, 393216U, 65U, 1025U}) {
                 const MegaMoeBF16Impl::BackwardWavePlan plan(m, cols * 256, cores, m / 2, previous);
                 std::vector<unsigned> visits(plan.tiles * cols);
                 for (unsigned lane = 0; lane < cores; ++lane) {
@@ -212,8 +211,8 @@ static void CheckForwardPeerTopology()
 // Physical expert IDs above 31 must survive whole-Wave rotation and the
 // per-slice iterator used by AIV0, including empty slots and capacity tails.
 template <class Counts>
-static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_t capacity,
-                                      const Counts& counts, const std::vector<Range>& physicalWaves)
+static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_t capacity, const Counts& counts,
+                                      const std::vector<Range>& physicalWaves)
 {
     const uint32_t waves = CountWaves(groups, experts, capacity, counts);
     assert(waves == physicalWaves.size());
@@ -230,16 +229,14 @@ static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_
     for (uint32_t i = 0; i < waves; ++i) {
         const auto actual = PlanScheduled(position, groups, experts, capacity, waves, counts);
         const auto& expected = physicalWaves[(pivot + i) % waves];
-        assert(actual.valid && actual.begin.expert == expected.begin.expert &&
-               actual.begin.row == expected.begin.row && actual.begin.packed == expected.begin.packed &&
-               actual.end.expert == expected.end.expert && actual.end.row == expected.end.row &&
-               actual.end.packed == expected.end.packed);
+        assert(actual.valid && actual.begin.expert == expected.begin.expert && actual.begin.row == expected.begin.row &&
+               actual.begin.packed == expected.begin.packed && actual.end.expert == expected.end.expert &&
+               actual.end.row == expected.end.row && actual.end.packed == expected.end.packed);
         auto cursor = actual.begin;
         uint32_t remaining = groups;
         Slice slice{};
         while (Next(cursor, remaining, experts, capacity, counts, slice)) {
-            for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row)
-                assert(++visits[row] == 1U);
+            for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row) assert(++visits[row] == 1U);
         }
         position = actual.end;
     }
@@ -251,8 +248,7 @@ static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_
     Slice slice{};
     std::fill(visits.begin(), visits.end(), 0U);
     while (NextScheduledSlice(position, remaining, groups, experts, capacity, waves, counts, slice)) {
-        for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row)
-            assert(++visits[row] == 1U);
+        for (uint64_t row = slice.packed; row < slice.packed + slice.rows; ++row) assert(++visits[row] == 1U);
     }
     assert(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1U; }));
 }
@@ -352,7 +348,7 @@ int main()
     using Quant = MegaMoeBF16Impl::SavedGateUpQuantUbLayoutFor<256, 64, 128>;
     static_assert(Quant::gateData == 2U * 256U * 128U * 2U);
     static_assert(Quant::totalBytesWithClipMasks + 256U * sizeof(float) <= 248U * 1024U);
-    for (uint64_t capacity : {0ULL, 1ULL, 255ULL, 256ULL, 257ULL, 24576ULL}) {
+    for (uint64_t capacity : {0ULL, 1ULL, 255ULL, 256ULL, 257ULL, 24576ULL, 49152ULL, 65536ULL, 3932160ULL}) {
         const MegaMoeBF16Impl::ForwardTransientWorkspaceLayout transient(6144, 4, capacity);
         const ForwardWorkspaceLayout bf16(transient.totalBytes, capacity, 4, 7168, 2, 4096, 3, capacity);
         const ForwardWorkspaceLayout other(transient.totalBytes, capacity, 4, 7168, 4, 4096, 3, capacity);
@@ -377,8 +373,8 @@ int main()
     static_assert(staged.rows == ringRows && staged.hpRows == ringRows + 1);
     static_assert(interleaved.Row(slots, ringRows, ringRows) == 0 && staged.Row(slots, ringRows, ringRows) == 0);
     static_assert(interleaved.HpRow(0, ringRows) == 0 && staged.HpRow(0, ringRows) == ringRows);
-    for (uint32_t sourceRows : {1U, 128U, 768U, 769U, 4096U}) {
-        for (uint32_t capacity : {0U, 1U, 767U, 768U, 4096U, 24576U}) {
+    for (uint32_t sourceRows : {1U, 128U, 768U, 769U, 4096U, 49152U, 65536U}) {
+        for (uint32_t capacity : {0U, 1U, 767U, 768U, 4096U, 24576U, 49152U, 65536U}) {
             constexpr uint32_t groups = 3;
             const uint64_t cut = OutputRowsInY(capacity, sourceRows, groups);
             assert(cut <= capacity);
@@ -393,7 +389,7 @@ int main()
         }
     }
     for (uint32_t mode : {1U, 2U, 3U}) {
-        for (uint64_t capacity : {1ULL, 127ULL, 128ULL, 129ULL, 24576ULL}) {
+        for (uint64_t capacity : {1ULL, 127ULL, 128ULL, 129ULL, 24576ULL, 49152ULL, 65536ULL, 3932160ULL}) {
             const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(4, capacity, 7168, 6144, 4, mode, 64);
             assert(layout.doOffset == 0 && layout.controlOffset < layout.totalBytes);
             assert(layout.dzOffset % 512 == 0 && layout.hpOffset % 512 == 0 && layout.dpOffset % 512 == 0);
@@ -442,18 +438,19 @@ int main()
     static_assert(MegaMoeImpl::GetGmm2SliceTiles<128, 64>(129, 65) == 4);
     std::mt19937 rng(20261116);
     uint64_t cases = 0, checkedRows = 0, sourceBands = 0;
-    for (uint32_t test = 0; test < 192; ++test) {
-        const bool physical64 = test >= 180;
+    for (uint32_t test = 0; test < 194; ++test) {
+        const bool physical64 = test >= 180 && test < 192;
         const uint32_t scenario = physical64 ? (test - 180) % 4U : 0U;
         constexpr uint32_t balancedEp[] = {2, 4, 8};
         constexpr uint32_t epSizes[] = {8, 16, 32, 64, 128, 256};
-        const uint32_t peers = physical64            ? balancedEp[(test - 180) / 4U]
+        const uint32_t peers = test >= 192             ? 8U
+                               : physical64            ? balancedEp[(test - 180) / 4U]
                                : test >= 2 && test < 8 ? epSizes[test - 2]
-                               : test == 0           ? 8
-                               : test == 1           ? 128
-                               : test % 7 == 0       ? 128
-                               : test % 5 == 0       ? 64
-                                                     : 2 + rng() % 15;
+                               : test == 0             ? 8
+                               : test == 1             ? 128
+                               : test % 7 == 0         ? 128
+                               : test % 5 == 0         ? 64
+                                                       : 2 + rng() % 15;
         const uint32_t experts = physical64 ? 64U : 4U;
         const uint32_t groups = physical64 ? (scenario == 1 ? 3U : 5U) : test < 2 ? 3U : 1 + rng() % 6;
         std::vector<uint32_t> counts(peers * experts), prefix(peers * experts), sourcePrefix(peers * experts);
@@ -465,10 +462,10 @@ int main()
                 if (test > 1 && e == test % experts && p == test % peers) n += 1200;
                 if (physical64) {
                     n = e % 5 == 0 ? 0U : 1U + (e * 19U + p * 13U) % 300U;
-                    if (scenario == 1)
-                        n = (e == 31 || e == 32 || e == 33 || e == 63) ? 769U + p * 129U + e : 0U;
+                    if (scenario == 1) n = (e == 31 || e == 32 || e == 33 || e == 63) ? 769U + p * 129U + e : 0U;
                     if (scenario == 3) n = 0;
                 }
+                if (test >= 192) n = (test == 192 ? 49152U : 65536U) - ((p + e) % 3);
                 counts[p * experts + e] = n;
                 prefix[p * experts + e] = sum += n;
             }
@@ -484,8 +481,7 @@ int main()
             sourceRoutes[p].resize(7U * (p + 1U), UINT64_MAX);
             for (uint32_t e = 0; e < experts; ++e) {
                 sourcePrefix[p * experts + e] = sourceRoutes[p].size();
-                for (uint32_t j = 0; j < counts[p * experts + e]; ++j)
-                    sourceRoutes[p].push_back(routeId(e, p, j));
+                for (uint32_t j = 0; j < counts[p * experts + e]; ++j) sourceRoutes[p].push_back(routeId(e, p, j));
             }
         }
         uint64_t total = 0;

@@ -272,8 +272,8 @@ def parse_args(argv=None):
     world = int(os.environ.get("WORLD_SIZE", str(len(args.devices))))
     if compare and world > 8:
         parser.error("DeepEP MC supports at most 8 ranks")
-    if not 2 <= world <= 1024 or not 1 <= args.seq <= 16384 or not 1 <= args.expert_per_rank <= 32:
-        parser.error("Requires EP in 2..1024, seq in 1..16384 and local experts in 1..32")
+    if not 2 <= world <= 1024 or not 1 <= args.seq <= 65536 or not 1 <= args.expert_per_rank <= 32:
+        parser.error("Requires EP in 2..1024, seq in 1..65536 and local experts in 1..32")
     if args.hidden <= 0 or args.hidden % 256 or args.ffn <= 0 or args.ffn % 256:
         parser.error("Requires hidden % 256 == 0 and ffn % 256 == 0, both positive")
     if world * args.expert_per_rank > 2048 or not 1 <= args.topk <= world * args.expert_per_rank:
