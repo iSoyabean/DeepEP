@@ -49,10 +49,16 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   torch::Tensor trainingSavedState, torch::Tensor dispatchOutput, int64_t maxRecvTokens,
                                   double swigluLimit, const std::string& save_gmm1_output, bool captureTimer,
                                   c10::optional<torch::Tensor> physicalMap, int64_t balanceOffset, int64_t homeExperts,
-                                  const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay, const std::vector<torch::Tensor>& homeWeights)
+                                  const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay,
+                                  const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights,
+                                  bool restoreReplicasInKernel, c10::optional<torch::Tensor> peerHomeWeights)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
+    if (compactReplicaWeights) {
+        TORCH_CHECK(homeWeights.size() == 2, "compact_replica_weights requires two home_weights tensors");
+        CheckTensor(homeWeights[0], 3, "home weight");
+    }
     const torch::Tensor timer =
         captureTimer ? AllocateTimer(gradY, topkWeights, weight1, weight2, maxRecvTokens, 1, save_gmm1_output)
                      : torch::Tensor();
@@ -67,7 +73,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     CheckTensor(dispatchOutput, sourceReplay ? 2 : 1, sourceReplay ? "source X" : "dispatch_output");
     const int64_t m = gradY.size(0);
     const int64_t k = gradY.size(1);
-    const int64_t expertPerRank = weight1.size(0);
+    const int64_t expertPerRank = compactReplicaWeights ? (homeWeights[0].size(0) + weight1.size(0)) : weight1.size(0);
     const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
     const int64_t n = weightLayout.n;
     TORCH_CHECK(topkWeights.size(0) == m, "topk_weights must have shape [m, topk]");
@@ -90,16 +96,33 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     "physical_map must be int32 [EP, physical slots] on the backward device");
         TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
                     "tile gradient return requires canonical weights and replica capacity");
-        const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts);
+        const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts,
+                                               peerHomeWeights.has_value());
         TORCH_CHECK(balanceOffset >= 0 && balanceOffset % 512 == 0 && uint64_t(balanceOffset) >= peer_bytes_ &&
                         uint64_t(balanceOffset) <= SymmetricBufferBytes() &&
                         uint64_t(extra) <= SymmetricBufferBytes() - uint64_t(balanceOffset),
                     "invalid tile gradient return window");
     } else {
         TORCH_CHECK(balanceOffset == 0 && homeExperts == 0, "missing tile gradient physical map");
+        TORCH_CHECK(!restoreReplicasInKernel, "restore_replicas_in_kernel requires physical_map and balance_offset");
+    }
+    if (restoreReplicasInKernel) {
+        TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
+                    "restore_replicas_in_kernel requires canonical weights and replica capacity");
+        tiling.restoreReplicasInKernel = static_cast<uint32_t>(expertPerRank - homeExperts);
+    }
+    if (peerHomeWeights.has_value()) {
+        CheckTensor(*peerHomeWeights, 2, "peer_home_weights");
+        TORCH_CHECK(peerHomeWeights->device() == gradY.device() &&
+                        peerHomeWeights->scalar_type() == torch::kInt64 && peerHomeWeights->size(0) == 2 &&
+                        peerHomeWeights->size(1) == static_cast<int64_t>(MegaMoeBalance::kMaxWorld),
+                    "peer_home_weights must be int64 [2, kMaxWorld] on the backward device");
+        tiling.peerHomeWeights = reinterpret_cast<uint64_t>(peerHomeWeights->data_ptr());
+        c10_npu::NPUCachingAllocator::recordStream(peerHomeWeights->storage().data_ptr(),
+                                                   c10_npu::getCurrentNPUStream());
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
-    BindHomeWeights(tiling, homeWeights, weight1, weight2);
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
     tiling.shared = local.args;
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
@@ -142,6 +165,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const uint64_t ubBudget = std::min<uint64_t>(platform_.ub, 248ULL * 1024ULL);
     TORCH_CHECK(ubFootprint <= ubBudget, "MegaMoe BF16 backward k=", k, " exceeds the UB budget (kernel needs ",
                 ubFootprint, " bytes, have ", ubBudget, ")");
+    tiling.doubleBufferDxUnpermute = ubUnpermuteBytes + AlignUp(k * sizeof(uint16_t), 32ULL) <= ubBudget;
 
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=
@@ -158,8 +182,9 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     // count is zero, so none of these outputs needs a full pre-clear here.
     auto gradX = torch::empty({m, k}, gradY.options());
     auto gradTopkWeights = torch::empty_like(topkWeights);
-    auto gradWeight1 = torch::empty_like(physicalMap ? weight1.narrow(0, 0, homeExperts) : weight1);
-    auto gradWeight2 = torch::empty_like(physicalMap ? weight2.narrow(0, 0, homeExperts) : weight2);
+    const int64_t gradExperts = physicalMap ? homeExperts : expertPerRank;
+    auto gradWeight1 = torch::empty({gradExperts, weight1.size(1), weight1.size(2)}, weight1.options());
+    auto gradWeight2 = torch::empty({gradExperts, weight2.size(1), weight2.size(2)}, weight2.options());
     ClearWindowControl();
 
     const auto stream = c10_npu::getCurrentNPUStream();

@@ -1,4 +1,36 @@
-# MegaMoE 固定 Owner 负载均衡：首版实现
+# MegaMoE 固定 Owner 负载均衡
+
+## BF16 UDMA 合入与八卡验收（2026-12-10）
+
+带 UDMA 的 BF16 训练 wheel 默认使用 `udma_stages=31`。五个位依次选择前向 Dispatch（1）、前向 Combine（2）、反向 X/p Redispatch（4）、反向 dY Dispatch（8）和反向 dX Combine（16）。显式设置 `udma_stages=0` 可走 MTE 对照。
+
+`BalancedBF16Buffer` 的 `replica_weight_udma=False` 默认使用 MTE 预取副本权重。设置 `replica_weight_udma=True` 可请求前向异步 UDMA GET，需要副本槽、前向 Dispatch UDMA、备用 QP 和普通 Home 镜像。32 group 的实测配置使用 QP 0–31 传输 Token，QP 32–55 拉取副本权重。VMM 外部 Home 权重读取与反向副本权重恢复继续走 MTE。调整默认值的提交沿用验收 wheel 的 `api_protocol=6`、`balance_protocol=4` 和 10-word 前向描述符。
+
+### 合入来源
+
+- `Gff0323/DeepEP_xx@f70f22d` 的 18 个 BF16 优化提交，加上 VMM 参数校验和紧凑副本缓冲、核内反向恢复、WideM 调度。保留本分支的 Rank Prefix planner 和 65,536 源 token 上限。
+- `xixing-321/DeepEP` 的 `train-w8a8@f90ad02`。适配 BF16 五阶段 UDMA、port-weighted QP、整行 Combine（`6eece21`）、Unpermute 提前退出修复（`8327dbf`），以及 `1d9941a` 的 BF16 `UnpermuteBackward` 双缓冲写回与两槽预取。
+- 前向副本权重 GET 参考本仓 W8A8 的 `9adabfc`、`9f04a75` 和 `546db7e`。同时修复 `Aiv0CrossRankSync`，发跨 rank 完成信号前先汇合本卡所有 AIV0 生产者。
+
+### 实测结果
+
+单机 8 张 Ascend 950DT，P1 每卡 4096 token，`H=7168, F=2560, E=64, TopK=8`。三档复用冻结路由、Rank Prefix planner、BF16 Gate/Up 保存、共享专家融合和 X/p replay。源码 `e41b2df`，验收 wheel SHA256 为 `7dad4b88cf4517dddaca2f6a33dc5e2596b13be26b8d8322041e6401d4983efc`。下表为 12 个样本的 P50，配对耗时先在同 rank、同 microbatch 相加，再取八卡最大。
+
+| 配置 | 数值及路由 | 前向 ms（墙钟 / Event） | 反向 ms（墙钟 / Event） | 配对 ms（墙钟 / Event） | 配对 MFU（墙钟 / Event） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `mask=0` | 552/552 | 11.380 / 11.179 | 23.084 / 22.980 | 34.601 / 34.317 | 81.46% / 82.13% |
+| `mask=31` + MTE 权重 | 552/552 | 11.358 / 11.172 | 22.944 / 22.772 | 34.356 / 33.969 | 82.04% / 82.98% |
+| `mask=31` + 前向 GET | 552/552 | 11.833 / 11.627 | 22.990 / 22.801 | 34.837 / 34.396 | 80.91% / 81.95% |
+
+前向 GET 缩短了副本权重就绪区间，但首个副本 GEMM 的 W1 等待中位数仍约 7.14 µs。代表帧中，GET 在前向主核前新增约 0.553 ms 的 Home 镜像发布。两批 GET 正式测时都收齐八卡样本，进程随后在退出阶段触及 75 秒时限。P1 按实测最快的 MTE 权重路径设为默认。
+
+- PR #1 在 `M=49,152` 下完成前反向，两档接收容量和历史参考的 40/40 项摘要逐位一致。65,536 源容量查询通过，65,537 被拒绝。
+- VMM 外部 Home 权重与 `mask=31` 共存，552/552 通过，每卡对称窗口减少 840 MiB。
+- `seq=129` 和 `seq=257` 的直通、单热点和逆序 microbatch 反向均通过。
+
+完整拆解、原始日志和六份八卡 Perfetto JSON 归档在实验目录 `p1-1t-ep8-flexbal/bf16-udma-mask31-20261210`。
+
+## 初始实现记录
 
 本分支在上游 `19eadebe3529f7af1a04319b5bc20ee545afeaae` 的 BF16 MegaMoE 前反向上增加动态副本执行。
 迁移的是 FlexBal 的固定 Owner、`copies / source_quota / physical_ids` 和梯度归主契约。

@@ -98,8 +98,20 @@ def owner(monkeypatch):
             value.mapping = mapping
             return value
 
-        def publish_weights(self, w1, w2):
+        def publish_weights(self, w1, w2, mapping=None):
             events.append("publish")
+
+        def restore_replica_weights(self, w1, w2, mapping, dst1, dst2):
+            events.append("restore")
+            compact = dst1.shape[0] == 1
+            if not compact:
+                dst1[:2].copy_(w1)
+                dst2[:2].copy_(w2)
+            for slot, expert in enumerate(mapping[0]):
+                if slot >= 2:
+                    dst_slot = slot - 2 if compact else slot
+                    dst1[dst_slot].fill_(int(expert) + 10 if expert >= 0 else 0)
+                    dst2[dst_slot].fill_(int(expert) + 20 if expert >= 0 else 0)
 
         def reduce_gradients(self, dw1, dw2, mapping):
             assert len(dw1) == len(dw2) == 3
@@ -140,6 +152,7 @@ def owner(monkeypatch):
     result.fuse_shared_and_redispatch = False
     result.planner, result.dispatch_rebuilder = "tile", None
     result.last_plan, result._sequence = None, 0
+    result._shared_exec_weights = None
     return result, events, snapshots, plans
 
 
@@ -340,6 +353,49 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     group = StoreGroup(None, 0, 2, prefix="test")
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
+
+@pytest.mark.parametrize(
+    ("options", "replica_slots", "reserve"),
+    [({}, 1, False), ({"replica_weight_udma": True}, 1, True), ({"replica_weight_udma": True}, 0, False)],
+    ids=["mte-by-default", "explicit-get", "no-replica-slots"],
+)
+def test_replica_weight_get_only_reserves_queues_when_requested(monkeypatch, options, replica_slots, reserve):
+    class SymmBufferReached(Exception):
+        pass
+
+    def symm_buffer(*args, **kwargs):
+        assert kwargs["udma_stages"] is None
+        assert kwargs["_reserve_replica_weight_qps"] is reserve
+        raise SymmBufferReached
+
+    def check(group, stage, error, signature=None):
+        assert error is None
+        assert signature[-2:] == (None, options.get("replica_weight_udma", False))
+
+    native = SimpleNamespace(balance_protocol=4, bf16_balance_buffer_size=lambda *args: 0)
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(api, "_extension", lambda: native)
+    monkeypatch.setattr(api, "SymmBuffer", symm_buffer)
+    group = StoreGroup(None, 0, 2, prefix="test")
+    with pytest.raises(SymmBufferReached):
+        balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=replica_slots, max_recv_tokens=12, **options)
+
+
+@pytest.mark.parametrize(("gradient_return", "restore"), [("staged", True), ("tile", False)])
+def test_zero_copy_requires_tile_return_and_in_kernel_restore(monkeypatch, gradient_return, restore):
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+
+    monkeypatch.setattr(balance, "collective_check", check)
+    group = StoreGroup(None, 0, 8, prefix="test")
+    with pytest.raises(ValueError, match="requires gradient_return='tile' and in_kernel_backward_restore=True"):
+        balance.BalancedBF16Buffer(
+            group, 64, 3, 2, 256, 256, replica_slots=8, max_recv_tokens=12,
+            zero_copy_home_weights=True, external_vmm_buffers=(object(),),
+            gradient_return=gradient_return, in_kernel_backward_restore=restore,
+        )
+
 
 @pytest.mark.parametrize("ep", [16, 32, 64])
 def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):

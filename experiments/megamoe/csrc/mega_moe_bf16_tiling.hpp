@@ -53,8 +53,14 @@ struct MegaMoeBf16TilingData {
     uint32_t routeWeightBeforeGmm2{1};
     uint32_t backwardSplitExperts{0};
     uint32_t dispatchRanksPerNode{0};
+    uint32_t udmaStages{0};
+    uint32_t udmaQps{0};
+    uint32_t doubleBufferDxUnpermute{0};
     uint32_t homeCount{0};
+    uint32_t replicaWeightOffset{0};
+    uint32_t restoreReplicasInKernel{0};
     uint64_t homeWeights[2]{};
+    uint64_t peerHomeWeights{0};
     uint64_t replaySourceX{0};
     uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
     MegaMoeImpl::SharedBF16Args shared{};

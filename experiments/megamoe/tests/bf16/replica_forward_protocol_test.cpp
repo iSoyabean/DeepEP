@@ -77,6 +77,19 @@ int main()
             CheckCopyProgress(workers, first, 257, 263);  // Uneven chunk tail for the generic cursor.
         }
     }
+    for (uint32_t workers : {1U, 7U, 24U, 32U}) {
+        for (uint32_t bytes : {32U, 17U * 32U, 768U * 256U * 2U, 7168U * 256U * 2U}) {
+            uint32_t cursor = 0, minimum = bytes, maximum = 0;
+            for (uint32_t worker = 0; worker < workers; ++worker) {
+                const auto slice = SplitWeightGet(bytes, worker, workers);
+                assert(slice.offset == cursor && slice.bytes % 32U == 0U);
+                cursor += slice.bytes;
+                minimum = std::min(minimum, slice.bytes);
+                maximum = std::max(maximum, slice.bytes);
+            }
+            assert(cursor == bytes && maximum - minimum <= 32U);
+        }
+    }
     CopyCursor empty(0, 0, 0, 0, 0, 0, 0);
     assert(!empty.Pending());
     std::cout << "PASS replica copy: disjoint coverage, publication, rotation and bounded progress\n";

@@ -190,11 +190,35 @@ __mix__(1, 2) __global__ __aicore__
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
     if (physicalMap) op.SetGradientMap(physicalMap, balanceOffset, homeExperts);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
-    const bool publishDyDuringShared = tilingData.shared.w1 && tilingData.replaySourceX;
-    if (tilingData.shared.w1) {
+    const bool hasShared = tilingData.shared.w1 != 0ULL;
+    const bool publishDyDuringShared = hasShared && tilingData.replaySourceX != 0ULL;
+    const bool overlapNoReplayDuringShared = hasShared && tilingData.replaySourceX == 0ULL;
+    const bool hasInKernelRestore = tilingData.restoreReplicasInKernel != 0U && physicalMap != nullptr;
+    const bool isSaveNone = tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveNone;
+    const bool useGmDataGrad = MegaMoeBF16Impl::UseGmForBackwardDataGrad(tilingData.savedGateUpMode);
+    const bool deferredSharedGrads = overlapNoReplayDuringShared && useGmDataGrad;
+    const bool decoupledBeforeProcess = overlapNoReplayDuringShared && !useGmDataGrad;
+    const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads;
+    const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
+    if (deferredSharedGrads) {
+        MegaMoeSharedBF16::BackwardPipelinedEntry(tilingData.shared, op.SharedSyncAddr(), &timer);
+    } else if (decoupledBeforeProcess) {
+        MegaMoeSharedBF16::BackwardDecoupled(
+            tilingData.shared, op.SharedSyncAddr(), &timer,
+            [&]() __aicore__ { op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone); });
+        op.AdvanceAiv1SyncCounter(2);
+    } else if (hasShared) {
         MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
             [&]() __aicore__ { if (publishDyDuringShared) op.PublishReplay(); },
-            [&]() __aicore__ { if (publishDyDuringShared) op.FetchReplayAndPublishDy(); });
+            [&]() __aicore__ {
+                if (publishDyDuringShared) {
+                    op.FetchReplayAndPublishDy();
+                    if (hasInKernelRestore) {
+                        op.RestoreReplicasDuringShared(isSaveNone ? MegaMoeBackwardRestore::RestoreStage::kBoth
+                                                                  : MegaMoeBackwardRestore::RestoreStage::kW2Only);
+                    }
+                }
+            });
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
@@ -202,7 +226,8 @@ __mix__(1, 2) __global__ __aicore__
         }
         MegaMoeSharedBF16::Fence();
     }
-    op.Process(publishDyDuringShared);
+    op.Process(publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess, w2PreRestored, w1PreRestored,
+               deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();

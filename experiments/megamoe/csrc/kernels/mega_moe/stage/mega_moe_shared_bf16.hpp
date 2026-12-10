@@ -14,6 +14,8 @@ using Arch = Catlass::Arch::Ascend950;
 using Policy = MegaMoeBF16ForwardCatlassImpl::DispatchPolicy;
 using L1 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<256>>;
 using L0 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<64>>;
+using WideL1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
+using WideL0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
 using Swizzle = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 
 static constexpr Reg::DivSpecificMode kDivMode{Reg::MaskMergeMode::ZEROING, true};
@@ -41,19 +43,23 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL
 
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
-template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false>
+template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false,
+          bool WideM = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
                               const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr,
                               __gm__ int32_t* rowReady = nullptr)
 {
+    using L1Shape = std::conditional_t<WideM, WideL1, L1>;
+    using L0Shape = std::conditional_t<WideM, WideL0, L0>;
     using MM =
-        Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, bfloat16_t, bfloat16_t, bfloat16_t, void, Copy<LA, LB>>;
+        Catlass::Gemm::Block::BlockMmadTla<Policy, L1Shape, L0Shape, bfloat16_t, bfloat16_t, bfloat16_t, void,
+                                           Copy<LA, LB>>;
     MM mm(resource);
     auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
-    constexpr uint32_t tileM = MegaMoeImpl::kSharedDownRows;
+    constexpr uint32_t tileM = WideM ? 256U : MegaMoeImpl::kSharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kSharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
     uint32_t readyChunk = UINT32_MAX;
@@ -302,7 +308,7 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.recompute) Projections(s, resource);
-    Matmul<Row, Row, true, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+    Matmul<Row, Row, true, true, false, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
@@ -313,6 +319,83 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
     Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
     // Accumulate both projections before the final BF16 rounding; dZ and W1 retain Gate then Up order.
     Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+}
+
+__aicore__ inline void BackwardSharedDx(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+{
+    Matmul<Row, Row, false, true, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+}
+
+__aicore__ inline void BackwardSharedWeightGrads(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
+{
+    Matmul<Col, Row, true, false, false, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+    Matmul<Col, Row, false, true, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+}
+
+__aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR sharedSync,
+                                              MegaMoeTrainTimerDevice* capture)
+{
+    // Zero-bubble shared backward entry (no global Fence):
+    // - AIC (32 cores) computes SharedInputs and immediately enters routed P1 DHP
+    //   without waiting for AIV1 SharedSwiGLU.
+    // - AIV1 (32 cores) waits only for AIC SharedInputs, computes SharedSwiGLU -> GM,
+    //   signals aiv1Done, and immediately enters routed P1 SwiGLUGrad.
+    // - AIV0 (32 cores) returns immediately at t=0 to run Gather -> Staged dO Dispatch -> W2 prefetch.
+    auto* aicDone = reinterpret_cast<__gm__ int32_t*>(sharedSync);
+    auto* aiv1Done = aicDone + MegaMoeImpl::INT_CACHELINE;
+    const int32_t target = static_cast<int32_t>(GetBlockNum());
+
+    if constexpr (g_coreType == AIC) {
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardInputs(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aicDone, int32_t(1));
+    } else if (GetSubBlockIdx() == 1) {
+        while (ReadGmByPassDCache(aicDone) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
+            Activation<true>(s, GetBlockIdx() / 2U, GetBlockNum());
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aiv1Done, int32_t(1));
+    }
+}
+
+__aicore__ inline void RunDeferredSharedDx(const SharedBF16Args& s, GM_ADDR sharedSync,
+                                           MegaMoeTrainTimerDevice* capture)
+{
+    if constexpr (g_coreType == AIC) {
+        auto* aiv1Done = reinterpret_cast<__gm__ int32_t*>(sharedSync) + MegaMoeImpl::INT_CACHELINE;
+        auto* sharedDxDone = reinterpret_cast<__gm__ int32_t*>(sharedSync) + 15U * MegaMoeImpl::INT_CACHELINE;
+        const int32_t target = static_cast<int32_t>(GetBlockNum());
+        while (ReadGmByPassDCache(aiv1Done) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_DX, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardSharedDx(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(sharedDxDone, int32_t(1));
+    }
+}
+
+__aicore__ inline void RunDeferredSharedWeightGrads(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture)
+{
+    if constexpr (g_coreType == AIC) {
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardSharedWeightGrads(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
 }
 template <class Publish, class Fetch>
 __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice* capture, Publish publish, Fetch fetch)
@@ -336,6 +419,50 @@ __aicore__ inline void Backward(const SharedBF16Args& s, MegaMoeTrainTimerDevice
         BackwardGradients(s, resource);
     } else {
         fetch();
+    }
+    Fence();
+}
+
+template <class Aiv0Comm>
+__aicore__ inline void BackwardDecoupled(const SharedBF16Args& s, GM_ADDR sharedSync,
+                                         MegaMoeTrainTimerDevice* capture, Aiv0Comm aiv0Comm)
+{
+    // Decoupled shared backward:
+    // - AIV0 (32 cores) owns HCCS communication continuously from t=0 (Gather -> W2 -> dO Dispatch)
+    //   without ever stalling on global Fence() or touching Shared SwiGLU.
+    // - AIV1 (32 cores) owns Shared SwiGLU compute and synchronizes only with AIC via GM flags.
+    auto* aicDone = reinterpret_cast<__gm__ int32_t*>(sharedSync);
+    auto* aiv1Done = aicDone + MegaMoeImpl::INT_CACHELINE;
+    const int32_t target = static_cast<int32_t>(GetBlockNum());
+
+    if constexpr (g_coreType == AIC) {
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardInputs(s, resource);
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aicDone, int32_t(1));
+        while (ReadGmByPassDCache(aiv1Done) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_BW_SHARED_GRADS, true);
+            Catlass::Arch::Resource<Arch> resource;
+            BackwardGradients(s, resource);
+        }
+    } else if (GetSubBlockIdx() == 0) {
+        aiv0Comm();
+    } else {
+        while (ReadGmByPassDCache(aicDone) < target) {
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        {
+            MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIV_BW_SHARED_SWIGLU);
+            Activation<true>(s, GetBlockIdx() / 2U, GetBlockNum());
+        }
+        PipeBarrier<PIPE_ALL>();
+        AtomicAdd(aiv1Done, int32_t(1));
     }
     Fence();
 }

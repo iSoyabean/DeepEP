@@ -70,6 +70,8 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
+    _megamoe_udma_qps = 0
+    _megamoe_udma_port_weighted_qps = False
 
     def __init__(
         self,
@@ -84,6 +86,7 @@ class Runtime:
         combine_only=False,
         use_1g_huge_pages=False,
         debug_collectives=False,
+        external_buffers=(),
     ):
         global _OWNERS
         native = require_native("Runtime.__init__")
@@ -142,7 +145,11 @@ class Runtime:
             if factory is None:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
             if self._megamoe_train:
-                factory = partial(factory, bf16=True)
+                ext_list = [tuple(int(x) for x in entry) for entry in external_buffers]
+                factory = partial(factory, bf16=True, external_buffers=ext_list) if ext_list else partial(factory, bf16=True)
+                if self._megamoe_udma_qps:
+                    factory = partial(factory, udma_qps=self._megamoe_udma_qps,
+                                      udma_port_weighted_qps=self._megamoe_udma_port_weighted_qps)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -192,13 +199,15 @@ class Runtime:
                         ]
                     )
                 local_values.append(
-                    128 * instance_id
+                    (1 << 15) * instance_id
                     + int(udma)
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
+                    + (self._megamoe_udma_qps << 7)
+                    + (int(self._megamoe_udma_port_weighted_qps) << 13)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

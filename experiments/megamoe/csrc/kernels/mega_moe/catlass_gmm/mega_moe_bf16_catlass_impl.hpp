@@ -170,9 +170,11 @@ public:
         const uint32_t core = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
         AscendC::GlobalTensor<bfloat16_t> a, b, gate, up;
         a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
+        const bool isHome = slice.expert < params.tilingData->homeCount;
+        const uint64_t weightSlot = isHome ? slice.expert : (slice.expert - params.tilingData->replicaWeightOffset);
         b.SetGlobalBuffer(
-            reinterpret_cast<__gm__ bfloat16_t*>(slice.expert < params.tilingData->homeCount ?
-                reinterpret_cast<GM_ADDR>(params.tilingData->homeWeights[0]) : params.bGmAddr) + static_cast<uint64_t>(slice.expert) * 2U * f * h,
+            reinterpret_cast<__gm__ bfloat16_t*>(isHome ?
+                reinterpret_cast<GM_ADDR>(params.tilingData->homeWeights[0]) : params.bGmAddr) + weightSlot * 2U * f * h,
             2ULL * f * h);
         if (MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert))
             b.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -235,9 +237,11 @@ public:
         const uint32_t core = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
         AscendC::GlobalTensor<bfloat16_t> a, b, c;
         a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.ptrA2) + scratchRow * f);
-        b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(slice.expert < params.tilingData->homeCount ?
+        const bool isHome = slice.expert < params.tilingData->homeCount;
+        const uint64_t weightSlot = isHome ? slice.expert : (slice.expert - params.tilingData->replicaWeightOffset);
+        b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(isHome ?
             reinterpret_cast<GM_ADDR>(params.tilingData->homeWeights[1]) : params.b2GmAddr) +
-                          static_cast<uint64_t>(slice.expert) * f * h);
+                          weightSlot * f * h);
         if (MegaMoeReplicaForward::IsReplica(params.replicaDescriptor, slice.expert))
             b.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(output));

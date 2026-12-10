@@ -77,7 +77,7 @@ struct BackwardResult {
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
-             int ranks_per_node = 0);
+             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
 
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
@@ -92,7 +92,8 @@ public:
                           const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true,
                           c10::optional<torch::Tensor> replica_descriptor = c10::nullopt,
                           const std::vector<torch::Tensor>& shared = {}, const std::vector<torch::Tensor>& home_weights = {},
-                          c10::optional<torch::Tensor> planner_status = c10::nullopt);
+                          c10::optional<torch::Tensor> planner_status = c10::nullopt,
+                          bool compact_replica_weights = false);
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
@@ -101,7 +102,9 @@ public:
                             c10::optional<torch::Tensor> physical_map = c10::nullopt,
                             int64_t balance_offset = 0, int64_t home_experts = 0,
                             const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
-                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {});
+                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
+                            bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
+                            c10::optional<torch::Tensor> peer_home_weights = c10::nullopt);
 
 private:
     struct WeightLayout {
@@ -150,6 +153,8 @@ private:
     c10::optional<c10::Stream> workspace_stream_;
     bool weight_before_gmm2_;
     int ranks_per_node_;
+    uint32_t udma_stages_;
+    uint32_t udma_qps_;
 
     int context_rank_ = -1;
     int context_world_size_ = -1;

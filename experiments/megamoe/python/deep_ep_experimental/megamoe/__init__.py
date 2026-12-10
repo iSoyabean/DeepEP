@@ -11,7 +11,7 @@ def __getattr__(name):
     # Keep NumPy planning optional for ordinary BF16/quantized imports.
     from importlib import import_module
 
-    if name in ("BalancedBF16Buffer", "balanced_bf16_mega_moe"):
+    if name in ("BalancedBF16Buffer", "balanced_bf16_mega_moe", "allocate_vmm_weight", "vmm_granularity"):
         module = ".balancing"
     elif name in ("FixedOwnerPlan", "identity_plan", "plan_expert_balance", "plan_from_quota"):
         module = ".balancing_plan"
@@ -26,6 +26,8 @@ __all__ = [
     "SymmBuffer",
     "BalancedBF16Buffer",
     "balanced_bf16_mega_moe",
+    "allocate_vmm_weight",
+    "vmm_granularity",
     "FixedOwnerPlan",
     "identity_plan",
     "plan_expert_balance",

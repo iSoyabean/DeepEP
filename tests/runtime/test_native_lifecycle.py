@@ -60,6 +60,7 @@ def lifecycle_binary(tmp_path_factory):
         "udma",
         "megamoe",
         "megamoe-train",
+        "megamoe-train-udma",
         "low-latency",
         "ll-rank-bias-16",
         "ll-rank-bias-32",

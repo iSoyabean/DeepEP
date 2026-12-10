@@ -134,6 +134,28 @@ struct BackwardWavePlan {
         return (firstTile + ordinal) / groups;
     }
 
+    // Exact AIV0 arrival count published to RowSliceReady word 0 for canonical 128-row strip `row`.
+    MEGAMOE_BWD_WAVE_HD inline uint32_t ArrivalsForRow(uint32_t row) const
+    {
+        const uint32_t tile = row / tileM;
+        const uint32_t offset = tile >= pivot ? tile - pivot : tiles - pivot + tile;
+        uint32_t ordinal = offset;
+        if (chunkTiles > 1U) {
+            const uint32_t column = offset % chunkTiles;
+            ordinal = column * chunks + offset / chunkTiles;
+            if (column > lastChunkTiles) ordinal -= column - lastChunkTiles;
+        }
+        const uint32_t wave = (firstTile + ordinal) / groups;
+        const uint32_t begin = wave * groups > firstTile ? wave * groups - firstTile : 0U;
+        const uint32_t count = SliceTiles(begin);
+        const uint32_t slot = ordinal - begin;
+        const uint32_t teams = count < cores ? count : cores;
+        const uint32_t team = slot % teams;
+        const uint32_t dmaOwners = 1U + (cores - 1U - team) / teams;
+        const uint32_t extent = rows - row < tileM ? rows - row : tileM;
+        return extent < dmaOwners ? extent : dmaOwners;
+    }
+
     // Dispatch and SwiGLUGrad partition the canonical rows between AIVs.
     template <class Visit>
     MEGAMOE_BWD_WAVE_HD inline void ForEach(uint32_t lane, Visit visit) const

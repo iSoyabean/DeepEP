@@ -96,7 +96,7 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
 
 int main()
 {
-    static_assert(MegaMoeBalance::kForwardDescriptorWords == 9);
+    static_assert(MegaMoeBalance::kForwardDescriptorWords == 10);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);
     static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
                   !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(128));

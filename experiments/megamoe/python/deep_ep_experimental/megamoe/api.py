@@ -31,7 +31,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 5:
+    if getattr(extension, "api_protocol", None) != 6:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -39,7 +39,10 @@ def _extension():
 class _MegaRuntime(Runtime):
     _megamoe = True
 
-    def __init__(self, group, capacity, timeout=120, *, bf16=False, debug_collectives=False, **kwargs):
+    def __init__(self, group, capacity, timeout=120, *, bf16=False, bf16_training=False,
+                 udma_qps=0, debug_collectives=False, **kwargs):
+        self._megamoe_udma_qps = udma_qps
+        self._megamoe_udma_port_weighted_qps = bf16_training and udma_qps > 0
         self._megamoe = not bf16
         self._megamoe_train = bf16
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
@@ -102,6 +105,9 @@ class SymmBuffer:
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
         _extra_symmetric_bytes: int = 0,
+        _external_buffers=(),
+        udma_stages: int | None = None,
+        _reserve_replica_weight_qps: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -111,6 +117,7 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         error = None
+        udma_qps = token_qps = 0
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
@@ -151,6 +158,21 @@ class SymmBuffer:
                 raise ValueError("Training and receive-capacity settings require bf16xbf16")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
+            bf16_training = bf16 and need_grad is True
+            if udma_stages is None:
+                udma_stages = getattr(_extension(), "bf16_default_udma_stages", 0) if bf16_training else 0
+            integer("udma_stages", udma_stages, 0, 31)
+            if udma_stages:
+                if not bf16_training:
+                    raise ValueError("UDMA stage mask requires BF16 training")
+                get_qps = getattr(_extension(), "training_udma_qps", None)
+                if get_qps is None:
+                    raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
+                token_qps = int(get_qps())
+                udma_qps = token_qps
+                if _reserve_replica_weight_qps and not _external_buffers and udma_stages & 1:
+                    # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
+                    udma_qps = max(token_qps, min(2 * token_qps, 56))
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -171,6 +193,8 @@ class SymmBuffer:
             debug_collectives,
             save_dispatched_x,
             _extra_symmetric_bytes,
+            udma_stages,
+            udma_qps,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -207,6 +231,9 @@ class SymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
+        self._udma_stages = udma_stages
+        self._udma_qps = udma_qps
+        self._replica_weight_udma = udma_qps > token_qps
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -220,7 +247,16 @@ class SymmBuffer:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
-        self._runtime = _MegaRuntime(group, capacity, timeout, bf16=bf16, debug_collectives=debug_collectives)
+        self._runtime = _MegaRuntime(
+            group,
+            capacity,
+            timeout,
+            bf16=bf16,
+            bf16_training=bf16 and need_grad,
+            udma_qps=udma_qps,
+            debug_collectives=debug_collectives,
+            external_buffers=_external_buffers,
+        )
         if bf16:
             self._runtime.barrier()
 

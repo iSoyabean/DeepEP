@@ -34,7 +34,7 @@ struct GradientTiles {
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f)
+                                uint32_t physical, uint32_t h, uint32_t f, bool zeroCopyWeights = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -44,7 +44,7 @@ struct GradientTiles {
         slots = physical;
         hidden = h;
         ffn = f;
-        const WindowLayout layout(world, h, f, home, slots - home);
+        const WindowLayout layout(world, h, f, home, slots - home, zeroCopyWeights);
         for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
         epochOffset = layout.epochOffset;
         activeOffset = layout.activeOffset;

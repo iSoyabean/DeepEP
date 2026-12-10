@@ -13,6 +13,7 @@ recursive-include scripts *.py *.sh
 recursive-include tests *.py *.json *.cpp *.h *.md
 recursive-include benchmarks *.py *.json *.csv *.md
 include third-party/*.md third-party/*.LICENSE
+recursive-include third-party/patches *.patch
 prune third-party/shmem
 prune third-party/catlass
 prune deep_ep/.native-build
