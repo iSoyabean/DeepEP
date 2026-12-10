@@ -105,12 +105,12 @@ public:
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
     __aicore__ inline GM_ADDR SharedSyncAddr() const { return bwWs_.ptrSharedSync; }
-    __aicore__ inline void Aiv0Barrier(uint32_t slot)
+    __aicore__ inline void Aiv0Barrier(uint32_t slot, uint32_t round = 1U)
     {
         auto* flag = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (2U + slot) * INT_CACHELINE;
         PipeBarrier<PIPE_ALL>();
         AtomicAdd(flag, int32_t(1));
-        while (ReadGmByPassDCache(flag) < static_cast<int32_t>(blockNum_)) {
+        while (ReadGmByPassDCache(flag) < static_cast<int32_t>(round * blockNum_)) {
         }
         DataSyncBarrier<MemDsbT::ALL>();
     }
@@ -125,6 +125,11 @@ public:
     }
     __aicore__ inline void Aiv0CrossRankSync(uint32_t barrierSlot)
     {
+        // Only a subset of AIV0 signals peers. Complete every local producer's
+        // writes before any of those lanes announces rank-wide completion.
+        PipeBarrier<PIPE_ALL>();
+        DataSyncBarrier<MemDsbT::ALL>();
+        Aiv0Barrier(barrierSlot);
         auto* arrivals = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.ptrBase);
         auto* counter = reinterpret_cast<__gm__ int32_t*>(
                             params_.peermemInfo.ptrBase + MegaMoeBF16Impl::kPeerSyncCountOffset) +
@@ -135,7 +140,7 @@ public:
             WriteGmByPassDCache(remote, next);
             GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
         }
-        Aiv0Barrier(barrierSlot);
+        Aiv0Barrier(barrierSlot, 2U);
         *counter = next;
     }
     __aicore__ inline void AdvanceAiv1SyncCounter(int32_t delta)
