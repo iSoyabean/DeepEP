@@ -124,6 +124,8 @@ class BalancedBF16Buffer:
     the ordinary BF16 API meanings; users never provide physical parameters.
     Only canonical contiguous BF16 [L,2F,H]/[L,H,F] weights are accepted.
     All forwards/backwards/destruction must occur in the same order on all ranks.
+    Forward replica weights use MTE by default. Set ``replica_weight_udma=True``
+    to request asynchronous UDMA GET when ForwardDispatch UDMA and spare QPs are available.
     """
 
     def __init__(
@@ -150,7 +152,7 @@ class BalancedBF16Buffer:
         zero_copy_home_weights: bool = False,
         external_vmm_buffers=(),
         udma_stages: int | None = None,
-        replica_weight_udma: bool = True,
+        replica_weight_udma: bool = False,
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,

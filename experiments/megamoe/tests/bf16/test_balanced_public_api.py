@@ -354,6 +354,33 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
 
+@pytest.mark.parametrize(
+    ("options", "replica_slots", "reserve"),
+    [({}, 1, False), ({"replica_weight_udma": True}, 1, True), ({"replica_weight_udma": True}, 0, False)],
+    ids=["mte-by-default", "explicit-get", "no-replica-slots"],
+)
+def test_replica_weight_get_only_reserves_queues_when_requested(monkeypatch, options, replica_slots, reserve):
+    class SymmBufferReached(Exception):
+        pass
+
+    def symm_buffer(*args, **kwargs):
+        assert kwargs["udma_stages"] is None
+        assert kwargs["_reserve_replica_weight_qps"] is reserve
+        raise SymmBufferReached
+
+    def check(group, stage, error, signature=None):
+        assert error is None
+        assert signature[-2:] == (None, options.get("replica_weight_udma", False))
+
+    native = SimpleNamespace(balance_protocol=4, bf16_balance_buffer_size=lambda *args: 0)
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(api, "_extension", lambda: native)
+    monkeypatch.setattr(api, "SymmBuffer", symm_buffer)
+    group = StoreGroup(None, 0, 2, prefix="test")
+    with pytest.raises(SymmBufferReached):
+        balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=replica_slots, max_recv_tokens=12, **options)
+
+
 @pytest.mark.parametrize(("gradient_return", "restore"), [("staged", True), ("tile", False)])
 def test_zero_copy_requires_tile_return_and_in_kernel_restore(monkeypatch, gradient_return, restore):
     def check(group, stage, error, signature=None):
