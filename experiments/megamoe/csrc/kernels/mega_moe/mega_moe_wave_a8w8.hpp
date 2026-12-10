@@ -739,7 +739,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         w2Rows = w2End;
     };
 #endif
-    constexpr uint32_t maxNonblockingGroups = 2U;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent);
@@ -792,7 +791,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 ++sent.expertIdx;
                 sent.tokenIndexInExpert = 0;
             }
-            if (!blocking && ++groups == maxNonblockingGroups && !IsSameExpertTokenPosition(sent, pending.end)) {
+            if (!blocking && ++groups == kW8A8CombineGroupsPerTurn && !IsSameExpertTokenPosition(sent, pending.end)) {
                 return false;
             }
         }

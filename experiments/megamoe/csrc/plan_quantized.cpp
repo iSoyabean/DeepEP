@@ -219,7 +219,9 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
         // Training schedules Gate and Up together, issuing two N256 MMADs per job.
         const uint64_t paired_gmm1_jobs = CeilDiv<uint64_t>(t.hiddenDim / MegaMoeImpl::ACTIVATION_N_HALF, 256U);
         const uint64_t gmm2_tiles = CeilDiv<uint64_t>(t.h, 256U);
-        t.mGroupsPerWave = MegaMoeImpl::WaveGroups(p.aic, paired_gmm1_jobs, gmm2_tiles, 1U);
+        const uint32_t base_groups = MegaMoeImpl::WaveGroups(p.aic, paired_gmm1_jobs, gmm2_tiles, 1U);
+        // A nonblocking Combine turn stops at the Wave boundary.
+        t.mGroupsPerWave = AlignUp(base_groups, MegaMoeImpl::kW8A8CombineGroupsPerTurn);
     } else {
         // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
         const uint64_t gmm1_tiles = CeilDiv<uint64_t>(t.hiddenDim, 256U);
