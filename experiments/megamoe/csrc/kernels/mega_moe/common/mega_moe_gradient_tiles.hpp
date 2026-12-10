@@ -91,9 +91,9 @@ struct GradientTiles {
 
     __aicore__ inline uint32_t ElementBytes() const { return fp32 ? sizeof(float) : sizeof(bfloat16_t); }
 
-    // P0-A's existing rank barrier publishes both the epoch and row-presence
-    // bits. Only active slots have producers. The final P5/P6 barriers retire
-    // all consumers before the next kernel may overwrite these regions.
+    // Phase 0 publishes both the epoch and row-presence bits. Wait for that
+    // publication before reading remote Active; the earlier epoch store only
+    // identifies this invocation. The final fence retires all readers.
     __aicore__ inline void Begin(GlobalTensor<int32_t> groups, bool cumulative, uint64_t capacity, uint64_t epoch)
     {
         auto* generation = reinterpret_cast<__gm__ uint64_t*>(regions[rank] + epochOffset);
@@ -162,7 +162,8 @@ struct GradientTiles {
         uint32_t localRows = 0;
     };
 
-    __aicore__ inline void Collect(Contributors& table) const
+    template <class AcquireActive>
+    __aicore__ inline void Collect(Contributors& table, const AcquireActive& acquireActive) const
     {
         uint32_t next = 0;
         for (uint32_t e = 0; e < home; ++e) {
@@ -170,8 +171,9 @@ struct GradientTiles {
                 if (ReadGmByPassDCache(Active(rank) + e)) table.localRows |= uint32_t(1) << e;
                 for (uint32_t p = 0; p < world; ++p) {
                     for (uint32_t s = home; s < slots; ++s) {
-                        if (ReadGmByPassDCache(map + p * slots + s) == static_cast<int32_t>(rank * home + e) &&
-                            ReadGmByPassDCache(Active(p) + s)) {
+                        if (ReadGmByPassDCache(map + p * slots + s) != static_cast<int32_t>(rank * home + e)) continue;
+                        acquireActive(p);
+                        if (ReadGmByPassDCache(Active(p) + s)) {
                             table.ids.Set(next++, p * slots + s);
                         }
                     }
@@ -319,13 +321,14 @@ struct GradientTiles {
 
     enum class DrainPart : uint32_t { All, Leading, Trailing };
 
+    template <class AcquireActive>
     __aicore__ inline void StartDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
-                                  bool dw2First, DrainPart part = DrainPart::All) const
+                                     bool dw2First, const AcquireActive& acquireActive, DrainPart part = DrainPart::All) const
     {
         if (!sharedHomes) return;
         auto& table = drain.table;
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
-        Collect(table);
+        Collect(table, acquireActive);
         drain.epoch = Epoch();
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;

@@ -1418,9 +1418,22 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool assistOwner = earlyOwner && a.fp32WeightGrad &&
                                  VCores() <= MegaMoeBalance::kMaxVectorCores &&
                                  gradientTiles_.tileCount[1] >= 8 * GetBlockNum();
+        // A helper can contribute dW without supplying this Owner's tokens or weights.
+        // In peerwise mode acquire its phase-0 publication once per consuming lane.
+        const bool peerwiseActive = PeerwiseSourceReady();
+        uint32_t activePeers[(MegaMoeBalance::kMaxWorld + 31) / 32]{};
+        const auto acquireActive = [&](uint32_t peer) __aicore__ {
+            if (!peerwiseActive || peer == a.rank) return;
+            auto& acquired = activePeers[peer / 32];
+            const uint32_t bit = 1U << (peer % 32);
+            if (acquired & bit) return;
+            WaitReplaySource(peer);
+            DataSyncBarrier<MemDsbT::ALL>();
+            acquired |= bit;
+        };
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
         if (ownerLane) {
-            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, acquireActive,
                                       assistOwner ? DrainPart::Leading : DrainPart::All);
             // Return to dP and the rank handshake as soon as every queue stalls.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
@@ -1472,7 +1485,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // The final fence protects both scratch and published partials.
         // No helper may delay delivery of the dX/dP payloads to its peers.
         if (assistOwner && !ownerLane) {
-            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, acquireActive,
                                       DrainPart::Trailing);
             gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         }
