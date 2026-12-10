@@ -743,7 +743,7 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                 const uint32_t experts = params.tilingData->expertPerRank;
                 const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                     reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
-                const auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
+                auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
                 const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
                     mm.blockIdx, rank, world, params.tilingData->dispatchRanksPerNode, mm.blockNum);
                 const uint32_t rowBytes = n * sizeof(bfloat16_t);
