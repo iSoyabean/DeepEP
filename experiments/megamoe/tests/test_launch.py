@@ -156,6 +156,8 @@ def test_shmem_nested_git_preserves_compiler_environment_and_cleans_up(tmp_path,
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())
+    # This fixture uses a stub Git executable to exercise nested Git, not patch application.
+    lock["shmem"].pop("release_patch", None)
     (tmp_path / "dependencies.lock.json").write_text(json.dumps(lock))
     source = tmp_path / "third-party/shmem"
     (source / "scripts").mkdir(parents=True)
