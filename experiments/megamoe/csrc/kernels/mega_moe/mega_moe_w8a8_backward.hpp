@@ -228,7 +228,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif

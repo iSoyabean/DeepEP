@@ -117,7 +117,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -1340,7 +1340,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         }
     }
-    const bool shared = a.shared.w1 != 0;
+    const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     if (a.balanceMap && replayByExpert && a.shared.mxDy.data && UsesReplicaSchedule() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
@@ -1350,11 +1350,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && !replayAfterDispatch;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
-        const uint32_t counterRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
-                                                       : MegaMoeImpl::kBf16SharedDownRows;
-        const uint64_t sharedCounters = a.balanceMap && shared
-            ? (a.shared.useRoutedQuantizedInput ? 3ULL : 2ULL) * ((a.shared.m + counterRows - 1) / counterRows)
-            : 0;
+        const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.

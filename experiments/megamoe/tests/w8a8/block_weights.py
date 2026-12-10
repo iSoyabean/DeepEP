@@ -19,7 +19,7 @@ class BlockWeights:
 
     @staticmethod
     def key(w):
-        # _shared_operand drops the singleton expert dimension before quantization.
+        # The shared weight packer drops the singleton expert dimension.
         return (w.data_ptr(), w.numel(), w.shape[-2:], w.stride()[-2:])
 
     def register(self, w, q, scale):
@@ -62,6 +62,18 @@ class BlockWeights:
                 return q, scale.view(torch.float8_e8m0fnu)
             return row_quant(value)
 
-        stack.enter_context(patch.object(_w8a8, "_quantize", quantize))
+        if hasattr(_w8a8, "_shared_weight_operand"):
+            block_operand = _w8a8._shared_weight_operand
+
+            def weight_operand(weight):
+                matrix = weight.reshape(-1, weight.shape[-1])
+                if self.key(matrix) not in self.operands:
+                    return block_operand(matrix)
+                q, scale = self.get(matrix)
+                return q, scale.view(torch.uint8).flatten(1)
+
+            stack.enter_context(patch.object(_w8a8, "_shared_weight_operand", weight_operand))
+        else:
+            stack.enter_context(patch.object(_w8a8, "_quantize", quantize))
         if self.shared_transpose is not None:
             stack.enter_context(patch.object(_w8a8, "_shared_w1_transposed", lambda w: self.shared_transpose))

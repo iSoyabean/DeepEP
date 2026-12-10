@@ -81,7 +81,7 @@ public:
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
         tokenUnpermuteConfig_.sharedOutput = shared.output;
-        if (!shared.w1) {
+        if (!shared.f) {
             Process();
             return;
         }

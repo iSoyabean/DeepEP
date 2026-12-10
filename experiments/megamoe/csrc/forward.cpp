@@ -204,7 +204,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         launch_tiling.udmaStages = udma_stages;
         launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
+        if (local.args.f) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : torch::empty({W8ForwardStagingBytes(launch_tiling)}, x.options().dtype(torch::kUInt8));
         if (staging.defined()) {
             const int64_t readyBytes = (CeilDiv<int64_t>(launch_tiling.maxOutputSize, 256) +
@@ -425,9 +425,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
         }
     }
-    if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
-        const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
+        const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements,
                               replica.has_value());

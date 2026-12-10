@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 def arguments():
@@ -243,6 +244,12 @@ def main():
                     shared_blocks.prepare(shared_weights[1])
                 shared_blocks.install(weight_hooks)
 
+        elif shared_weights and args.shared_precision == "mxfp8":
+            from deep_ep_experimental.megamoe import _w8a8
+
+            # Preserve the explicit 1D profiling and precision control on newer wheels.
+            if hasattr(_w8a8, "_shared_weight_operand"):
+                weight_hooks.enter_context(patch.object(_w8a8, "_shared_weight_operand", _w8a8._shared_operand))
 
         end.record()
         end.synchronize()

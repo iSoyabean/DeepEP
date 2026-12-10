@@ -331,6 +331,8 @@ class W8A8Function(torch.autograd.Function):
         )
         prepared_shared = getattr(placement, "prepared_shared", None)
         shared_dgrad = prepared_shared.dgrad if prepared_shared is not None else ()
+        shared_w1 = prepared_shared.forward[:2] if prepared_shared is not None and shared_z is None else ()
+        ctx.has_shared_w1 = bool(shared_w1)
         ctx.shared_dgrad_ready = prepared_shared.ready if prepared_shared is not None else None
         if prepared_shared is not None:
             placement.prepared_shared = None
@@ -387,6 +389,7 @@ class W8A8Function(torch.autograd.Function):
             shared_z,
             *dgrad,
             *(w1_forward if recompute else (state.gate_up,)),
+            *shared_w1,
             *shared_dgrad,
         )
         ctx.mark_non_differentiable(state.counts)
@@ -401,6 +404,9 @@ class W8A8Function(torch.autograd.Function):
         shared_dgrad = ()
         if ctx.shared_dgrad_ready is not None:
             saved, shared_dgrad = saved[:-4], saved[-4:]
+        shared_w1 = ()
+        if ctx.has_shared_w1:
+            saved, shared_w1 = saved[:-2], saved[-2:]
         if w1 is None:
             weights, saved = saved[:4], saved[4:]
         owner = ctx.owner
@@ -488,15 +494,16 @@ class W8A8Function(torch.autograd.Function):
                     dsw2 = torch.empty_like(sw2, dtype=ctx.weight_grad_dtype)
                 shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
                 if ctx.shared_mx:
+                    if shared_dgrad:
+                        caller.wait_event(ctx.shared_dgrad_ready)
                     forward_operands = ()
                     if recompute_shared:
                         weight_operand = (
                             _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
                             else _shared_operand
                         )
-                        forward_operands = (*_shared_operand(source), *weight_operand(sw1))
+                        forward_operands = (*_shared_operand(source), *(shared_w1 or weight_operand(sw1)))
                     if shared_dgrad:
-                        caller.wait_event(ctx.shared_dgrad_ready)
                         dgrad_planes = shared_dgrad
                         for plane in dgrad_planes:
                             plane.record_stream(caller)
@@ -599,7 +606,7 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
 
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
-        weight_grad_dtype=None, weight_grad_out=None, return_counts=True):
+        weight_grad_dtype=None, weight_grad_out=None, return_counts=True, prepared_shared=None):
     runtime = buffer._runtime
     with buffer._lock:
         runtime.ensure_alive()
@@ -623,13 +630,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             for operand, shape in zip(prepared, shapes):
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
-        shared = validate_shared(buffer, sw1, sw2, match)
-        prepared_shared = getattr(prepared, "shared", None)
-        if prepared_shared is not None:
+        shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
+        bundled_shared = getattr(prepared, "shared", None)
+        if bundled_shared is not None:
+            if prepared_shared is not None:
+                raise ValueError("Supply shared weights in either prepared_weights or prepared_shared_weights")
             if (not shared or not buffer.flexbal or not buffer.fuse_shared_and_redispatch
                     or buffer.shared_precision != "mxfp8" or buffer._shared_weight_quant != "2d"):
                 raise ValueError("Prepared shared weights require fused FlexBal with native 2D MXFP8 shared weights")
-            prepared_shared.validate(sw1, sw2)
+            bundled_shared.validate(sw1, sw2)
+            prepared_shared = bundled_shared
         inputs = (x, ids, p, w1, w2, *shared)
         input_storage = {t.untyped_storage().data_ptr() for t in inputs}
         if prepared_shared is not None:

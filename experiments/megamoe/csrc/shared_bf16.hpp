@@ -38,7 +38,7 @@ struct SharedBF16Launch {
                     "Incomplete shared MXFP8 expert state");
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
-        CheckTensor(w2, 3, "shared_l2_weights");
+        TORCH_CHECK(w2.defined() && w2.dim() == 3, "shared_l2_weights must be 3D");
         const int64_t f = w2.size(2);
         TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2, "shared expert width must be a multiple of 64");
         auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
@@ -92,8 +92,11 @@ struct SharedBF16Launch {
         args.recompute = recompute;
         args.useRoutedQuantizedInput = useRoutedQuantizedX || useRoutedQuantizedDy;
         args.x = input(0, {m, h}, "shared X");
-        args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
-        args.w2 = input(2, {1, h, f}, "shared_l2_weights");
+        // The weight slots carry shape metadata in MXFP8 mode. The GEMMs consume the MX pairs below.
+        if (!mx) {
+            args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
+            args.w2 = input(2, {1, h, f}, "shared_l2_weights");
+        }
         args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
         if (!mx || backward) args.activation = temp({m, f});
         if (backward) {
