@@ -151,7 +151,9 @@ def run_shared_mx_reference(
     x_feature = feature_quant(x)
     gate_up = torch.cat([mx_matmul(x_feature, quant(weight)) for weight in (gate_weight, up_weight)], dim=-1)
     # Fused shared forward and dW2 use the same BF16-rounded hidden activation.
-    hp = _forward_swiglu(gate_up, limit).bfloat16()
+    # The unclipped device path uses an explicit higher-precision division mode.
+    activation = _forward_swiglu if limit > 0 else _swiglu_fp32
+    hp = activation(gate_up, limit).bfloat16()
     forward_hp = hp
     if forward_activation is not None:
         gate, up = gate_up.float().chunk(2, dim=-1)

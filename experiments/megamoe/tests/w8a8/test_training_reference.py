@@ -306,6 +306,9 @@ def test_shared_reference_uses_fused_activation_for_down_and_dw2(monkeypatch):
     )
     assert y.item() == 10.0 and dw2.item() == 6.0
 
+    y, _, _, dw2 = reference.run_shared_mx_reference(x, w1, w2, dy, 0.0, weight_quant=quant)
+    assert y.item() == 119.5 and dw2.item() == 239.0
+
 
 @pytest.mark.parametrize("legacy_binding", [False, True])
 def test_shared_clipped_grad_standalone_cann_operands(monkeypatch, legacy_binding):
