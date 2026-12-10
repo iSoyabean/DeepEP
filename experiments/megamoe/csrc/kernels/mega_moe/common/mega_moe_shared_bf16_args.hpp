@@ -2,6 +2,12 @@
 #pragma once
 #include <cstdint>
 
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+#define MEGAMOE_SHARED_HD __host_aicore__
+#else
+#define MEGAMOE_SHARED_HD
+#endif
+
 namespace MegaMoeImpl {
 struct SharedMXPair {
     uint64_t data, scale;
@@ -25,4 +31,16 @@ struct SharedBF16Args {
     uint64_t waveFlags;
     uint32_t fp32WeightGrad;
 };
+
+MEGAMOE_SHARED_HD constexpr uint64_t SharedBackwardWaveCounters(const SharedBF16Args& args)
+{
+    if (!args.f) return 0;
+    // MX weights have no BF16 address; routed MX dY is installed on-device.
+    const uint64_t rows = args.mxDy.data || args.useRoutedQuantizedInput
+                              ? kMxSharedBackwardRows : kBf16SharedDownRows;
+    const uint64_t groups = (uint64_t(args.m) + rows - 1) / rows;
+    return (args.useRoutedQuantizedInput ? 3 : 2) * groups;
+}
 }  // namespace MegaMoeImpl
+
+#undef MEGAMOE_SHARED_HD

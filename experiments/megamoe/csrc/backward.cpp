@@ -578,11 +578,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const bool has_replay_flags = a.shared.f || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
-    const bool routedSharedDy = a.shared.useRoutedQuantizedInput;
-    const int64_t sharedGroupRows = a.shared.mxDy.data || routedSharedDy ? MegaMoeImpl::kMxSharedBackwardRows
-                                                                         : MegaMoeImpl::kBf16SharedDownRows;
-    const int64_t sharedCounters =
-        balance_map && a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
+    const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;
