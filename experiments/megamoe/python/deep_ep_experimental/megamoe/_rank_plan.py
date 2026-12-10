@@ -67,9 +67,76 @@ class Invocation:
 
 
 @dataclass(frozen=True, eq=False)
+class _PlanDiagnosticView:
+    _body: PlanBody
+    _producer: object | None = None
+    _ready: object | None = None
+
+    def _acquire(self, value):
+        if value.device.type == "cpu" or (self._producer is None and self._ready is None):
+            return
+        import torch
+
+        reader = torch.npu.current_stream(value.device)
+        if reader != self._producer:
+            if self._ready is not None:
+                reader.wait_event(self._ready)
+            else:
+                reader.wait_stream(self._producer)
+            value.record_stream(reader)
+
+    def _copy(self, value):
+        self._acquire(value)
+        return value.detach().clone()
+
+    @property
+    def spec(self):
+        return self._body.spec
+
+    @property
+    def fixed_owner(self):
+        return self._body.fixed_owner
+
+    @property
+    def mapping(self):
+        return self._copy(self._body.mapping)
+
+    @property
+    def status(self):
+        return self._copy(self._body.status)
+
+    @property
+    def logical_counts(self):
+        return self._copy(self._body.logical_counts)
+
+    @property
+    def snapshot(self):
+        self._acquire(self._body.status)
+        return self._body.snapshot
+
+    @property
+    def physical_ids(self):
+        return self._copy(self._body.physical_ids)
+
+    @property
+    def is_identity(self):
+        self._acquire(self._body.status)
+        return self._body.is_identity
+
+
+@dataclass(frozen=True, eq=False)
 class PlanDiagnostics:
-    body: PlanBody
-    physical_counts: Tensor
+    _body: PlanBody
+    _physical_counts: Tensor
+    _producer: object | None = None
+
+    @property
+    def body(self):
+        return _PlanDiagnosticView(self._body, self._producer)
+
+    @property
+    def physical_counts(self):
+        return self.body._copy(self._physical_counts)
 
     @property
     def snapshot(self):

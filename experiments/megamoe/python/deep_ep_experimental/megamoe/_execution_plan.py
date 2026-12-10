@@ -1,12 +1,14 @@
 """Host validation and device binding for test-only explicit FlexBal plans."""
 
 import hashlib
+from contextlib import nullcontext
 from dataclasses import astuple, dataclass
+from weakref import WeakValueDictionary
 
 import numpy as np
 import torch
 
-from ._rank_plan import EXPLICIT_IDS, PlanBody, PlanSpec, group_ranks
+from ._rank_plan import EXPLICIT_IDS, PlanBody, PlanSpec, _PlanDiagnosticView, group_ranks
 from .balancing_plan import _readonly
 from .validation import collective_check
 
@@ -156,10 +158,24 @@ class ReplayBinding:
     control: str
     group: object
     rank: int
-    logical_ids: torch.Tensor
-    body: PlanBody
-    versions: tuple[int, ...]
-    ready: object
+    _logical_ids: torch.Tensor
+    _execution_body: PlanBody
+    _versions: tuple[int, ...]
+    _logical_inputs: WeakValueDictionary
+    _producer: object
+    _ready: object
+
+    @property
+    def body(self):
+        return _PlanDiagnosticView(self._execution_body, self._producer, self._ready)
+
+    @property
+    def logical_ids(self):
+        """Return a fresh launch input when the original logical tensor is no longer needed."""
+        with torch.inference_mode(False):
+            ids = self.body._copy(self._logical_ids)
+        self._logical_inputs[id(ids), ids._version] = ids
+        return ids
 
     @classmethod
     def prepare(cls, mode, group, snapshot, logical_ids, rank, stream, *, control="online"):
@@ -169,38 +185,49 @@ class ReplayBinding:
             raise ValueError("Independent weight control requires replay mode")
         if group is not None and (group_ranks(group) != snapshot.spec.group_ranks or group.rank() != rank):
             raise ValueError("Execution plan binding requires the ordered group and its local rank")
+        source_version = logical_ids._version
         local = _routes(logical_ids.detach().cpu().numpy(),
-                        (snapshot.spec.source_tokens, snapshot.spec.topk), "local logical IDs")
+                        (snapshot.spec.source_tokens, snapshot.spec.topk), "local logical IDs").copy()
         if ordered_i32_digest(local) != snapshot.logical_shard_digests[rank]:
             raise ValueError("Local logical IDs do not match this rank's archive shard")
         status = np.any(snapshot.copies >= 0, axis=1).astype(np.int32)
         values = snapshot.physical_ids[rank], snapshot.physical_to_logical, status, snapshot.source_counts
-        tensors = tuple(torch.from_numpy(array.copy()).to(logical_ids.device) for array in values)
+        # Both the executor's logical inputs and physical metadata own their storage.
+        # Record readiness on the stream used for the actual copies.
+        on_producer = nullcontext() if logical_ids.device.type == "cpu" else torch.npu.stream(stream)
+        with torch.inference_mode(False), on_producer:
+            logical = torch.from_numpy(local).to(logical_ids.device)
+            tensors = tuple(torch.from_numpy(array.copy()).to(logical_ids.device) for array in values)
+            ready = stream.record_event()
         body = PlanBody(snapshot.spec, *tensors, lambda: snapshot)
-        versions = tuple(t._version for t in (logical_ids, *tensors))
-        return cls(mode, control, group, rank, logical_ids, body, versions, stream.record_event())
+        logical_inputs = WeakValueDictionary({(id(logical_ids), source_version): logical_ids})
+        return cls(mode, control, group, rank, logical, body, tuple(t._version for t in tensors),
+                   logical_inputs, stream, ready)
 
     def check(self, buffer, ids, local_error=None):
         if local_error is not None:
             collective_check(self.group, "FlexBal execution plan", local_error)
             return
-        spec = self.body.spec
+        body = self._execution_body
+        spec = body.spec
         error, signature = None, None
         try:
             if spec != buffer._plan_spec(ids.shape[0], EXPLICIT_IDS):
                 raise ValueError("Execution plan and buffer spec differ")
             if self.rank != buffer._runtime.rank:
                 raise ValueError("Execution plan is bound to a different source rank")
-            if ids is not self.logical_ids:
+            if self._logical_inputs.get((id(ids), ids._version)) is not ids:
+                if any(value is ids for value in self._logical_inputs.values()):
+                    raise ValueError("Execution plan tensors were changed after validation")
                 raise ValueError("Execution plan is bound to a different logical tensor")
-            values = (ids, self.body.physical_ids, self.body.mapping, self.body.status, self.body.logical_counts)
-            if tuple(value._version for value in values) != self.versions:
+            values = (body.physical_ids, body.mapping, body.status, body.logical_counts)
+            if tuple(value._version for value in values) != self._versions:
                 raise ValueError("Execution plan tensors were changed after validation")
-            if self.mode == "replay" and buffer.flexbal_fixed_owner and np.any(self.body.snapshot.copies >= 0):
+            if self.mode == "replay" and buffer.flexbal_fixed_owner and np.any(body.snapshot.copies >= 0):
                 raise ValueError("A fixed-owner buffer cannot replay guest assignments")
             if self.control == "independent" and not hasattr(buffer._balance, "publish_and_acquire_weights"):
                 raise ValueError("Independent replay requires a wheel with the weight rendezvous kernel")
-            signature = (self.mode, self.control, astuple(spec), self.body.snapshot.digest, buffer.dispatch_bf16, buffer._udma_stages,
+            signature = (self.mode, self.control, astuple(spec), body.snapshot.digest, buffer.dispatch_bf16, buffer._udma_stages,
                          buffer.flexbal_proportional, buffer.flexbal_fixed_owner, buffer.flexbal_owner_push,
                          buffer.fuse_shared_and_redispatch)
         except (AttributeError, RuntimeError, ValueError) as exc:

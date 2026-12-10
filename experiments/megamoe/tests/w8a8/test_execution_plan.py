@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from types import SimpleNamespace
 import threading
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -13,7 +14,9 @@ import torch.multiprocessing as mp
 
 from deep_ep_experimental.megamoe import _w8a8_flexbal as flexbal
 from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, explicit_snapshot
-from deep_ep_experimental.megamoe._rank_plan import EXPLICIT_IDS, Invocation, PlanSpec
+from deep_ep_experimental.megamoe._rank_plan import (
+    EXPLICIT_IDS, DeviceRankPlan, Invocation, PlanDiagnostics, PlanSpec, _PlanDiagnosticView,
+)
 from experiments.megamoe.tests.w8a8.flexbal_reference import ordered_physical_ids, owner_gradients, physical_inputs
 
 
@@ -88,6 +91,16 @@ def _group_worker(rank, path):
                                      flexbal_proportional=True, flexbal_fixed_owner=False,
                                      flexbal_owner_push=False, fuse_shared_and_redispatch=False)
             binding.check(buffer, local)
+            view = binding.body
+            alias = view.mapping
+            alias.fill_(-1)
+            alias.data.fill_(-2)
+            view.physical_ids.data.fill_(-1)
+            view.status.fill_(-2)
+            view.logical_counts.data.zero_()
+            assert torch.equal(binding.body.mapping, torch.from_numpy(mapping))
+            assert torch.equal(binding.body.physical_ids, torch.from_numpy(physical[own_rank]))
+            binding.check(buffer, local)
 
             inputs = dict(ids=torch.from_numpy(logical).flatten(0, 1),
                           w1=torch.full((1, 1), rank), w2=torch.full((1, 1), rank * 10))
@@ -110,10 +123,29 @@ def _group_worker(rank, path):
             disagree = ReplayBinding.prepare("replay", group, other, local, own_rank, stream)
             with pytest.raises(ValueError, match="ranks disagree"):
                 disagree.check(buffer, local)
+
+            original = ref(local)
+            del local
+            assert original() is None
+            replacement = binding.logical_ids
+            binding.check(buffer, replacement)
+            different_route = torch.full_like(replacement, 1 - own_rank) if own_rank else replacement
+            with pytest.raises(ValueError, match="bound to a different logical tensor"):
+                binding.check(buffer, different_route)
             if own_rank:
-                local.add_(0)
+                replacement.add_(0)
             with pytest.raises(ValueError, match="changed after validation"):
-                binding.check(buffer, local)
+                binding.check(buffer, replacement)
+            replacement = binding.logical_ids
+            replacement.data.fill_(-1)
+            assert torch.equal(binding.logical_ids, torch.from_numpy(logical[own_rank]))
+            binding.check(buffer, replacement)
+            # Deliberately corrupt a trusted internal producer to exercise the
+            # collective version gate even though public views cannot do so.
+            if own_rank:
+                binding._execution_body.physical_ids[0, 0] = -1
+            with pytest.raises(ValueError, match="changed after validation"):
+                binding.check(buffer, replacement)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -124,14 +156,23 @@ def test_subgroup_preflight_and_reference_use_global_rank_endpoints(tmp_path):
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
-def test_repeated_body_saves_routes_and_mapping_across_backward_order(monkeypatch, interleaved):
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("online_plan", [False, True])
+def test_repeated_body_saves_routes_and_mapping_across_backward_order(monkeypatch, interleaved, retain, online_plan):
     spec, logical, physical, mapping = _case()
-    body_a = ReplayBinding.prepare("replay", None, explicit_snapshot(spec, logical, physical, mapping),
-                                   torch.from_numpy(logical[0]), 0, SimpleNamespace(record_event=object)).body
     swapped = physical.copy()
     swapped[0, 0], swapped[0, 1] = physical[0, 1], physical[0, 0]
-    body_b = ReplayBinding.prepare("replay", None, explicit_snapshot(spec, logical, swapped, mapping),
-                                   torch.from_numpy(logical[0]), 0, SimpleNamespace(record_event=object)).body
+
+    def prepare(ids):
+        if online_plan:
+            scratch = torch.zeros(64, dtype=torch.int32)
+            pids = scratch[:2].reshape(2, 1).copy_(torch.from_numpy(ids[0]))
+            shared_map = scratch[8:12].reshape(2, 2).copy_(torch.from_numpy(mapping))
+            return DeviceRankPlan(pids, shared_map, scratch[16:], spec.home, spec.max_recv_tokens).body(spec)
+        return ReplayBinding.prepare("replay", None, explicit_snapshot(spec, logical, ids, mapping),
+                                     torch.from_numpy(logical[0]), 0, SimpleNamespace(record_event=object))._execution_body
+
+    body_a, body_b = prepare(physical), prepare(swapped)
     x = torch.ones((2, 64), dtype=torch.bfloat16, requires_grad=True)
     p = torch.ones((2, 1), dtype=torch.bfloat16, requires_grad=True)
     w1 = torch.ones((1, 128, 64), dtype=torch.bfloat16, requires_grad=True)
@@ -149,7 +190,7 @@ def test_repeated_body_saves_routes_and_mapping_across_backward_order(monkeypatc
         return state, (), allocations
 
     def backward(dy, probs, dispatched, scales, routes, offsets, *args, balance_map, balance_epoch, **kwargs):
-        calls.append((routes[:, 0].tolist(), balance_map.data_ptr(), offsets.tolist(), balance_epoch))
+        calls.append((routes[:, 0].tolist(), balance_map.data_ptr(), balance_map.tolist(), offsets.tolist(), balance_epoch))
         return dy, torch.zeros_like(p), torch.zeros_like(w1), torch.zeros_like(w2), None
 
     monkeypatch.setattr(flexbal, "_launch_forward", launch)
@@ -166,26 +207,58 @@ def test_repeated_body_saves_routes_and_mapping_across_backward_order(monkeypatc
     pending = {}
     retired = []
 
-    def retire(sequence):
-        y = pending.pop(sequence)
-        torch.autograd.grad(y, (x, p, w1, w2), torch.ones_like(y))
+    def retire(sequence, keep=False):
+        y = pending[sequence] if keep else pending.pop(sequence)
+        torch.autograd.grad(y, (x, p, w1, w2), torch.ones_like(y), retain_graph=keep)
+        if keep:
+            assert y.grad_fn.saved_tensors[8].data_ptr() == body_a.mapping.data_ptr()
+        else:
+            with pytest.raises(RuntimeError, match="saved tensors"):
+                y.grad_fn.saved_tensors
         retired.append(sequence)
 
+    diagnostics = []
     for sequence, body in enumerate((body_a, body_b, body_a)):
-        owner.last_plan = body
         invocation = Invocation(body)
-        y, _ = flexbal.W8A8Function.apply(owner, 0, x, body.physical_ids, p, w1, w2, torch.empty_like(x),
-                                         None, None, invocation, sequence)
+        y, counts = flexbal.W8A8Function.apply(owner, 0, x, body.physical_ids, p, w1, w2, torch.empty_like(x),
+                                              None, None, invocation, sequence)
+        owner.last_plan = PlanDiagnostics(body, counts)
+        diagnostics.append(owner.last_plan)
+        for previous in diagnostics:
+            previous.body.mapping.data.fill_(-2)
+            previous.body.physical_ids.fill_(-1)
+            previous.body.status.data.fill_(-2)
+            previous.body.logical_counts.zero_()
+            previous.physical_counts.data.zero_()
+        assert counts.tolist() == [2, 0]
         pending[sequence] = y
+        if retain and sequence == 1:
+            retire(0, keep=True)
         if interleaved and sequence == 1:
             retire(0)
     for sequence in sorted(pending, reverse=not interleaved):
         retire(sequence)
-    assert retired == ([0, 1, 2] if interleaved else [2, 1, 0])
-    for epoch, (routes, ptr, offsets, generation) in enumerate(calls, start=1):
+    assert retired == ([0] if retain else []) + ([0, 1, 2] if interleaved else [2, 1, 0])
+    for epoch, (routes, ptr, actual_map, offsets, generation) in enumerate(calls, start=1):
         source = retired[epoch - 1]
         expected_body = body_b if source == 1 else body_a
         assert routes == expected_body.physical_ids.flatten().tolist()
         assert ptr == expected_body.mapping.data_ptr()
+        assert actual_map == mapping.tolist()
         assert offsets == [0, 2, 2]
         assert generation == epoch
+
+
+@pytest.mark.parametrize("use_event", [False, True])
+def test_diagnostic_clone_acquires_producer_on_the_reading_stream(monkeypatch, use_event):
+    calls = []
+    producer, event = object(), object()
+    reader = SimpleNamespace(wait_stream=lambda stream: calls.append(("stream", stream)),
+                             wait_event=lambda ready: calls.append(("event", ready)))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _: reader), raising=False)
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu"), record_stream=lambda s: calls.append(("record", s)),
+                             detach=lambda: SimpleNamespace(clone=lambda: calls.append("clone")))
+    view = _PlanDiagnosticView(SimpleNamespace(mapping=tensor), producer, event if use_event else None)
+    assert calls == []
+    _ = view.mapping
+    assert calls == [("event", event) if use_event else ("stream", producer), ("record", reader), "clone"]

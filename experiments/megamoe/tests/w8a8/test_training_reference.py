@@ -1132,14 +1132,25 @@ def test_flexbal_uses_selected_plan_and_preserves_rendezvous(monkeypatch, return
 
     spec = _rank_plan.PlanSpec((0, 1), 2, 1, 1, 1, 2, 2, _rank_plan.STABLE_ORDINAL)
     logical_counts = torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
-    body = _rank_plan.PlanBody(spec, ids, ids, ids, logical_counts, lambda: None)
+    body = _rank_plan.PlanBody(spec, ids.clone(), ids.clone(), ids.clone(), logical_counts, lambda: None)
     replay_body = _rank_plan.PlanBody(spec, ids.clone(), ids.clone(), ids.clone(), 2 * logical_counts, lambda: None)
     binding = None if mode == "online" else SimpleNamespace(
         mode="replay" if mode == "independent" else mode,
-        control="independent" if mode == "independent" else "online", body=replay_body, ready="replay-ready",
+        control="independent" if mode == "independent" else "online", _execution_body=replay_body,
+        _logical_ids=ids.clone(), _ready="replay-ready",
         check=lambda *args: launches.append("plan-check"),
     )
     effective = replay_body if mode in ("replay", "independent") else body
+    if binding is not None:
+        ids.data.fill_(-1)
+    cloned = []
+    clone = torch.Tensor.clone
+
+    def record_clone(tensor, *args, **kwargs):
+        cloned.append(tensor.data_ptr())
+        return clone(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", record_clone)
     monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: SimpleNamespace(body=lambda _: body))
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
@@ -1150,13 +1161,18 @@ def test_flexbal_uses_selected_plan_and_preserves_rendezvous(monkeypatch, return
         launches.append("forward")
         return (SimpleNamespace(counts=torch.empty(2, dtype=torch.int32)),)
     monkeypatch.setattr(op, "_launch_forward", launch)
+    def rank_plan(logical, *args, **kwargs):
+        assert logical is (ids if binding is None else binding._logical_ids)
+        assert torch.count_nonzero(logical) == 0
+        launches.append("plan")
+
     buffer = SimpleNamespace(
         hidden=64, intermediate_hidden=64, num_experts=2, num_shared_experts=0,
         num_topk=1, num_max_tokens_per_rank=2, _device=x.device, _lock=threading.Lock(),
         _sequence=0, _prepare=lambda *args, **kwargs: None, _plan_spec=lambda _: spec, max_recv_tokens=2,
         _runtime=SimpleNamespace(rank=0, world_size=2, ensure_alive=lambda: None, use_caller_stream=lambda: caller),
         _balance=SimpleNamespace(rank_outputs=lambda *args: (launches.append("allocate-plan") or ids, ids, ids),
-                                 rank_plan=lambda *args, **kwargs: launches.append("plan"),
+                                 rank_plan=rank_plan,
                                  publish_and_acquire_weights=lambda: launches.append("rendezvous")),
         _symmetric_weight_range=object(), _symmetric_weight_addresses=lambda _: (1, 2, 3, 4),
         _weight_stream=stream, flexbal=True, fuse_shared_and_redispatch=False,
@@ -1168,9 +1184,13 @@ def test_flexbal_uses_selected_plan_and_preserves_rendezvous(monkeypatch, return
     producer_ready = ["registered-0", "registered-1"] if registered else []
     control = ["rendezvous"] if mode == "independent" else ["allocate-plan", "plan"]
     quantization = [] if registered else ["weight-wait"]
-    ready = ["replay-ready"] if effective is replay_body else []
-    assert launches == [*checked, *producer_ready, *control, *quantization, *ready, "forward"]
-    assert buffer.last_plan.body is effective
+    ready = ["replay-ready"] if binding is not None else []
+    assert launches == [*checked, *producer_ready, *ready, *control, *quantization, "forward"]
+    assert not cloned
+    diagnostic_counts = buffer.last_plan.body.logical_counts
+    assert torch.equal(diagnostic_counts, effective.logical_counts)
+    assert diagnostic_counts.data_ptr() != effective.logical_counts.data_ptr()
+    assert cloned == [effective.logical_counts.data_ptr()]
     expected = [6] if effective is replay_body else [3]
     assert (count.tolist() if return_counts else count) == (expected if return_counts else None)
     if with_stats:

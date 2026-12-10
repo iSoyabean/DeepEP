@@ -692,7 +692,11 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
             before_plan = caller.record_event() if enqueue_weights else None
             independent = execution_plan is not None and execution_plan.control == "independent"
-            online_outputs = _publish_and_acquire_weights(buffer, ids, timer_capture is not None, independent)
+            planner_ids = ids
+            if execution_plan is not None:
+                caller.wait_event(execution_plan._ready)
+                planner_ids = execution_plan._logical_ids
+            online_outputs = _publish_and_acquire_weights(buffer, planner_ids, timer_capture is not None, independent)
             if enqueue_weights:
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
@@ -714,8 +718,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     weights_ready = stream.record_event()
             forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
             if execution_plan is not None and execution_plan.mode == "replay":
-                caller.wait_event(execution_plan.ready)
-                body = execution_plan.body
+                body = execution_plan._execution_body
             else:
                 physical, mapping, workspace = online_outputs
                 online = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
@@ -749,7 +752,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if invocation is not None:
             invocation.physical_counts = counts
             buffer._sequence += 1
-            buffer.last_plan = PlanDiagnostics(body, invocation.physical_counts)
+            buffer.last_plan = PlanDiagnostics(body, invocation.physical_counts, caller)
             if return_counts or stats is not None:
                 # Public counts are logical, including rows executed by guest slots.
                 totals = body.logical_counts
