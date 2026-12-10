@@ -107,6 +107,7 @@ class SymmBuffer:
         _extra_symmetric_bytes: int = 0,
         _external_buffers=(),
         udma_stages: int | None = None,
+        _reserve_replica_weight_qps: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -116,7 +117,7 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         error = None
-        udma_qps = 0
+        udma_qps = token_qps = 0
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
@@ -167,7 +168,11 @@ class SymmBuffer:
                 get_qps = getattr(_extension(), "training_udma_qps", None)
                 if get_qps is None:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
-                udma_qps = int(get_qps())
+                token_qps = int(get_qps())
+                udma_qps = token_qps
+                if _reserve_replica_weight_qps and not _external_buffers and udma_stages & 1:
+                    # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
+                    udma_qps = max(token_qps, min(2 * token_qps, 56))
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -228,6 +233,7 @@ class SymmBuffer:
         self.ranks_per_node = ranks_per_node
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
+        self._replica_weight_udma = udma_qps > token_qps
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type

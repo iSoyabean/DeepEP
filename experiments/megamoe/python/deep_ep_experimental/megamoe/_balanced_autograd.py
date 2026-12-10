@@ -25,7 +25,7 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
             descriptor = owner._balance.make_forward_descriptor(
                 physical_map, ready, stream_weights=False, peer_home_weights=peer_home_weights
             )
-        elif direct_home and owner.fuse_shared_and_redispatch:
+        elif direct_home and owner.fuse_shared_and_redispatch and not getattr(owner._buffer, "_replica_weight_udma", False):
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready, stream_weights=True)
         else:
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
@@ -47,8 +47,9 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             error = str(failure)
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
-    if call.has_replicas and call.peer_home_weights is None and not (call.direct_home and shared_weights):
-        if call.execution is None:
+    pulls_weights = getattr(b, "_replica_weight_udma", False)
+    if call.has_replicas and call.peer_home_weights is None and (pulls_weights or not (call.direct_home and shared_weights)):
+        if call.execution is None and not pulls_weights:
             owner._balance.publish_weights(w1, w2)
         else:
             owner._balance.publish_weights(w1, w2, physical_map)

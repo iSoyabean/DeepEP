@@ -117,6 +117,18 @@ private:
         return false;
 #endif
     }
+    __aicore__ inline uint32_t ForwardReplicaWeightWorkers() const
+    {
+#ifdef DEEPEP_MEGAMOE_UDMA
+        const auto& t = *params_.tilingData;
+        const MegaMoeReplicaForward::Descriptor descriptor(params_.replicaDescriptor);
+        if ((t.udmaStages & MegaMoeTransport::ForwardDispatch) && t.udmaQps > blockNum_ &&
+            descriptor.ready != nullptr && descriptor.inboxReadyOffset == 0 && descriptor.peerHomeWeights == nullptr)
+            return Min(blockNum_, t.udmaQps - blockNum_);
+#endif
+        return 0U;
+    }
+
     __aicore__ inline uint32_t ForwardQueue() const
     {
         return TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
@@ -1310,31 +1322,44 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
             MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
                 k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
+            const auto weightWorkers = ForwardReplicaWeightWorkers();
+#ifdef DEEPEP_MEGAMOE_UDMA
+            MegaMoeReplicaForward::AsyncGetService asyncWeights(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers,
+                waveFirst_.expert, params_.tilingData->replicaWeightOffset, timer_);
+#endif
+            const auto weightsPending = [&]() __aicore__ {
+                if (weightWorkers == 0U) return replicaCopies.Pending() || downWeights.Pending() || push.Pending();
+#ifdef DEEPEP_MEGAMOE_UDMA
+                return asyncWeights.Pending();
+#else
+                return false;
+#endif
+            };
+            const auto progressWeights = [&]() __aicore__ {
+#ifdef DEEPEP_MEGAMOE_UDMA
+                if (weightWorkers != 0U)
+                    return asyncWeights.Step(bf16WinRankAddr[rankId_], params_.bGmAddr, params_.b2GmAddr);
+#endif
+                const bool advanced = push.Step(bf16WinRankAddr);
+                return replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                          params_.tilingData->replicaWeightOffset) ||
+                       downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
+                                        params_.tilingData->replicaWeightOffset) || advanced;
+            };
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
-                if (params_.tilingData->shared.w1) {
-                    push.Step(bf16WinRankAddr);
-                    if (!replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                            params_.tilingData->replicaWeightOffset)) {
-                        downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                         params_.tilingData->replicaWeightOffset);
-                    }
-                }
+                if (params_.tilingData->shared.w1 || weightWorkers != 0U) progressWeights();
             }
             ForwardCombinePendingPeers pendingPeers{};
             bool preferCombine = true;
-            while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending() ||
-                   downWeights.Pending() || push.Pending()) {
+            while (dispatch.valid || hasCombine || waveCompletion_.pending || weightsPending()) {
                 bool progressed = PollDownCompletion();
-                if (push.Step(bf16WinRankAddr)) progressed = true;
                 // Progress weight transfers even when Dispatch is blocked by
                 // an X ring slot whose consumer is waiting for these weights.
                 // One bounded copy never waits on an AIC or another worker.
-                if (replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                       params_.tilingData->replicaWeightOffset) ||
-                    downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
-                                     params_.tilingData->replicaWeightOffset)) {
+                if (progressWeights()) {
                     progressed = true;
                     // GMM2 has one completion credit per AIC/AIV1 pair; do not
                     // hold it throughout a sequence of replica copies.
