@@ -304,14 +304,21 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
 }
 
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
-                   bool weight_before_gmm2, int ranks_per_node)
+                   bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages, uint32_t udma_qps)
     : address_(address),
       bytes_(bytes),
       rank_(rank),
       world_size_(world_size),
       weight_before_gmm2_(weight_before_gmm2),
-      ranks_per_node_(ranks_per_node)
+      ranks_per_node_(ranks_per_node),
+      udma_stages_(udma_stages),
+      udma_qps_(udma_qps)
 {
+    TORCH_CHECK(udma_stages <= 31U && (!udma_stages || (weight_before_gmm2 && udma_qps > 0U)),
+                "invalid BF16 training transport");
+#ifndef DEEPEP_MEGAMOE_UDMA
+    TORCH_CHECK(udma_stages == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
+#endif
     TORCH_CHECK(address != 0 && bytes > 0 && bytes % kDeviceLargePageBytes == 0, "invalid borrowed training window");
     TORCH_CHECK(rank >= 0 && rank < world_size && world_size <= 1024, "invalid training rank/world size");
     TORCH_CHECK(
@@ -346,6 +353,8 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
                   "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
+    tiling.udmaStages = udma_stages_;
+    tiling.udmaQps = udma_qps_;
     tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
     const auto host =
         MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,

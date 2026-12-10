@@ -27,6 +27,12 @@
 #ifndef DEEPEP_MEGA_MOE_BF16_BACKWARD_CATLASS_IMPL_HPP
 #define DEEPEP_MEGA_MOE_BF16_BACKWARD_CATLASS_IMPL_HPP
 
+#include "../common/mega_moe_transport.hpp"
+#include "../common/mega_moe_udma_qp.hpp"
+#include "../common/mega_moe_bf16_peer_row_view.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
+#include "../../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 #include <type_traits>
 #include <new>
 
@@ -726,6 +732,41 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
     const uint32_t first = (mm.blockIdx < startBlockIdx ? mm.blockIdx + mm.blockNum : mm.blockIdx) - startBlockIdx;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine) {
+            if (mm.subBlockIdx == 0) {
+                const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
+                MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
+                                                   band.start, band.count);
+                const uint32_t rank = params.tilingData->rankId, world = params.tilingData->epWorldSize;
+                const uint32_t experts = params.tilingData->expertPerRank;
+                const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+                    reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
+                const auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
+                const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
+                    mm.blockIdx, rank, world, params.tilingData->dispatchRanksPerNode, mm.blockNum);
+                const uint32_t rowBytes = n * sizeof(bfloat16_t);
+                MegaMoeBF16Impl::VisitCanonicalPeerRows(
+                    prefix, world, experts, expertIdx, band.start, band.start + band.count,
+                    [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
+                        const uint64_t dstRow =
+                            uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;
+                        auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
+                        auto* src = dxBase + uint64_t(row) * rowBytes;
+                        if (peer != rank) {
+                            MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                        } else {
+                            MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
+                                                        mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
+                        }
+                    });
+            }
+            startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
+            return;
+        }
+    }
+#endif
     for (uint32_t index = first; index < loops; index += mm.blockNum) {
         const auto coord = scheduler.GetBlockCoord(index);
         auto shape = scheduler.GetActualBlockShape(coord);

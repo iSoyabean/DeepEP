@@ -15,7 +15,14 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_transport.hpp"
+#include "common/mega_moe_udma_qp.hpp"
+#include "common/mega_moe_forward_combine_peers.hpp"
 #include "stage/mega_moe_combine_send.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
+#include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#include "../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 #include "tla/layout.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16.hpp"
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
@@ -99,7 +106,22 @@ private:
     __aicore__ inline bool NextDownCompletion(MegaMoeBF16Impl::Wave::Cursor& cursor, uint32_t& groups,
                                               uint32_t& startBlock, WaveSlice& slice);
     __aicore__ inline bool PollDownCompletion();
-    __aicore__ inline void CombineSlice(const WaveSlice& slice, uint64_t scratchRow);
+    __aicore__ inline void CombineSlice(const WaveSlice& slice, uint64_t scratchRow,
+                                       ForwardCombinePendingPeers& pending);
+    __aicore__ inline bool DeferForwardCombine() const
+    {
+#ifdef DEEPEP_MEGAMOE_UDMA
+        return (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+               ForwardCombinePendingPeers::CanDefer(worldSize_);
+#else
+        return false;
+#endif
+    }
+    __aicore__ inline uint32_t ForwardQueue() const
+    {
+        return TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                         params_.tilingData->dispatchRanksPerNode, blockNum_);
+    }
     template <uint32_t SaveMode, bool TransW>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
@@ -883,6 +905,31 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         savedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.workspaceInfo.ptrA) + savedRow * k_);
     }
     targetX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if (source != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
+        auto* dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
+        auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, params_.peermemInfo.payloadOffset);
+        const auto qp = ForwardQueue();
+        Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
+            MegaMoeUrma::GetForwardRows(dst + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
+                                       [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+        });
+        if (params_.workspaceInfo.ptrA) {
+            MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrA + savedRow * k_ * sizeof(bfloat16_t),
+                                        dst, uint64_t(rows) * k_ * sizeof(bfloat16_t), 0, 1,
+                                        x0.template ReinterpretCast<uint8_t>());
+        }
+        if (waveWeights_) {
+            auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
+                                                       nullptr, rows * sizeof(TopkWeightT), source, qp);
+            aclshmemx_udma_qp_quiet(source, qp);
+        }
+        return;
+    }
+#endif
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     uint32_t ping = 0;
@@ -1121,7 +1168,8 @@ __aicore__ inline bool MegaMoeBF16Forward<TopkWeightT>::PollDownCompletion()
 }
 
 template <typename TopkWeightT>
-__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveSlice& slice, uint64_t scratchRow)
+__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveSlice& slice, uint64_t scratchRow,
+                                                                    ForwardCombinePendingPeers& pending)
 {
     SyncFunc<HardEvent::S_MTE2>();
     const auto owned = GetBalancedTokenRange(slice.rows, blockIdx_, blockNum_);
@@ -1145,6 +1193,22 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
             input.SetGlobalBuffer(sliceOutput + (packedRow - slice.packed) * k_);
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t returnOffset = params_.peermemInfo.ptrD - params_.peermemInfo.ptrBase;
+#ifdef DEEPEP_MEGAMOE_UDMA
+            if (source != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
+                const auto rowBytes = k_ * sizeof(bfloat16_t);
+                auto* target = params_.peermemInfo.ptrD + remoteRow * rowBytes;
+                auto* payload = reinterpret_cast<GM_ADDR>(sliceOutput + (packedRow - slice.packed) * k_);
+                if (DeferForwardCombine()) {
+                    MegaMoeUrma::PutSpan<false>(target, payload, rows * rowBytes, source, ForwardQueue());
+                    if (worldSize_ > ForwardCombinePendingPeers::kWordBits) pending.Mark<true>(source);
+                    else pending.Mark<false>(source);
+                } else {
+                    MegaMoeUrma::PutSpan(target, payload, rows * rowBytes, source, ForwardQueue());
+                }
+                PollDownCompletion();
+                return;
+            }
+#endif
             output.SetGlobalBuffer(
                 reinterpret_cast<__gm__ bfloat16_t*>(GetRankWinAddrWithOffset(bf16WinRankAddr, source, returnOffset)) +
                 remoteRow * k_);
@@ -1258,6 +1322,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                     }
                 }
             }
+            ForwardCombinePendingPeers pendingPeers{};
             bool preferCombine = true;
             while (dispatch.valid || hasCombine || waveCompletion_.pending || replicaCopies.Pending() ||
                    downWeights.Pending() || push.Pending()) {
@@ -1287,10 +1352,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 if (ready && ((params_.tilingData->forwardSchedule == 0U && preferCombine) || !canDispatch)) {
                     const auto sent = combineCursor.wave;
                     if (timer_ != nullptr) timer_->SetWave(sent);
-                    CombineSlice(combine, scratch_.Row(sent, combineFirstRow, combine.packed));
+                    CombineSlice(combine, scratch_.Row(sent, combineFirstRow, combine.packed), pendingPeers);
                     hasCombine = NextWaveSlice(combineCursor, combineGroups, combine);
                     if (!hasCombine || sent != combineCursor.wave) {
                         combineFirstRow = combine.packed;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                        if (DeferForwardCombine()) {
+                            if (worldSize_ > ForwardCombinePendingPeers::kWordBits)
+                                MegaMoeUrma::DrainForwardPeers<true>(pendingPeers, ForwardQueue());
+                            else
+                                MegaMoeUrma::DrainForwardPeers<false>(pendingPeers, ForwardQueue());
+                        }
+#endif
                         if (scratch_.slotRows && waveCount_ - sent > MegaMoeImpl::kWaveScratchSlots) {
                             // Each sender retires its last DMA before Dispatch can overwrite this slot.
                             SyncFunc<HardEvent::MTE3_S>();

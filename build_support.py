@@ -400,6 +400,7 @@ def build_configuration(environment=None):
     result["megamoe"] = {
         "enabled": megamoe_enabled,
         "timer": timer == "ON",
+        "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
         "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
@@ -589,6 +590,7 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
+            f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '0')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",

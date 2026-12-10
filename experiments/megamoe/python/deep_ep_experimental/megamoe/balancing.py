@@ -149,6 +149,7 @@ class BalancedBF16Buffer:
         in_kernel_backward_restore: bool = True,
         zero_copy_home_weights: bool = False,
         external_vmm_buffers=(),
+        udma_stages: int | None = None,
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
@@ -216,6 +217,7 @@ class BalancedBF16Buffer:
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
             fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
+            udma_stages,
         )
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
@@ -245,6 +247,7 @@ class BalancedBF16Buffer:
             save_dispatched_x=save_dispatched_x and not (fuse_shared_and_redispatch and redispatch_x),
             _extra_symmetric_bytes=int(extra),
             _external_buffers=ext_descs,
+            udma_stages=udma_stages,
         )
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world

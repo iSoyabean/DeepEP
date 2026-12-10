@@ -66,6 +66,8 @@ def prepare_plan(b, bs, limit, save_type):
     if b._plan_key != key:
         native = require_native("BF16 MegaMoE")
         address = native.megamoe_workspace_address(b._runtime.native)
+        transport = (dict(udma_stages=b._udma_stages, udma_qps=b._udma_qps)
+                     if getattr(b, "_udma_stages", 0) else {})
         plan = _extension().BF16Plan(
             address,
             b._runtime.native.capacity,
@@ -74,6 +76,7 @@ def prepare_plan(b, bs, limit, save_type):
             b.x[:bs],
             b.need_grad,
             b.ranks_per_node,
+            **transport,
         )
         plan.prepare(
             bs,

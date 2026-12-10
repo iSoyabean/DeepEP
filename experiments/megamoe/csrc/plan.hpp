@@ -77,7 +77,7 @@ struct BackwardResult {
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
-             int ranks_per_node = 0);
+             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
 
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
@@ -153,6 +153,8 @@ private:
     c10::optional<c10::Stream> workspace_stream_;
     bool weight_before_gmm2_;
     int ranks_per_node_;
+    uint32_t udma_stages_;
+    uint32_t udma_qps_;
 
     int context_rank_ = -1;
     int context_world_size_ = -1;

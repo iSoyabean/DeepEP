@@ -81,18 +81,20 @@ PYBIND11_MODULE(_C, module)
     module.def(
         "create_megamoe_runtime",
         [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16,
-           const std::vector<std::tuple<uintptr_t, uint64_t, uintptr_t>>& external_buffers) {
+           const std::vector<std::tuple<uintptr_t, uint64_t, uintptr_t>>& external_buffers,
+           uint32_t udma_qps, bool udma_port_weighted_qps) {
             std::vector<deepep::ExternalBufferDesc> descs;
             descs.reserve(external_buffers.size());
             for (const auto& entry : external_buffers) {
                 descs.push_back({std::get<0>(entry), std::get<1>(entry), std::get<2>(entry)});
             }
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
-                                                     false, std::vector<uint8_t>{}, bf16, descs);
+                                                     false, std::vector<uint8_t>{}, bf16, descs, udma_qps, udma_port_weighted_qps);
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
         py::arg("bf16") = false,
         py::arg("external_buffers") = std::vector<std::tuple<uintptr_t, uint64_t, uintptr_t>>{},
+        py::arg("udma_qps") = 0U, py::arg("udma_port_weighted_qps") = false,
         py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
     module.def("megamoe_external_peer_addresses", &deepep::Session::external_peer_addresses, py::arg("session"),

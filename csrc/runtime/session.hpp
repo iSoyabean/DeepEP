@@ -52,7 +52,8 @@ public:
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
             const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false,
-            const std::vector<ExternalBufferDesc>& external_buffers = {});
+            const std::vector<ExternalBufferDesc>& external_buffers = {}, uint32_t megamoe_udma_qps = 0,
+            bool udma_port_weighted_qps = false);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.

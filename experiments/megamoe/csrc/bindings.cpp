@@ -8,12 +8,17 @@
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 5;
+    module.attr("api_protocol") = 6;
+    module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
+#endif
     module.attr("quantized_enabled") = true;
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
@@ -91,9 +96,9 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("dw2", &BackwardResult::dw2)
         .def_readonly("timer", &BackwardResult::timer);
     py::class_<BF16Plan>(module, "BF16Plan")
-        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int>(), py::arg("address"), py::arg("bytes"),
+        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t>(), py::arg("address"), py::arg("bytes"),
              py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0)
+             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U, py::arg("udma_qps") = 0U)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),

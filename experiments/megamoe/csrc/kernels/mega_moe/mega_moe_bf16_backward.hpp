@@ -39,6 +39,11 @@
 #ifndef MEGA_MOE_BF16_BACKWARD_HPP
 #define MEGA_MOE_BF16_BACKWARD_HPP
 
+#include "common/mega_moe_transport.hpp"
+#include "common/mega_moe_udma_qp.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
+#include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#endif
 #include <type_traits>
 
 #include "kernel_operator.h"
@@ -351,7 +356,8 @@ private:
     template <class Prefix>
     __aicore__ inline void DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx, const Prefix& prefix);
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
-                                                  uint32_t rows, int32_t& ping);
+                                                  uint32_t rows, int32_t& ping,
+                                                MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
     __aicore__ inline bool UseDxRing() const
     {
@@ -755,7 +761,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ResetTokenPerExpert()
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst,
                                                                                 uint32_t source, uint32_t sourceRow,
-                                                                                uint32_t rows, int32_t& ping)
+                                                                                uint32_t rows, int32_t& ping,
+                                                                                MegaMoeTransport::Stage stage)
 {
     const auto& peer = params_.peermemInfo;
     GlobalTensor<int32_t> routeIds;
@@ -769,6 +776,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     const uint32_t ringBytes = 2U * cols * sizeof(QuantOutType);
     auto slots = StageUb(ringBytes);
     LocalTensor<int32_t> indices{TPosition::VECIN, BW_STAGE_BASE_BYTES + ringBytes, Bf16Route::kIndexBatch};
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if (source != rankId_ && (params_.tilingData->udmaStages & stage)) {
+        auto* target = reinterpret_cast<GM_ADDR>(const_cast<__gm__ QuantOutType*>(dst.GetPhyAddr()));
+        auto* src = peer.ptrBase + peer.payloadOffset;
+        const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                                  params_.tilingData->dispatchRanksPerNode, blockNum_);
+        const uint32_t rowBytes = k_ * sizeof(QuantOutType);
+        Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            MegaMoeUrma::GetForwardRows(target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
+                                       [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+        });
+        return;
+    }
+#endif
     Bf16Route::ForEachSourceToken(routeIds, indices, rows, topK_, [&](uint32_t row, uint32_t token) __aicore__ {
         for (uint32_t col = 0; col < k_; col += cols) {
             const uint32_t count = k_ - col < cols ? k_ - col : cols;
@@ -2034,8 +2055,23 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
             const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
             const uint64_t target = cumMRows_ + begin + part.start;
             if (subBlockIdx_ == 0) {
-                CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping);
+                CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
+                                       MegaMoeTransport::BackwardRedispatch);
+#ifdef DEEPEP_MEGAMOE_UDMA
+                if (src != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::BackwardRedispatch)) {
+                    const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                                              params_.tilingData->dispatchRanksPerNode, blockNum_);
+                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+                        savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
+                        peer.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT), nullptr,
+                        part.count * sizeof(TopkWeightT), src, qp);
+                    aclshmemx_udma_qp_quiet(src, qp);
+                }
+#endif
             } else {
+#ifdef DEEPEP_MEGAMOE_UDMA
+                if (src != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::BackwardRedispatch)) continue;
+#endif
                 const auto weights = GetRankWinAddrWithOffset(bf16WinRankAddr, src, peer.ptrRoutedTopkWeights - peer.ptrBase);
                 CopyContiguous(savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
                                weights + uint64_t(sourceRow) * sizeof(TopkWeightT),
