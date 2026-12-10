@@ -1421,6 +1421,7 @@ def fp8_fp4_mega_moe(
     prepared_shared_weights: PreparedSharedW8A8Weights | None = None,
     weight_grad_dtype: dtype | None = None,
     weight_grad_out: tuple[Tensor, ...] | None = None,
+    _execution_plan=None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -1450,6 +1451,8 @@ def fp8_fp4_mega_moe(
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if _execution_plan is not None and not sym_buffer.flexbal:
+        raise ValueError("Execution plan replay requires FlexBal")
     import torch
 
     sym_buffer._runtime.ensure_alive()
@@ -1485,7 +1488,7 @@ def fp8_fp4_mega_moe(
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             prepared_shared=prepared_shared_weights,
-            **({"return_counts": False} if sym_buffer.flexbal else {}),
+            **({"return_counts": False, "execution_plan": _execution_plan} if sym_buffer.flexbal else {}),
         )
         return
     if weight_grad_dtype is not None or weight_grad_out is not None:

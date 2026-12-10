@@ -7,16 +7,35 @@ import torch
 import torch.distributed as dist
 
 from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids
+from deep_ep_experimental.megamoe._execution_plan import ExplicitSnapshot, ordered_i32_digest
 
 
 _CHUNK_ELEMENTS = 1 << 20
 
 
-def physical_inputs(inputs, plan, rank, group):
+def ordered_physical_ids(logical_ids, plan):
+    logical = logical_ids.reshape(plan.world_size, -1, logical_ids.shape[-1]).numpy()
+    if isinstance(plan, ExplicitSnapshot):
+        mapped = plan.physical_ids
+        if (ordered_i32_digest(logical) != plan.logical_digest
+                or not np.array_equal(plan.physical_to_logical.ravel()[mapped], logical)):
+            raise ValueError("Explicit plan is incompatible with the reference's logical inputs")
+        observed = np.bincount(mapped.ravel(), minlength=plan.world_size * plan.physical_slots)
+        np.testing.assert_array_equal(observed.reshape(plan.world_size, plan.physical_slots), plan.execution_counts)
+        return mapped
+    return np.stack([remap_physical_ids(plan, rank, ids) for rank, ids in enumerate(logical)])
+
+
+def _global_rank(group, rank):
+    return rank if group is None else dist.get_global_rank(group, rank)
+
+
+def physical_inputs(inputs, plan, rank, group, *, ordered_ids=None):
     home, slots = plan.home_experts, plan.physical_slots
-    logical = inputs["ids"].reshape(plan.world_size, -1, inputs["ids"].shape[-1])
-    mapped = [remap_physical_ids(plan, r, logical[r].numpy()) for r in range(plan.world_size)]
-    physical = dict(inputs, ids=torch.from_numpy(np.concatenate(mapped)))
+    if ordered_ids is None:
+        ordered_ids = ordered_physical_ids(inputs["ids"], plan)
+    ids = np.array(ordered_ids.reshape(-1, ordered_ids.shape[-1]), copy=True)
+    physical = dict(inputs, ids=torch.from_numpy(ids))
     for key in ("w1", "w2"):
         source = inputs[key]
         result = source.new_zeros((slots, *source.shape[1:]))
@@ -24,7 +43,7 @@ def physical_inputs(inputs, plan, rank, group):
         for logical_id in np.unique(plan.copies[plan.copies >= 0]):
             owner, index = divmod(int(logical_id), home)
             value = source[index] if rank == owner else torch.empty_like(source[0])
-            dist.broadcast(value.view(torch.uint8), src=owner, group=group)
+            dist.broadcast(value.view(torch.uint8), src=_global_rank(group, owner), group=group)
             for slot in np.flatnonzero(plan.copies[rank] == logical_id):
                 result[home + slot].copy_(value)
         physical[key] = result
@@ -46,9 +65,9 @@ def owner_gradients(partial, plan, rank, group):
                 received = torch.empty_like(result[index])
             for peer, slot in replicas:
                 if rank == peer:
-                    dist.send(physical[slot].view(torch.uint8), dst=owner, group=group)
+                    dist.send(physical[slot].view(torch.uint8), dst=_global_rank(group, owner), group=group)
                 if rank == owner:
-                    dist.recv(received.view(torch.uint8), src=peer, group=group)
+                    dist.recv(received.view(torch.uint8), src=_global_rank(group, peer), group=group)
                     total.add_(received)
             if rank == owner:
                 if result.dtype != torch.float32:

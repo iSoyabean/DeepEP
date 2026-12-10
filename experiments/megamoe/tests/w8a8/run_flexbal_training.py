@@ -30,6 +30,10 @@ def arguments():
     parser.add_argument("--flexbal-proportional", action="store_true")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
+    parser.add_argument("--plan-mode", choices=("online", "shadow", "replay"), default="online",
+                        help="Use MoonEP, validate an archive alongside MoonEP, or execute the archive after online control")
+    parser.add_argument("--execution-plan", type=Path, action="append",
+                        help="Explicit physical plan NPZ, once for all microbatches or once per logical route batch")
     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
     parser.add_argument("--route-key", choices=("balanced", "skew"), default="skew")
     parser.add_argument(
@@ -94,6 +98,10 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if (args.plan_mode == "online") == (args.execution_plan is not None):
+        parser.error("Provide --execution-plan exactly in shadow or replay mode")
+    if args.execution_plan and not (args.flexbal and args.routes and args.max_recv_tokens is not None):
+        parser.error("An execution plan requires --flexbal, --routes, and --max-recv-tokens")
     if args.fuse_shared_and_redispatch:
         if args.framework_rebuild or args.shared_expert == "separate":
             parser.error("Full fusion requires native shared and native redispatch")
@@ -126,6 +134,9 @@ def main():
     import torch
     import torch.distributed as dist
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
+    from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, load_execution_plan
+    from deep_ep_experimental.megamoe._rank_plan import EXPLICIT_IDS, PlanSpec, group_ranks
+    from deep_ep_experimental.megamoe.validation import collective_check
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
     from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
@@ -163,27 +174,47 @@ def main():
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
         master_dtype = torch.float32 if args.routed_master_dtype == "fp32" else torch.bfloat16
         w1, w2 = (inputs[name].to(device=x.device, dtype=master_dtype) for name in ("w1", "w2"))
-        route_batches = None
-        if args.routes:
-            import numpy as np
+        route_batches = bindings = ()
+        ranks_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", "8"))
+        plan_error = None
+        try:
+            if args.routes:
+                import numpy as np
 
-            replay = np.load(args.routes, allow_pickle=False)
-            if isinstance(replay, np.lib.npyio.NpzFile):
-                with replay:
-                    route_batches = torch.from_numpy(replay[args.route_key])
-            else:
-                route_batches = torch.from_numpy(replay)
-                if route_batches.ndim == 3:
-                    route_batches = route_batches.unsqueeze(0).expand(max(1, args.microbatches), -1, -1, -1)
-            shape = (world, args.seq, args.topk)
-            if tuple(route_batches.shape[1:]) != shape or args.microbatches > len(route_batches):
-                raise ValueError(f"Route archive must cover the microbatches with shape {shape}")
-            if route_batches.dtype != torch.int32:
-                raise ValueError("Replay routes must be int32")
-            local_routes = tuple(batch[rank].to(x.device) for batch in route_batches)
-            ids = local_routes[0]
-            if precision:
-                inputs["ids"] = route_batches[0].flatten(0, 1)
+                replay = np.load(args.routes, allow_pickle=False)
+                if isinstance(replay, np.lib.npyio.NpzFile):
+                    with replay:
+                        route_batches = torch.from_numpy(replay[args.route_key])
+                else:
+                    route_batches = torch.from_numpy(replay)
+                    if route_batches.ndim == 3:
+                        route_batches = route_batches.unsqueeze(0).expand(max(1, args.microbatches), -1, -1, -1)
+                shape = (world, args.seq, args.topk)
+                if tuple(route_batches.shape[1:]) != shape or not len(route_batches) or args.microbatches > len(route_batches):
+                    raise ValueError(f"Route archive must cover the microbatches with shape {shape}")
+                if route_batches.dtype != torch.int32:
+                    raise ValueError("Replay routes must be int32")
+                local_routes = tuple(batch[rank].contiguous().to(x.device) for batch in route_batches)
+                ids = local_routes[0]
+                if precision:
+                    inputs["ids"] = route_batches[0].flatten(0, 1)
+            if args.execution_plan:
+                if len(args.execution_plan) not in (1, len(route_batches)):
+                    raise ValueError("Supply one execution plan or one per logical route batch")
+                ordered_ranks = group_ranks(group)
+                if group_ranks(report_group) != ordered_ranks:
+                    raise ValueError("Plan preflight and executor groups require the same ordered ranks")
+                spec = PlanSpec(ordered_ranks, ranks_per_node, args.expert_per_rank, args.expert_per_rank,
+                                args.topk, args.seq, args.max_recv_tokens, EXPLICIT_IDS)
+                paths = args.execution_plan if len(args.execution_plan) > 1 else args.execution_plan * len(route_batches)
+                snapshots = tuple(load_execution_plan(path, spec, batch.numpy()) for path, batch in zip(paths, route_batches))
+                stream = torch.npu.current_stream(x.device)
+                bindings = tuple(ReplayBinding.prepare(args.plan_mode, report_group, snapshot, local, rank, stream)
+                                 for snapshot, local in zip(snapshots, local_routes))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+            plan_error = str(error)
+        collective_check(report_group, "FlexBal plan files", plan_error,
+                         (args.plan_mode, tuple(binding.body.snapshot.digest for binding in bindings)))
         shared_weights = ()
         if args.shared_expert != "off":
             g = torch.Generator().manual_seed(args.seed + 758)
@@ -221,7 +252,7 @@ def main():
             args.hidden,
             args.ffn,
             mma_type="fp8xfp8",
-            ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", "8")),
+            ranks_per_node=ranks_per_node,
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,
@@ -248,7 +279,7 @@ def main():
             if not args.flexbal:
                 rebuilders = [
                     make_rebuilder(group, x, routing, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)[0]
-                    for routing in (local_routes if route_batches is not None else (ids,))
+                    for routing in (local_routes if len(route_batches) else (ids,))
                 ]
 
         def activate(gate, up):
@@ -336,13 +367,13 @@ def main():
                 return grad, None, None, None
 
         def forward(with_counts=False, microbatch=0, *, grad_options=weight_options, rebuild_inputs=None):
-            if route_batches is not None:
+            if len(route_batches):
                 op.topk_idx = local_routes[microbatch]
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
             if args.framework_rebuild:
                 rebuilt = completion = None
-                rebuild = None if args.flexbal else rebuilders[microbatch if route_batches is not None else 0]
+                rebuild = None if args.flexbal else rebuilders[microbatch if len(route_batches) else 0]
                 if rebuild_inputs is not None and rebuild is not None:
                     prepared_rebuild = rebuild
 
@@ -387,6 +418,7 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
+                _execution_plan=bindings[microbatch] if bindings else None,
                 **grad_options,
             )
             if shared_weights and not operator_shared:
@@ -423,6 +455,9 @@ def main():
             "rank": rank,
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
+            "plan_mode": args.plan_mode,
+            "plan_control": "moonep_rank_plan" if args.flexbal else None,
+            "external_execution_plans": [binding.body.snapshot.digest for binding in bindings],
         }
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
@@ -442,8 +477,10 @@ def main():
                 weight_grads_only=weight_grads_only,
             )
 
-        def check_microbatch(values, placement, check):
+        def check_microbatch(values, placement, check, batch):
             import numpy as np
+            from deep_ep_experimental.megamoe._execution_plan import ordered_i32_digest
+            from experiments.megamoe.tests.w8a8.flexbal_reference import ordered_physical_ids
 
             home_start = rank * args.expert_per_rank
             ref_inputs, expert_start = inputs, home_start
@@ -456,11 +493,20 @@ def main():
                 check["replica_copies"] = snapshot.copies.tolist()
                 check["plan_digest"] = snapshot.digest
                 check["identity_execution"] = placement.is_identity
+                physical_ids = ordered_physical_ids(inputs["ids"], snapshot)
+                np.testing.assert_array_equal(physical_ids[rank], placement.physical_ids.cpu().numpy())
+                logical_ids = inputs["ids"].reshape(world, args.seq, args.topk).numpy()
+                check["row_order_version"] = placement.body.spec.row_order_version
+                check["execution_plan_hash"] = ordered_i32_digest(
+                    logical_ids, physical_ids, snapshot.physical_to_logical, snapshot.execution_counts,
+                )
+                if bindings:
+                    imported = bindings[batch].body.snapshot
+                    check["archive_plan_hash"] = imported.archive_digest
+                    check["matches_external_plan"] = check["execution_plan_hash"] == imported.digest
                 if not placement.is_identity:
-                    ref_inputs = physical_inputs(inputs, snapshot, rank, report_group)
+                    ref_inputs = physical_inputs(inputs, snapshot, rank, report_group, ordered_ids=physical_ids)
                     expert_start = rank * snapshot.physical_slots
-                    expected_ids = ref_inputs["ids"].reshape(world, args.seq, args.topk)[rank]
-                    np.testing.assert_array_equal(expected_ids.numpy(), placement.physical_ids.cpu().numpy())
             partial = routed_reference(ref_inputs, expert_start, grad_dtype)
             del ref_inputs
             if placement is not None and not placement.is_identity:
@@ -527,13 +573,13 @@ def main():
             transposed_weights, _ = _routed_weight_layout(w1, w2, (args.expert_per_rank, args.hidden, args.ffn))
             validation_destinations = grad_destinations or make_grad_destinations()
             validation_options = dict(weight_options, weight_grad_out=validation_destinations)
-            n_batches = len(route_batches) if route_batches is not None else 1
+            n_batches = len(route_batches) or 1
             original = inputs, x, p, dy, leaves
             if args.reverse_check:
                 n_batches = max(3, n_batches)
             pending = []
             for mb in range(n_batches):
-                batch = mb % len(route_batches) if route_batches is not None else 0
+                batch = mb % len(route_batches) if len(route_batches) else 0
                 inputs = dict(original[0])
                 if args.reverse_check and mb:
                     cpu = original[0]
@@ -545,19 +591,19 @@ def main():
                     p.requires_grad_()
                     leaves = (x, p, w1, w2, *shared_weights)
                     op.x, op.topk_weights = x, p
-                if route_batches is not None:
+                if len(route_batches):
                     inputs["ids"] = route_batches[batch].flatten(0, 1)
                 rebuild_inputs = (x, p) if args.reverse_check and mb else None
                 y, counts = forward(with_counts=True, microbatch=batch, grad_options=validation_options,
                                     rebuild_inputs=rebuild_inputs)
-                pending.append((y, counts, op.last_plan if args.flexbal else None, inputs, x, p, dy, leaves))
+                pending.append((y, counts, op.last_plan if args.flexbal else None, inputs, x, p, dy, leaves, batch))
             checks = [{} for _ in pending]
             for mb in reversed(range(n_batches)):
-                y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
+                y, counts, placement, inputs, x, p, dy, leaves, batch = pending.pop()
                 gradients = get_gradients(y, leaves, dy, validation_destinations)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
                 # Read and report this backward before the next one overwrites the slab.
-                check_microbatch(actual, placement, checks[mb])
+                check_microbatch(actual, placement, checks[mb], batch)
                 del y, counts, gradients, actual
             inputs, x, p, dy, leaves = original
             op.x, op.topk_weights = x, p

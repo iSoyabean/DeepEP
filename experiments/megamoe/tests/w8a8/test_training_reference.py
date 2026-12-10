@@ -1113,7 +1113,8 @@ def test_shared_block_dgrad_reuses_gate_and_up_scales_in_transposed_order():
 
 
 @pytest.mark.parametrize("return_counts,with_stats", [(False, False), (False, True), (True, False)])
-def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, with_stats):
+@pytest.mark.parametrize("mode", ["online", "shadow", "replay"])
+def test_flexbal_uses_selected_plan_and_preserves_rendezvous(monkeypatch, return_counts, with_stats, mode):
     from deep_ep_experimental.megamoe import _rank_plan, _w8a8_flexbal as op
 
     x = torch.ones(2, 64, dtype=torch.bfloat16)
@@ -1123,19 +1124,28 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
     w2 = torch.ones(1, 64, 64, dtype=x.dtype)
     stats = torch.zeros(1, dtype=torch.int32) if with_stats else None
     launches = []
-    caller = SimpleNamespace(record_event=object)
+    caller = SimpleNamespace(record_event=object, wait_event=launches.append)
     stream = SimpleNamespace(wait_event=lambda _: launches.append("weight-wait"), record_event=object)
 
     spec = _rank_plan.PlanSpec((0, 1), 2, 1, 1, 1, 2, 2, _rank_plan.STABLE_ORDINAL)
     logical_counts = torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
     body = _rank_plan.PlanBody(spec, ids, ids, ids, logical_counts, lambda: None)
+    replay_body = _rank_plan.PlanBody(spec, ids.clone(), ids.clone(), ids.clone(), 2 * logical_counts, lambda: None)
+    binding = None if mode == "online" else SimpleNamespace(
+        mode=mode, body=replay_body, ready="replay-ready",
+        check=lambda *args: launches.append("plan-check"),
+    )
+    effective = replay_body if mode == "replay" else body
     monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: SimpleNamespace(body=lambda _: body))
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     from contextlib import nullcontext
     monkeypatch.setattr(torch, "npu", SimpleNamespace(stream=lambda _: nullcontext()), raising=False)
-    monkeypatch.setattr(op, "_launch_forward", lambda *args:
-                        (SimpleNamespace(counts=torch.empty(2, dtype=torch.int32)),))
+    def launch(owner, x, physical, *args):
+        assert physical is effective.physical_ids
+        launches.append("forward")
+        return (SimpleNamespace(counts=torch.empty(2, dtype=torch.int32)),)
+    monkeypatch.setattr(op, "_launch_forward", launch)
     buffer = SimpleNamespace(
         hidden=64, intermediate_hidden=64, num_experts=2, num_shared_experts=0,
         num_topk=1, num_max_tokens_per_rank=2, _device=x.device, _lock=threading.Lock(),
@@ -1146,12 +1156,16 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
         _weight_stream=stream, flexbal=True, fuse_shared_and_redispatch=False,
         flexbal_proportional=False, flexbal_fixed_owner=False, dispatch_rebuilder=None,
     )
-    _, count = op.run(torch.empty_like(x), x, ids, p, w1, w2, buffer, stats, 0, return_counts=return_counts)
-    assert launches[:2] == ["plan", "weight-wait"]
-    assert buffer.last_plan.body is body
-    assert (count.tolist() if return_counts else count) == ([3] if return_counts else None)
+    _, count = op.run(torch.empty_like(x), x, ids, p, w1, w2, buffer, stats, 0,
+                      return_counts=return_counts, execution_plan=binding)
+    checked = ["plan-check"] if binding is not None else []
+    ready = ["replay-ready"] if mode == "replay" else []
+    assert launches == [*checked, "plan", "weight-wait", *ready, "forward"]
+    assert buffer.last_plan.body is effective
+    expected = [6] if mode == "replay" else [3]
+    assert (count.tolist() if return_counts else count) == (expected if return_counts else None)
     if with_stats:
-        assert stats.tolist() == [3]
+        assert stats.tolist() == expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
