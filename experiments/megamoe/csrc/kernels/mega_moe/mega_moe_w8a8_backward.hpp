@@ -217,8 +217,7 @@ private:
     }
     __aicore__ inline bool WaitDzAtCube(uint32_t expert) const
     {
-        return expert == 0U && a.ffn == 1536U && a.world == 32U && a.saveMode == kSaveMxFp8 && a.shared.w1 &&
-               a.replaySourceX && !a.dispatchBf16;
+        return expert == 0U;
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const

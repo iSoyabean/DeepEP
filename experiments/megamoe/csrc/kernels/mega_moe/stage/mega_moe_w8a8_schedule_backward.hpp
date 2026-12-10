@@ -887,8 +887,7 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
         TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
     else
         RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
-    // X preparation does not consume dZ. In the split path, let the Cube wait
-    // for both producer sets so this lane can finish X and start the next expert.
+    // The split path lets this lane continue while the Cube checks both producer sets.
     if (!WaitDzAtCube(e)) WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
