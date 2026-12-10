@@ -6,6 +6,8 @@ Inputs are the global token snapshot and the weights belonging to this rank.
 Expert rows follow expert, source rank, token, TopK slot order.
 """
 
+from importlib import import_module
+
 import torch
 
 from experiments.megamoe.tests.bf16.npu_baseline import (
@@ -87,6 +89,41 @@ def _forward_swiglu(gate_up, limit):
     )
 
 
+def _clipped_shared_grad(gate_up, dh, limit):
+    from cann_ops_nn import clipped_swiglu_grad
+
+    gate_up = gate_up.float()
+    options = dict(group_index=None, dim=-1, alpha=1.0, limit=limit, bias=0.0, interleaved=False, clamp_mode=0)
+    try:
+        return clipped_swiglu_grad(dh, gate_up, **options)
+    except TypeError as error:
+        if "_clipped_swiglu_grad() takes 2 positional arguments" not in str(error):
+            raise
+        # Some CANN wrappers pass keyword-only attributes positionally.
+        op = import_module("cann_ops_nn.ops.activation.clipped_swiglu_grad.clipped_swiglu_grad")
+        return op._clipped_swiglu_grad(dh, gate_up, **options)
+
+
+def _shared_activation_grad(gate_up, dh, limit, *, fused):
+    if fused and limit > 0 and gate_up.device.type != "cpu":
+        return _clipped_shared_grad(gate_up, dh, limit).bfloat16()
+
+    gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit)
+    denominator = 1.0 + torch.exp(-gate)
+    sigmoid = 1.0 / denominator
+    slope = 1.0 + (1.0 - sigmoid) * gate
+    if limit > 0:
+        dgate = ((slope * sigmoid) * up) * dh
+        dup = (dh * gate) * sigmoid
+        if limit < torch.finfo(torch.float32).max:
+            dgate = torch.where(gate_mask, dgate, 0.0)
+            dup = torch.where(up_mask, dup, 0.0)
+    else:
+        dgate = ((dh * up) * sigmoid) * slope
+        dup = dh * (gate / denominator)
+    return torch.cat((dgate, dup), dim=-1).bfloat16()
+
+
 class SharedMXLinear(torch.autograd.Function):
     """Dense shared projection using independently quantized forward, dgrad and wgrad operands."""
 
@@ -122,25 +159,12 @@ def run_shared_mx_reference(
     y = mx_matmul(feature_quant(forward_hp), quant(w2[0]))
 
     dh = mx_matmul(feature_quant(dy), quant(w2[0].T)).float()
-    gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit)
-    denominator = 1.0 + torch.exp(-gate)
-    sigmoid = 1.0 / denominator
-    slope = 1.0 + (1.0 - sigmoid) * gate
-    if limit > 0:
-        dgate = ((slope * sigmoid) * up) * dh
-        dup = (dh * gate) * sigmoid
-        if limit < torch.finfo(torch.float32).max:
-            dgate = torch.where(gate_mask, dgate, 0.0)
-            dup = torch.where(up_mask, dup, 0.0)
-    else:
-        dgate = ((dh * up) * sigmoid) * slope
-        dup = dh * (gate / denominator)
-    dgate, dup = dgate.bfloat16(), dup.bfloat16()
+    dz = _shared_activation_grad(gate_up, dh, limit, fused=forward_activation is None)
+    dgate, dup = dz.chunk(2, dim=-1)
     dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
     dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
     dx = (dx_gate.float() + dx_up.float()).bfloat16()
 
-    dz = torch.cat((dgate, dup), dim=-1)
     dw1 = mx_matmul(token_quant(dz), token_quant(x), output_dtype=weight_grad_dtype).unsqueeze(0)
     dw2 = mx_matmul(token_quant(dy), token_quant(hp), output_dtype=weight_grad_dtype).unsqueeze(0)
     return y, dx, dw1, dw2

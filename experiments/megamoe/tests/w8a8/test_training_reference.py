@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import importlib
+import sys
 import threading
 import pytest
 
@@ -304,6 +305,61 @@ def test_shared_reference_uses_fused_activation_for_down_and_dw2(monkeypatch):
         x, w1, w2, dy, 10.0, weight_quant=quant, forward_activation=lambda gate, up: torch.full_like(gate, 5.0)
     )
     assert y.item() == 10.0 and dw2.item() == 6.0
+
+
+@pytest.mark.parametrize("legacy_binding", [False, True])
+def test_shared_clipped_grad_standalone_cann_operands(monkeypatch, legacy_binding):
+    gate_up = torch.tensor([[6.0, 10.0]], dtype=torch.bfloat16)
+    dh = torch.tensor([[8.0]])
+    seen = []
+
+    def grad(actual_dh, actual_gate_up, **options):
+        assert actual_dh is dh
+        assert torch.equal(actual_gate_up, gate_up.float()) and actual_gate_up.dtype == torch.float32
+        assert options == dict(group_index=None, dim=-1, alpha=1.0, limit=10.0, bias=0.0,
+                               interleaved=False, clamp_mode=0)
+        seen.append(True)
+        return torch.tensor([[1.5, 2.5]])
+
+    def broken_wrapper(*args, **kwargs):
+        raise TypeError("_clipped_swiglu_grad() takes 2 positional arguments but 9 were given")
+
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(clipped_swiglu_grad=broken_wrapper if legacy_binding else grad))
+    monkeypatch.setitem(sys.modules, "cann_ops_nn.ops.activation.clipped_swiglu_grad.clipped_swiglu_grad",
+                        SimpleNamespace(_clipped_swiglu_grad=grad))
+    assert reference._clipped_shared_grad(gate_up, dh, 10.0).tolist() == [[1.5, 2.5]]
+    assert seen == [True]
+
+
+def test_shared_reference_uses_rounded_activation_grad_in_dx_and_dw1(monkeypatch):
+    def quant(value):
+        return value, None
+
+    def mm(left, right, *, output_dtype=torch.bfloat16):
+        return (left[0].float() @ right[0].float().T).to(output_dtype)
+
+    grad = reference._shared_activation_grad
+    modes = []
+
+    def observe(gate_up, dh, limit, *, fused):
+        assert gate_up.tolist() == [[6.0, 10.0]] and dh.tolist() == [[8.0]]
+        modes.append((limit, fused))
+        if limit > 0 and fused:
+            device_tensor = SimpleNamespace(device=SimpleNamespace(type="npu"))
+            return grad(device_tensor, dh, limit, fused=fused)
+        return grad(gate_up, dh, limit, fused=fused)
+
+    monkeypatch.setattr(reference, "feature_quant", quant)
+    monkeypatch.setattr(reference, "mx_matmul", mm)
+    monkeypatch.setattr(reference, "_shared_activation_grad", observe)
+    monkeypatch.setattr(reference, "_clipped_shared_grad", lambda *_: torch.tensor([[1.503, 2.504]]))
+    x, w1, w2, dy = (torch.tensor(value, dtype=torch.bfloat16)
+                     for value in ([[2.0]], [[[3.0], [5.0]]], [[[2.0]]], [[4.0]]))
+    _, dx, dw1, _ = reference.run_shared_mx_reference(x, w1, w2, dy, 10.0, weight_quant=quant)
+    assert dx.item() == 17.0 and dw1.flatten().tolist() == [3.0, 5.0]
+    reference.run_shared_mx_reference(x, w1, w2, dy, 10.0, weight_quant=quant, forward_activation=lambda gate, _: gate)
+    reference.run_shared_mx_reference(x, w1, w2, dy, 0.0, weight_quant=quant)
+    assert modes == [(10.0, True), (10.0, False), (0.0, True)]
 
 
 @pytest.mark.parametrize("save_gate_up", [False, True])
