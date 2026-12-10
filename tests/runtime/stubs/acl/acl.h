@@ -9,6 +9,7 @@ using aclrtDrvMemHandle = void*;
 constexpr int ACL_MEM_HANDLE_TYPE_NONE = 0;
 constexpr int ACL_MEM_ALLOCATION_TYPE_PINNED = 1;
 constexpr int ACL_HBM_MEM_HUGE1G = 2;
+constexpr int ACL_HBM_MEM_HUGE = 3;
 constexpr int ACL_MEM_LOCATION_TYPE_DEVICE = 1;
 constexpr int ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM = 0;
 constexpr int ACL_RT_MEM_ACCESS_FLAGS_READWRITE = 3;

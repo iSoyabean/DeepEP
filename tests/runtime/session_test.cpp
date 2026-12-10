@@ -5,6 +5,7 @@
 #include "runtime/instances.hpp"
 #include <array>
 #include <memory>
+#include "host/data_plane/shmem_host_rma.h"
 #include "host/init/shmem_host_init.h"
 #include <cassert>
 #include <cstdlib>
@@ -17,6 +18,8 @@ int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, me
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+uint32_t expected_qps = 32;
+bool training_udma = false;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
 int storage[128]{}, context_token = 0, another_context = 0;
@@ -147,6 +150,11 @@ void* aclshmemx_get_buffer_ptr(const void* addr)
            : fault == "unaligned" ? static_cast<char*>(symmetric_address) + 16
                                   : symmetric_address;
 }
+void* aclshmem_ptr(void*, int)
+{
+    // This fixture does not register any external peer mappings.
+    return nullptr;
+}
 int aclshmemx_init_status()
 {
     return initialized;
@@ -156,6 +164,9 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
+    const auto expected_flag = training_udma ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT;
+    assert(attr->runtime_config.udma_shared_jetty == expected_flag);
+    assert(attr->runtime_config.udma_port_weighted_qps == expected_flag);
     if (init_status == 0) {
         initialized = 2;
     }
@@ -168,7 +179,7 @@ int aclshmemx_set_shared_jetty(data_op_engine_type_t engine, bool enabled)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == expected_qps && initialized == 0);
     qp_count = count;
     return 0;
 }
@@ -371,6 +382,19 @@ int main(int argc, char** argv)
         assert(session.udma() && qp_count == 32);
         session.close();
         assert(!deepep::Session::busy());
+    } else if (mode == "megamoe-train-udma") {
+        expected_qps = ACLSHMEM_MAX_QP_NUM;
+        training_udma = true;
+        fails([&]() {
+            deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, false, false, false,
+                                    false, false, {}, true, {}, expected_qps + 1, true);
+        });
+        assert(allocations == 0 && !deepep::Session::busy());
+        deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, false, false, false,
+                                false, false, {}, true, {}, expected_qps, true);
+        assert(qp_count == static_cast<int>(expected_qps) && allocations == 1);
+        session.close();
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
         expected_world = 768;
