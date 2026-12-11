@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_w8a8_pad_prefix.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -243,7 +244,6 @@ private:
     {
         return ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(p) + i);
     }
-    static constexpr uint32_t kMaxCachedExperts = 32;
     uint32_t cachedOffsets_[kMaxCachedExperts + 1]{};
     uint32_t cachedPadBegins_[kMaxCachedExperts + 1]{};
     bool hasCachedOffsets_ = false;
@@ -286,9 +286,22 @@ private:
     __aicore__ inline uint32_t PadBegin(uint32_t e) const
     {
         if (hasCachedOffsets_) return cachedPadBegins_[e];
+        if (const auto bytes = PadPrefixBytes(a.balanceMap != 0, a.experts)) {
+            return ReadGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(a.pipeline - bytes) + e);
+        }
         uint32_t sum = 0;
         for (uint32_t i = 0; i < e; ++i) sum += (Rows(i) + 63) / 64 * 64;
         return sum;
+    }
+
+    __aicore__ inline void InitPadPrefix()
+    {
+        if (const auto bytes = PadPrefixBytes(a.balanceMap != 0, a.experts)) {
+            auto* table = reinterpret_cast<__gm__ uint32_t*>(a.pipeline - bytes);
+            WritePadPrefix(a.experts,
+                [&](uint32_t e) __aicore__ { return static_cast<uint32_t>(I32(a.offsets, e)); },
+                [&](uint32_t e, uint32_t padded) __aicore__ { WriteGmByPassDCache(table + e, padded); });
+        }
     }
 
     __aicore__ inline void RankFence(uint32_t phase);

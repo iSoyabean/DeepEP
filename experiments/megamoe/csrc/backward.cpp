@@ -9,6 +9,7 @@
 #include "check.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_pad_prefix.hpp"
 #include "w8a8_dispatch_qp_plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "host_utils.hpp"
@@ -579,7 +580,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
-    reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    const int64_t prefixBytes = PadPrefixBytes(balance_map.has_value(), e);
+    reserveScratch(a.pipeline, prefixBytes + (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    a.pipeline += prefixBytes;
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;
     auto& arena = balance_map ? flexbal_scratch_ : transient;

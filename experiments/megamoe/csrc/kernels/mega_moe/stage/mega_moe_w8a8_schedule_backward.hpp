@@ -1317,6 +1317,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         replica_.timer = timer_;
         if constexpr (g_coreType == AIV) {
             if (VCore() % 2) replica_.ResetReady(VCore() / 2);
+            // Publish the rank-local pad table before Cube and Vector consumers resume.
+            if (VCore() == 0) InitPadPrefix();
             DataSyncBarrier<MemDsbT::ALL>();
         }
         SyncAll<false>();
