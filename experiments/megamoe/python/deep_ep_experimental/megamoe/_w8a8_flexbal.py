@@ -294,6 +294,8 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         home,
         *rank_launch,
     )
+    if rank_launch:
+        placement.rank_launch = ()
     return state, q1, allocations
 
 
@@ -330,6 +332,8 @@ class W8A8Function(torch.autograd.Function):
         prepared_shared = getattr(placement, "prepared_shared", None)
         shared_dgrad = prepared_shared.dgrad if prepared_shared is not None else ()
         ctx.shared_dgrad_ready = prepared_shared.ready if prepared_shared is not None else None
+        if prepared_shared is not None:
+            placement.prepared_shared = None
         blocks = getattr(placement, "shared_blocks", None)
         if blocks is not None:
             placement.shared_blocks = None
@@ -753,6 +757,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, placement)
             counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, placement, prepared)[0].counts
+            if prepared_shared is not None:
+                placement.prepared_shared = None
             if finish is not None:
                 sy, _ = finish()
                 y.copy_((y.float() + sy.float()).to(y.dtype))

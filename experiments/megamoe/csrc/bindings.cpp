@@ -93,7 +93,7 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("gate_up", &W8A8ForwardState::gate_up)
         .def_readonly("timer", &W8A8ForwardState::timer);
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
-    module.def("quantize_shared_w8a8_2d", &QuantizeSharedW8A8);
+    module.def("quantize_shared_w8a8_2d", &deepep::megamoe::QuantizeSharedW8A8);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t>(),
