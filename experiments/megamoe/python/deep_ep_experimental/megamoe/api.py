@@ -1339,6 +1339,7 @@ def _run(
 def prepare_w8a8_weights(
     l1_weights: Tensor, l2_weights: Tensor, *, weight_quant: str = "2d",
     sym_buffer: SymmBuffer | None = None, symmetric_layer: int | None = None,
+    shared_weights: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
     """Build both MXFP8 orientations from the same local FP32 or BF16 routed weights.
 
@@ -1352,11 +1353,21 @@ def prepare_w8a8_weights(
     Set sym_buffer and symmetric_layer together to prepare into a registered
     layer slot. All EP ranks must select the same slot. Leave its contents
     intact until every backward that uses this snapshot has finished.
+
+    Pass shared_weights=(sw1, sw2) to include an explicit native 2D MXFP8
+    shared expert snapshot for fused FlexBal. Keep this result with the routed
+    snapshot and build it again after updating the shared parameters.
     """
     from ._w8a8 import prepare_weights
 
+    def finish(routed):
+        if shared_weights is None:
+            return routed
+        from ._w8a8_flexbal import prepare_shared_weights
+        return prepare_shared_weights(routed, shared_weights, l1_weights.device)
+
     if sym_buffer is None and symmetric_layer is None:
-        return prepare_weights(l1_weights, l2_weights, weight_quant)
+        return finish(prepare_weights(l1_weights, l2_weights, weight_quant))
     if (not isinstance(sym_buffer, SymmBuffer) or type(symmetric_layer) is not int
             or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers):
         raise ValueError("Select a registered symmetric weight layer slot")
@@ -1382,7 +1393,7 @@ def prepare_w8a8_weights(
             offset += size
             return tensor
 
-        return prepare_weights(l1_weights, l2_weights, weight_quant, allocate=allocate)
+        return finish(prepare_weights(l1_weights, l2_weights, weight_quant, allocate=allocate))
 
 
 def prepare_shared_w8a8_weights(

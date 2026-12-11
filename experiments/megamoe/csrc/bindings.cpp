@@ -94,6 +94,7 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("gate_up", &W8A8ForwardState::gate_up)
         .def_readonly("timer", &W8A8ForwardState::timer);
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
+    module.def("quantize_shared_w8a8_2d", &deepep::megamoe::QuantizeSharedW8A8);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t>(),
@@ -113,7 +114,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt,
-             py::arg("home") = std::vector<torch::Tensor>{})
+             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("planner") = nullptr,
+             py::arg("planner_inputs") = std::vector<torch::Tensor>{},
+             py::arg("proportional") = false, py::arg("fixed_owner") = false)
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
         .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)

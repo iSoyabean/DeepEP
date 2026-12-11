@@ -64,6 +64,7 @@ class Invocation:
     shared_weight_planes: tuple | None = None
     shared_blocks: tuple | None = None
     physical_counts: Tensor | None = None
+    rank_launch: tuple = ()
 
 
 @dataclass(frozen=True, eq=False)

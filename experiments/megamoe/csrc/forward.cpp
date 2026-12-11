@@ -2,6 +2,8 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "balance.hpp"
+#include <ATen/core/dispatch/Dispatcher.h>
 #include "bench_launch_barrier.hpp"
 #include "shared_bf16.hpp"
 
@@ -307,13 +309,40 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     return timer;
 }
 
+std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+QuantizeSharedW8A8(const torch::Tensor& gateUp, const torch::Tensor& down)
+{
+    // The dispatcher schema defaults to packed FP4. Match the explicit E4M3
+    // dtype of the Python reference for both forward and dgrad scales.
+    static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("npu::npu_dynamic_block_mx_quant", "");
+    auto quantize = [&](const torch::Tensor& weight) {
+        CheckTensor(weight, 3, "shared weight");
+        TORCH_CHECK(weight.size(0) == 1 && weight.scalar_type() == torch::kBFloat16,
+                    "expected a single BF16 shared expert");
+        c10::Stack stack{weight[0], std::string("rint"), static_cast<int64_t>(at::kFloat8_e4m3fn),
+                         int64_t{0}, 0.0};
+        op.callBoxed(&stack);
+        TORCH_CHECK(stack.size() == 3, "invalid shared quantization result");
+        return std::vector<torch::Tensor>{stack[0].toTensor(), stack[1].toTensor(), stack[2].toTensor()};
+    };
+    auto first = quantize(gateUp);
+    auto second = quantize(down);
+    std::vector<torch::Tensor> forward{first[0], first[1].view(torch::kUInt8).flatten(1),
+                                        second[0], second[1].view(torch::kUInt8).flatten(1)};
+    return {std::move(forward), std::move(first), std::move(second)};
+}
+
 W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                         torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
                                         double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                         bool fp32_topk, const StreamAllocations& inputs,
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
-                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home)
+                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home,
+                                      bf16::BalancePlan* planner, const std::vector<torch::Tensor>& plannerInputs,
+                                      bool proportional, bool fixedOwner)
 {
+    TORCH_CHECK(planner ? plannerInputs.size() == 3 && replica && !home.empty() : plannerInputs.empty(),
+                "A fused rank launch requires logical IDs, mapping, workspace and direct home operands");
     TORCH_CHECK(tiling_.topkWeightsPrefetch == 1 && std::isfinite(limit) && limit >= 0 &&
                     limit <= std::numeric_limits<float>::max(),
                 "Invalid W8A8 training plan or SwiGLU clamp");
@@ -342,13 +371,18 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
 
     auto options = x.options();
+    // Offsets and the route metadata have the same autograd lifetime. Keep
+    // returned counts separate so holding counts cannot pin saved metadata.
+    const int64_t routeColumns = MegaMoeImpl::META_INFO_SIZE;
+    const int64_t offsetWords = replica ? AlignUp(e + 1, int64_t{128}) : 0;
+    auto metadata = torch::empty({offsetWords + capacity * routeColumns}, options.dtype(torch::kInt32));
     W8A8ForwardState saved{
         torch::empty({e}, options.dtype(torch::kInt32)),
-        replica ? torch::empty({e + 1}, options.dtype(torch::kInt32)) : torch::Tensor{},
+        replica ? metadata.narrow(0, 0, e + 1) : torch::Tensor{},
         save_dispatched_x ? torch::empty({capacity, h}, options.dtype(dispatch_bf16 ? torch::kBFloat16 : fp8))
                           : torch::Tensor{},
         save_dispatched_x && !dispatch_bf16 ? torch::empty({capacity, h / 32}, options.dtype(e8m0)) : torch::Tensor{},
-        torch::empty({capacity, static_cast<int64_t>(MegaMoeImpl::META_INFO_SIZE)}, options.dtype(torch::kInt32)),
+        metadata.narrow(0, offsetWords, capacity * routeColumns).view({capacity, routeColumns}),
         save_gate_up ? torch::empty({(capacity + 31) / 32 * 32, n + n / 32 + (limit > 0 ? 3 * (n / 16) : 0)},
                                     options.dtype(torch::kUInt8))
                      : torch::Tensor{},
@@ -379,11 +413,13 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
     if (!home.empty()) {
         TORCH_CHECK(replica && home.size() == 4 && e % 2 == 0, "Direct home weights require physical slots");
-        const torch::Tensor* physical[] = {&w1, &s1, &w2, &s2};
+        const int64_t homeShapes[][4] = {
+            {e / 2, n, h}, {e / 2, n, CeilDiv(h, int64_t{64}), 2},
+            {e / 2, h, n / 2}, {e / 2, h, CeilDiv(n / 2, int64_t{64}), 2}};
         for (size_t i = 0; i < home.size(); ++i) {
-            auto shape = physical[i]->sizes().vec();
-            shape[0] = e / 2;
-            check(home[i], shape, physical[i]->scalar_type(), "resident expert plane");
+            const bool scale = i % 2;
+            check(home[i], at::IntArrayRef(homeShapes[i], scale ? 4 : 3),
+                  scale ? e8m0 : fp8, "resident expert plane");
             TORCH_CHECK(DisjointContiguous(out, home[i]), "W8A8 output must not overlap home weights");
             inputs.RecordIfForeign(home[i]);
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
@@ -410,6 +446,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     auto replicaLaunch = replica.value_or(MegaMoeBalance::ReplicaDescriptor{});
     replicaLaunch.words[MegaMoeBalance::kForwardWeightSlotBase] = e - slots;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
+    if (planner)
+        planner->rank_plan(plannerInputs[0], ids, plannerInputs[1], plannerInputs[2], capacity,
+                           proportional, fixedOwner);
     mega_moe_w8a8_training_forward_do(
         platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
         ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),

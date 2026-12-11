@@ -1282,6 +1282,113 @@ def test_flexbal_uses_selected_plan_and_preserves_rendezvous(monkeypatch, return
         assert stats.tolist() == expected
 
 
+@pytest.mark.parametrize("mode", ["online", "shadow", "replay", "independent"])
+def test_registered_flexbal_native_planner_does_not_write_the_archive(monkeypatch, mode):
+    from deep_ep_experimental.megamoe import _rank_plan, _w8a8_flexbal as op
+
+    x = torch.ones(2, 64, dtype=torch.bfloat16)
+    ids = torch.zeros(2, 1, dtype=torch.int32)
+    p = torch.ones(2, 1, dtype=x.dtype)
+    w1 = torch.ones(1, 128, 64, dtype=x.dtype)
+    w2 = torch.ones(1, 64, 64, dtype=x.dtype)
+    calls = []
+    caller = SimpleNamespace(wait_event=calls.append)
+    stream = object()
+    prepared = tuple(op.PreparedW8A8Weight((w, w), (w, w), stream, f"registered-{i}")
+                     for i, w in enumerate((w1, w2)))
+    spec = _rank_plan.PlanSpec((0, 1), 2, 1, 1, 1, 2, 2, _rank_plan.EXPLICIT_IDS)
+    physical, mapping, work = torch.full_like(ids, -1), torch.empty(2, 2, dtype=torch.int32), torch.empty(8)
+    counts = torch.ones(2, 2, dtype=torch.int32)
+    online = _rank_plan.PlanBody(spec, physical, mapping, torch.zeros(2), counts, lambda: None)
+    archive = _rank_plan.PlanBody(spec, torch.full_like(ids, 3), mapping.clone(), torch.zeros(2), counts, lambda: None)
+    binding = None if mode == "online" else SimpleNamespace(
+        mode="shadow" if mode == "shadow" else "replay",
+        control="independent" if mode == "independent" else "online",
+        _logical_ids=ids.clone(), _ready="archive-ready", _execution_body=archive,
+        check=lambda *_: calls.append("preflight"),
+    )
+
+    def rank_outputs(*_):
+        calls.append("allocate")
+        return physical, mapping, work
+
+    def rank_plan(logical, output, planned_map, workspace, cap, proportional, fixed_owner):
+        assert logical is (ids if binding is None else binding._logical_ids)
+        assert output is physical and planned_map is mapping and workspace is work
+        assert (cap, proportional, fixed_owner) == (2, False, False)
+        calls.append("rank-plan")
+        output.fill_(2)
+
+    balance = SimpleNamespace(rank_outputs=rank_outputs, rank_plan=rank_plan,
+                              publish_and_acquire_weights=lambda: calls.append("rendezvous"))
+
+    def training_forward(x, output, p, w1, w2, s1, s2, y, limit, save_gate_up, save_dispatched_x,
+                         capture, fp32_topk, allocations, shared, dispatch_bf16, udma, replica, home, *native):
+        if mode == "online":
+            assert native[0] is balance and native[2:] == (False, False)
+            logical, planned_map, workspace = native[1]
+            assert torch.all(output == -1)
+            balance.rank_plan(logical, output, planned_map, workspace, 2, *native[2:])
+        else:
+            assert not native
+        if mode in ("replay", "independent"):
+            assert output is archive.physical_ids and torch.all(output == 3)
+        else:
+            assert output is physical and torch.all(output == 2)
+        calls.append("forward")
+        return SimpleNamespace(counts=counts)
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda *_: caller), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    monkeypatch.setattr(op, "_extension", lambda: SimpleNamespace(_StreamAllocations=object))
+    monkeypatch.setattr(op, "_execution_weights", lambda owner, q1, q2, *_, **kw: (q1, q2, ("replica",)))
+    monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args: SimpleNamespace(body=lambda _: online))
+    buffer = SimpleNamespace(
+        hidden=64, intermediate_hidden=64, num_experts=2, num_shared_experts=0,
+        num_topk=1, num_max_tokens_per_rank=2, _device=x.device, _lock=threading.Lock(),
+        _sequence=0, _prepare=lambda *args, **kwargs: None, _plan_spec=lambda _: spec, max_recv_tokens=2,
+        _runtime=SimpleNamespace(rank=0, world_size=2, ensure_alive=lambda: None, use_caller_stream=lambda: caller),
+        _balance=balance, _plan=SimpleNamespace(training_forward=training_forward),
+        _symmetric_weight_range=object(), _symmetric_weight_addresses=lambda _: (1, 2, 3, 4),
+        flexbal=True, fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8",
+        flexbal_owner_push=False, flexbal_proportional=False, flexbal_fixed_owner=False,
+        dispatch_bf16=False, _udma_stages=0, shared_forward=None, shared_backward=None,
+        dispatch_rebuilder=None, dispatch_rebuilder_factory=None, save_dispatched_x=False,
+    )
+    op.run(torch.empty_like(x), x, ids, p, w1, w2, buffer, None, 0,
+           execution_plan=binding, prepared=prepared)
+    assert calls.index("registered-1") < calls.index("rendezvous" if mode == "independent" else "rank-plan")
+    assert calls.count("rank-plan") == (mode != "independent")
+    assert calls.count("allocate") == (mode != "independent")
+    assert calls.count("rendezvous") == (mode == "independent")
+    assert calls[-1] == "forward"
+    assert torch.all(archive.physical_ids == 3)
+
+
+def test_prepared_routed_tuple_retains_shared_snapshot_version(monkeypatch):
+    from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal as op
+    from deep_ep_experimental.megamoe.api import prepare_w8a8_weights
+
+    w1 = torch.zeros(1, 128, 64, dtype=torch.bfloat16)
+    w2 = torch.zeros(1, 64, 64, dtype=torch.bfloat16)
+    stream = SimpleNamespace(record_event=object)
+    routed = (object(), object())
+    forward, dgrad = (object(),) * 4, (object(),) * 4
+    monkeypatch.setattr(_w8a8, "prepare_weights", lambda *_: routed)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda *_: stream), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    monkeypatch.setattr(op, "_prepare_shared_planes", lambda *_: (forward, (None, None)))
+    monkeypatch.setattr(op, "_shared_dgrad_from_blocks", lambda *_: dgrad)
+    prepared = prepare_w8a8_weights(w1, w2, shared_weights=(w1, w2))
+    assert tuple(prepared) == routed
+    assert prepared.shared.validate(w1, w2) == op.PreparedSharedW8A8Weights(
+        forward, dgrad, stream, prepared.shared.operands.ready,
+    )
+    w2.add_(1)
+    with pytest.raises(ValueError, match="Shared weights changed"):
+        prepared.shared.validate(w1, w2)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype):
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")

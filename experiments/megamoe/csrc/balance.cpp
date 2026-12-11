@@ -205,10 +205,10 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
+    for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
                    config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner);
-    for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
 }
 
 void BalancePlan::publish_and_acquire_weights()

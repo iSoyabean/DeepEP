@@ -15,6 +15,7 @@ from torch.autograd.function import once_differentiable
 from ._rank_plan import Invocation, PlanDiagnostics
 from .api import _extension, _routed_weight_layout
 from ._w8a8 import (
+    PreparedSharedW8A8Weights,
     PreparedW8A8Weight,
     _block_quant,
     _quantize,
@@ -48,6 +49,56 @@ def _shared_dgrad_from_blocks(first, second):
         q2.view(torch.uint8).T.contiguous().view(q2.dtype),
         st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
     )
+
+
+class _PreparedSharedWeights:
+    def __init__(self, weights, operands):
+        self.weights = weights
+        self.versions = tuple(t._version for t in weights)
+        self.operands = operands
+
+    def validate(self, w1, w2):
+        if any(expected is not actual or version != actual._version
+               for expected, actual, version in zip(self.weights, (w1, w2), self.versions)):
+            raise ValueError("Shared weights changed after prepare_w8a8_weights")
+        return self.operands
+
+
+class _PreparedWeightsWithShared(tuple):
+    def __new__(cls, routed, shared):
+        result = super().__new__(cls, routed)
+        result.shared = shared
+        return result
+
+
+def _prepare_shared_planes(w1, w2):
+    native = getattr(_extension(), "quantize_shared_w8a8_2d", None)
+    if native is not None:
+        forward, first, second = native(w1, w2)
+        return tuple(forward), (tuple(first), tuple(second))
+    blocks = tuple(_block_quant(value[0]) for value in (w1, w2))
+    forward = tuple(operand for q, scale, _ in blocks
+                    for operand in (q, scale.view(torch.uint8).flatten(1)))
+    return forward, blocks
+
+
+@torch.no_grad()
+def prepare_shared_weights(routed, shared, device):
+    if not isinstance(shared, (tuple, list)) or len(shared) != 2:
+        raise ValueError("shared_weights must contain (shared W1, shared W2)")
+    w1, w2 = shared
+    if (any(not isinstance(t, torch.Tensor) or t.device != device or t.dtype != torch.bfloat16
+            or t.ndim != 3 or t.shape[0] != 1 or not t.is_contiguous() or t.is_inference()
+            for t in shared)
+            or w1.shape[1] != 2 * w2.shape[2] or w1.shape[2] != w2.shape[1]
+            or not w2.shape[1] or not w2.shape[2] or w2.shape[1] % 64 or w2.shape[2] % 64):
+        raise ValueError("shared_weights must be local versioned BF16 [1, 2F, H] and [1, H, F] with H/F aligned to 64")
+    stream = torch.npu.current_stream(device)
+    w1.record_stream(stream)
+    w2.record_stream(stream)
+    forward, blocks = _prepare_shared_planes(w1, w2)
+    operands = PreparedSharedW8A8Weights(forward, _shared_dgrad_from_blocks(*blocks), stream, stream.record_event())
+    return _PreparedWeightsWithShared(routed, _PreparedSharedWeights((w1, w2), operands))
 
 
 def _shared_w1_transposed(w1, operand=None):
@@ -193,13 +244,15 @@ def _execution_weights(owner, q1, q2, mapping, allocations, *, owner_push=False,
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, invocation=None, prepared=None):
     allocations = _extension()._StreamAllocations()
     pending = invocation.forward_weights if invocation is not None else None
+    rank_launch = invocation.rank_launch if invocation is not None else ()
     if prepared is not None:
-        caller = torch.npu.current_stream(x.device)
-        for operand in prepared:
-            if caller != operand.stream:
-                caller.wait_event(operand.ready)
-            for value in operand.forward_pair:
-                value.record_stream(caller)
+        if not rank_launch:
+            caller = torch.npu.current_stream(x.device)
+            for operand in prepared:
+                if caller != operand.stream:
+                    caller.wait_event(operand.ready)
+                for value in operand.forward_pair:
+                    value.record_stream(caller)
         q1, q2 = (operand.forward_pair for operand in prepared)
     elif pending is not None:
         q1, q2, ready = pending
@@ -242,7 +295,10 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         owner._udma_stages,
         replica[0] if replica else None,
         home,
+        *rank_launch,
     )
+    if rank_launch:
+        invocation.rank_launch = ()
     return state, q1, allocations
 
 
@@ -564,21 +620,24 @@ def _shared_forward_inputs(x, w1, w2, owner, invocation=None, prepared_shared=No
 
 def _await_registered_weights(buffer, caller, prepared):
     if prepared is None or buffer._symmetric_weight_range is None:
-        return
+        return False
     planes = tuple(t for weight in prepared for t in weight.forward_pair)
-    if buffer._symmetric_weight_addresses(planes):
-        for weight in prepared:
-            if caller != weight.stream:
-                caller.wait_event(weight.ready)
+    if not buffer._symmetric_weight_addresses(planes):
+        return False
+    for weight in prepared:
+        if caller != weight.stream:
+            caller.wait_event(weight.ready)
+    return True
 
 
-def _publish_and_acquire_weights(buffer, logical_ids, capture, independent):
+def _publish_and_acquire_weights(buffer, logical_ids, capture, independent, defer_plan):
     if independent:
         buffer._balance.publish_and_acquire_weights()
         return None
     physical, mapping, workspace = buffer._balance.rank_outputs(logical_ids, capture)
-    buffer._balance.rank_plan(logical_ids, physical, mapping, workspace, buffer.max_recv_tokens,
-                              buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+    if not defer_plan:
+        buffer._balance.rank_plan(logical_ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                  buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
     return physical, mapping, workspace
 
 
@@ -660,6 +719,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         sequence = buffer._sequence
         error = None
         try:
+            bundled_shared = getattr(prepared, "shared", None)
+            if bundled_shared is not None:
+                if prepared_shared is not None:
+                    raise ValueError("Supply shared weights in either prepared_weights or prepared_shared_weights")
+                if (sw1 is None or sw2 is None or not buffer.fuse_shared_and_redispatch
+                        or buffer.shared_precision != "mxfp8" or buffer._shared_weight_quant != "2d"):
+                    raise ValueError("Bundled shared weights require fused FlexBal with native 2D MXFP8 shared weights")
+                prepared_shared = bundled_shared.validate(sw1, sw2)
             call = _validate_call(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1, sw2, prepared,
                                   weight_grad_dtype, weight_grad_out, prepared_shared)
         except (ValueError, TypeError, RuntimeError, IndexError) as exc:
@@ -675,7 +742,12 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             from ._rank_plan import DeviceRankPlan
             timer_capture = getattr(buffer, "_timer_capture", None)
             # Both controls release registered weights after the producer event.
-            _await_registered_weights(buffer, caller, prepared)
+            symmetric = _await_registered_weights(buffer, caller, prepared)
+            # A native launch writes its physical IDs in place. An explicit plan
+            # keeps the online rendezvous on scratch or selects the independent one.
+            defer_plan = (execution_plan is None and symmetric and buffer.fuse_shared_and_redispatch
+                          and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
+                          and not buffer.dispatch_bf16)
             prepare_shared = (bool(shared) and prepared_shared is None
                               and buffer.shared_forward is None and buffer.shared_precision == "mxfp8")
             cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
@@ -696,7 +768,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             if execution_plan is not None:
                 caller.wait_event(execution_plan._ready)
                 planner_ids = execution_plan._logical_ids
-            online_outputs = _publish_and_acquire_weights(buffer, planner_ids, timer_capture is not None, independent)
+            online_outputs = _publish_and_acquire_weights(
+                buffer, planner_ids, timer_capture is not None, independent, defer_plan,
+            )
             if enqueue_weights:
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
@@ -710,9 +784,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                         sw1.record_stream(stream)
                         sw2.record_stream(stream)
                         if reuse_shared_dgrad:
-                            shared_blocks = tuple(_block_quant(value[0]) for value in (sw1, sw2))
-                            shared_planes = tuple(operand for q, scale, _ in shared_blocks
-                                                  for operand in (q, scale.view(torch.uint8).flatten(1)))
+                            shared_planes, shared_blocks = _prepare_shared_planes(sw1, sw2)
                         else:
                             shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
@@ -726,6 +798,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 body = online.body(buffer._plan_spec(ids.shape[0]))
             invocation = Invocation(body, forward_weights=forward_weights, shared_blocks=shared_blocks,
                                     shared_weight_planes=(shared_planes, weights_ready) if shared_planes is not None else None)
+            if defer_plan:
+                invocation.rank_launch = (buffer._balance, (planner_ids, mapping, workspace),
+                                          buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             if timer_capture is not None and online_outputs is not None:
                 timer_capture.rank_workspace = online_outputs[-1]
             ids, experts = body.physical_ids, e + body.spec.replica_slots
