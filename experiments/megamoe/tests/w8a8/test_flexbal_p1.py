@@ -12,7 +12,7 @@ from experiments.megamoe.tests.w8a8.run_flexbal_training import arguments
 @pytest.mark.parametrize(("case", "capacity", "fingerprint"), [
     ("equal", 32768, "e4a50cac24ba3e6603d5ccac4deb3d18934daaaaa095ef023bd1841792d8500b"),
     ("dual", 51200, "977db22cf0ff6ceeaae34b70b22fed0818c96201c217d44e999f42c68f63485f"),
-    ("skew", 71168, None),
+    ("skew", 71168, "babd5cdff88a321b56e2b14f3a071a3e8fad5d7c0f4aedb3573862ce178025d9"),
 ])
 def test_p1_fixture_respects_route_and_capacity_contract(case, capacity, fingerprint):
     routes = make_routes(case)
@@ -20,10 +20,7 @@ def test_p1_fixture_respects_route_and_capacity_contract(case, capacity, fingerp
     assert np.all(np.diff(np.sort(routes, axis=-1), axis=-1) > 0)
     counts = np.bincount(routes.ravel(), minlength=64).reshape(8, 8).sum(axis=1)
     assert counts.max() <= capacity
-    if fingerprint:
-        assert route_hash(routes) == fingerprint
-    else:
-        assert counts[0] == 71104 and np.all(counts[1:] < 32768)
+    assert route_hash(routes) == fingerprint
 
 
 def test_public_2d_vmm_requires_fused_receiver_pull(monkeypatch):

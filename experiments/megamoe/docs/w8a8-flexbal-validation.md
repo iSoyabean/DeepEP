@@ -35,7 +35,7 @@ bash experiments/megamoe/scripts/build.sh
 python -m pip install -r experiments/megamoe/tests/requirements.txt
 ```
 
-Use the same test checkout and activate each wheel's environment in turn. Execute from the PR checkout root. Generate the fixtures once and use separate result directories for each arm. Equal and dual reproduce the historical ordered logical routes. The generated skew fixture is portable. To use the measured skew routes, pass `--historical-skew "$SKEW_ARCHIVE"` to the generator. It verifies the historical logical SHA256 before using that file.
+Use the same test checkout and activate each wheel's environment in turn. Execute from the PR checkout root. Generate the fixtures once and use separate result directories for each arm. All three generated fixtures reproduce the historical ordered logical routes from synthetic inputs. The CPU tests verify the logical int32 SHA256 for each case and require no route archive.
 
 ```bash
 python experiments/megamoe/tests/w8a8/prepare_flexbal_p1.py p1-routes
