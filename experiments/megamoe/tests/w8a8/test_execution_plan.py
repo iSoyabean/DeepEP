@@ -2,6 +2,7 @@
 
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 import threading
 from weakref import ref
@@ -154,6 +155,25 @@ def _group_worker(rank, path):
             assert partial["dw2"].item() == (12.0 if own_rank == 0 else 3.0)
             assert partial["counts"].item() == 2
 
+            from experiments.megamoe.tests.bf16.accuracy import combine_baseline
+
+            rows = torch.arange(2)
+            value = torch.tensor([2, 3], dtype=torch.bfloat16) * rank
+            reference = dict(
+                routes=[dict(rows=rows, slots=torch.full_like(rows, own_rank), y=value[:, None],
+                             dx=(value * 3)[:, None], dp=-value)],
+                ids=torch.tensor([[0, 1], [0, 1]]), weights=torch.tensor([[.25, .75], [.25, .75]]),
+                dw1=partial["dw1"], dw2=partial["dw2"], reference="w8a8", topk_weight_dtype=torch.bfloat16,
+            )
+            args = SimpleNamespace(seq=1, hidden=1, topk=2, inference=False)
+            result = combine_baseline(reference, args, own_rank, 2, "cpu", group=group)
+            assert result["y"].item() == (own_rank + 2) * 3
+            assert result["dx"].item() == (own_rank + 2) * 9
+            assert result["dtopk_weights"].tolist() == [[-(own_rank + 2), -2 * (own_rank + 2)]]
+            args.inference = True
+            result = combine_baseline(reference, args, own_rank, 2, "cpu", group=group)
+            assert result["y"].item() == (own_rank + 2) * 1.75
+
             control = "independent" if own_rank else "online"
             different_control = ReplayBinding.prepare("replay", group, snapshot, local, own_rank, stream, control=control)
             with pytest.raises(ValueError, match="ranks disagree"):
@@ -192,7 +212,8 @@ def _group_worker(rank, path):
         dist.destroy_process_group()
 
 
-def test_subgroup_preflight_and_reference_use_global_rank_endpoints(tmp_path):
+def test_subgroup_preflight_and_reference_use_global_rank_endpoints(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "bf16"))
     mp.spawn(_group_worker, args=(str(tmp_path / "rendezvous"),), nprocs=3)
 
 

@@ -12,21 +12,22 @@ def combine_baseline(partial, args, rank, world, device, *, group=None):
     from npu_baseline import unpermute_routes
 
     m, h = args.seq, args.hidden
+    destinations = range(world) if group is None else [dist.get_global_rank(group, r) for r in range(world)]
     if args.inference:
         weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
-        for destination in range(world):
+        for destination, global_rank in enumerate(destinations):
             buffer = torch.zeros((m, args.topk, h), dtype=torch.float32)
             for route in partial["routes"]:
                 mask = route["rows"] // m == destination
                 buffer[route["rows"][mask] % m, route["slots"][mask]] = route["y"][mask].float()
-            dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
+            dist.reduce(buffer.view(torch.int32), dst=global_rank, op=dist.ReduceOp.BOR, group=group)
             if destination == rank:
                 routes = buffer.to(device)
                 y = routes[:, 0] * weights[:, 0:1]
                 for slot in range(1, args.topk):
                     y += routes[:, slot] * weights[:, slot : slot + 1]
         return {"y": y.bfloat16().cpu()}
-    for destination in range(world):
+    for destination, global_rank in enumerate(destinations):
         # Every row/slot has one owning expert. FP32 carries BF16 y/dx and
         # either BF16 or FP32 dp exactly; no route contributions are combined.
         buffer = torch.zeros((m, args.topk, 2 * h + 1), dtype=torch.float32, device="cpu")
@@ -37,7 +38,7 @@ def combine_baseline(partial, args, rank, world, device, *, group=None):
             buffer[rows, slots, h : 2 * h] = route["dx"][mask].float()
             buffer[rows, slots, -1] = route["dp"][mask].float()
         # Each slot has a single writer. Transport its bits, including negative zero.
-        dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
+        dist.reduce(buffer.view(torch.int32), dst=global_rank, op=dist.ReduceOp.BOR, group=group)
         if rank == destination:
             ids = partial["ids"][rank * m : (rank + 1) * m]
             result = unpermute_routes(
