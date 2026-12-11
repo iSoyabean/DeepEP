@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_w8a8_dz_ready.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -216,10 +217,6 @@ private:
                 a.saveMode == kSaveMxFp8 && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
-    __aicore__ inline bool WaitDzAtCube(uint32_t expert) const
-    {
-        return expert == 0U;
-    }
 #ifdef DEEPEP_MEGAMOE_UDMA
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
@@ -411,6 +408,10 @@ private:
     __aicore__ inline uint32_t DzStripes() const
     {
         return a.saveMode != kSaveNone && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+    }
+    __aicore__ inline bool AggregatesDzDone() const
+    {
+        return MegaMoeTrainW8A8::AggregatesDzDone(a.flexbalFastPath, DzStripes());
     }
     __aicore__ inline __gm__ int32_t* DzStripeReady(uint32_t expert, uint32_t stripe) const
     {

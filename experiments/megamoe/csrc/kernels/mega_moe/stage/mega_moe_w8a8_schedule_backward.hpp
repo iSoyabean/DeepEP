@@ -58,7 +58,7 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
-    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
+    if (section == DZ_DONE && AggregatesDzDone()) {
         // The striped dW1 path uses its own readiness lines. All remaining
         // consumers of DZ_DONE require every AIV producer to have retired.
         auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0));
@@ -85,11 +85,9 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
-    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
-        WaitFlagValue(section, e, 0, count);
-        return;
-    }
-    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
+    const auto lines = section == DZ_DONE && AggregatesDzDone() ? DzDoneLines(true, count)
+                                                              : ProducerReadyLines{count, static_cast<int32_t>(value)};
+    for (uint32_t line = 0; line < lines.count; ++line) WaitFlagValue(section, e, line, lines.required);
 }
 
 // Owner AIV0 lanes produce both dX and dP in the fused MTE path. Publish the
@@ -554,13 +552,15 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     while (dw2DonorVisit_ < visit) {
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
         if (dw2Job_ < jobs) {
-            const uint32_t dependencies = workers + (WaitDzAtCube(donor) ? VCores() : 0U);
+            const auto dz = Dw2DzDoneLines(donor, AggregatesDzDone(), VCores());
+            const uint32_t dependencies = workers + dz.count;
             while (dw2Producers_ < dependencies) {
                 const bool needDz = dw2Producers_ >= workers;
                 const uint32_t producer = needDz ? dw2Producers_ - workers : dw2Producers_;
                 auto ready = reinterpret_cast<__gm__ int32_t*>(
                     FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, donor, producer));
-                if (ReadGmByPassDCache(ready) < 1) return false;
+                const int32_t value = ReadGmByPassDCache(ready);
+                if (needDz ? !dz.Reached(value) : value < 1) return false;
                 ++dw2Producers_;
             }
             if (Rows(donor)) return true;
@@ -1024,10 +1024,10 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
 
 __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
-    const auto waitProducers = [&](uint32_t flag, uint32_t workers) __aicore__ {
-        for (uint32_t worker = 0; worker < workers; ++worker) {
-            auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, worker));
-            while (ReadGmByPassDCache(ptr) < 1) {
+    const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
+        for (uint32_t line = 0; line < lines.count; ++line) {
+            auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, line));
+            while (!lines.Reached(ReadGmByPassDCache(ptr))) {
                 if (CanRunReadyDw1Tile()) {
                     RunReadyDw1Tile();
                 } else {
@@ -1038,8 +1038,8 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             }
         }
     };
-    waitProducers(D_WGRAD_READY, GetBlockNum());
-    if (WaitDzAtCube(e)) waitProducers(DZ_DONE, VCores());
+    waitProducers(D_WGRAD_READY, {GetBlockNum(), 1});
+    waitProducers(DZ_DONE, Dw2DzDoneLines(e, AggregatesDzDone(), VCores()));
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
