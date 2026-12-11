@@ -392,7 +392,8 @@ __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) c
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
     const uint32_t block = GetBlockIdx();
-    if (!a.flexbalFastPath || (a.udmaStages && !UsesReplicaSchedule()) || GetBlockNum() != 32 ||
+    if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
+        GetBlockNum() != 32 ||
         a.hidden != 7168 || a.ffn != 2560) {
         return block;
     }

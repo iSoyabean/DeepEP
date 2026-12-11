@@ -17,6 +17,8 @@
 
 `backward_redispatch` 选择重传所用的 `"udma"` 或 `"mte"`。开启重传由 `save_dispatched_x=False` 控制。发布 UDMA 构建的五段训练通信默认走 UDMA。
 
+对于每节点 8 rank 的 W8A8 EP16 和 EP32，走 MXFP8 Dispatch 时，发布包默认仅在 `hidden_size < 4096` 启用小 hidden UDMA 调优。可在每个训练 rank 的启动环境中设置 `DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA=0` 关闭，或设为 `1` 跳过 hidden 门槛。省略该变量或设为 `auto` 使用自动规则。五段传输各自的 UDMA/MTE 选择继续由接口参数决定。
+
 `gmm1_save_type="mxfp8"`（W8A8 默认）保存路由 Gate/Up，`"none"` 在反向重算路由 GMM1。`save_shared_gate_up=True`（默认）独立地将共享 Gate/Up 保存为 BF16。改成 `False` 后，共享反向从本地 X 和共享 W1 重算。这两项都可以和算子内 X 重传一起用。
 
 框架接管时，应在对应 microbatch 的前向前设置回调。共享反向回调接收 `(x, sw1, sw2, gate_up, dy, limit)`，返回一个无参等待函数，取出 `(shared_dx, shared_dw1, shared_dw2)`。X 重建回调是无参函数，可返回 `(x_bf16, p)`、`(x_h, scale_h, p)` 或 `(x_h, scale_h, x_token, scale_token, p)`。`dispatch_bf16=True` 时应返回 BF16 原值或带 token 向操作数的五元组。五元组在保存路由 Gate/Up 时允许两项 H 向输入都为 `None`。重建行序按本地专家、源 rank、源 token／TopK slot 排列，`p` 保持前向 dtype。异步回调在交付结果前应把等待事件排到消费流上。

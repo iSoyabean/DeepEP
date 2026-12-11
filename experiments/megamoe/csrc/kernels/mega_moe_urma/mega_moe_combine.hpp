@@ -29,18 +29,30 @@ __aicore__ inline void DrainForwardPeers(MegaMoeImpl::ForwardCombinePendingPeers
     }
 }
 
-// Forward Dispatch and Combine interleave on the same AIV and QP. Use the
-// scalar WQE writer for both. Drain the peer's writes before releasing its rows.
+// Dispatch and Combine share the AIV/QP. Submit any partial batch
+// before returning to Dispatch, and drain before releasing the source rows.
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t rows, uint32_t rowBytes,
-                                      int peer, uint32_t qp, DestinationRow destinationRow)
+                                      int peer, uint32_t qp, __ubuf__ uint8_t* wqeScratch, DestinationRow destinationRow)
 {
+    constexpr uint32_t batchWqes = 4;
+    aclshmemx_submit_state_t pending{};
     for (uint32_t first = 0; first < rows;) {
         const uint64_t target = destinationRow(first);
         uint32_t end = first + 1;
         while (end < rows && destinationRow(end) == target + end - first) ++end;
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S>(dst + target * rowBytes, src + uint64_t(first) * rowBytes,
-                                                  nullptr, (end - first) * rowBytes, peer, qp);
+        auto* destination = dst + target * rowBytes;
+        auto* source = src + uint64_t(first) * rowBytes;
+        const uint32_t bytes = (end - first) * rowBytes;
+        if (!wqeScratch || (pending.pending_count == 0U && end == rows)) {
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S>(destination, source, nullptr, bytes, peer, qp);
+        } else if (pending.pending_count + 1U == batchWqes || end == rows) {
+            aclshmemx_udma_qp_put_nbi<uint8_t>(destination, source, wqeScratch, bytes, peer, qp, EVENT_ID7,
+                                               aclshmemx_submit_t(pending));
+        } else {
+            aclshmemx_udma_qp_put_nbi<uint8_t>(destination, source, wqeScratch, bytes, peer, qp, EVENT_ID7,
+                                               aclshmemx_defer_t(pending));
+        }
         first = end;
     }
     if constexpr (WaitForCompletion) {

@@ -73,8 +73,10 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     const uint32_t mapBatch = kDispatchMapElements / a.mapStride;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool paceGets = remote && (a.udmaStages & MegaMoeTransport::BackwardDispatch);
+    const bool tuneWindow = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages);
 #else
     constexpr bool paceGets = false;
+    constexpr bool tuneWindow = false;
 #endif
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
@@ -87,11 +89,26 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
             // Bound the outstanding GETs on each peer/QP. Data and scale both
             // land in their final planes before the existing dHp ready signal.
-            const uint32_t window = paceGets ? 32 : count;
+            const uint32_t window = paceGets ? (tuneWindow ? 64 : 32) : count;
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
                 const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;
                 const auto records = maps[done * a.mapStride];
+#ifdef DEEPEP_MEGAMOE_UDMA
+                const uint32_t source = static_cast<uint32_t>(records.GetValue(0));
+                if (paceGets && tuneWindow && source != a.rank &&
+                    source == static_cast<uint32_t>(records.GetValue((n - 1U) * a.mapStride))) {
+                    RetireDxPutForPeer(source);
+                    WaitReplaySource(source);
+                    LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 32 * 64};
+                    MegaMoeUrma::GetIndexedMxRows(
+                        Addr(q + offset), Addr(s + offset / 32), Peer(a.rank, peer.xq),
+                        Peer(a.rank, peer.xq + uint64_t(a.maxTokens) * a.hidden), n, a.hidden,
+                        source, BackwardUdmaQueue(), reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
+                        [&](uint32_t i) __aicore__ { return static_cast<uint32_t>(records.GetValue(i * a.mapStride + 1)); });
+                    continue;
+                }
+#endif
                 FetchRows<false>(records, n, peer.xq, q + offset, a.hidden);
                 FetchRows(records, n, peer.xq + uint64_t(a.maxTokens) * a.hidden, s + offset / 32, a.hidden / 32);
             }

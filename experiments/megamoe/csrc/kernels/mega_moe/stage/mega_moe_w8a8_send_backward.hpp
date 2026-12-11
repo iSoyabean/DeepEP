@@ -5,16 +5,34 @@
 #pragma once
 
 #ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window)
+{
+    if (window.peer < 0) return;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, window.expert,
+                                         window.row, window.rows, window.column, 256, 256, 0, window.width, 0x4231,
+                                         window.peer);
+#endif
+    aclshmemx_udma_qp_quiet(window.peer, BackwardUdmaQueue());
+    window.peer = -1;
+    window.rows = 0;
+}
+
 __aicore__ inline void FusedTrain::RetireDxPut()
 {
-    if (pendingDxPeer_ < 0) return;
-#ifdef DEEPEP_MEGAMOE_TIMER
-    MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, pendingDxExpert_,
-                                         pendingDxRow_, pendingDxRows_, pendingDxColumn_, 256, 256, 0, pendingDxColumns_, 0x4231,
-                                         pendingDxPeer_);
-#endif
-    aclshmemx_udma_qp_quiet(pendingDxPeer_, BackwardUdmaQueue());
-    pendingDxPeer_ = -1;
+    const uint32_t peers = UsesDxPutWindows() ? kDxWindowPeers : 1U;
+    for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i]);
+}
+
+__aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
+{
+    if (!UsesDxPutWindows()) {
+        RetireDxPut();
+        return;
+    }
+    for (auto& window : pendingDx_) {
+        if (window.peer == static_cast<int32_t>(peer)) RetireDxWindow(window);
+    }
 }
 #endif
 
@@ -56,7 +74,23 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             const uint32_t span = end - first;
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (target != a.rank && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
-                RetireDxPut();
+                const bool tuneWindow = UsesDxPutWindows();
+                const uint32_t peers = tuneWindow ? kDxWindowPeers : 1U;
+                uint32_t slot = 0;
+                if (tuneWindow) {
+                    uint32_t free = peers;
+                    while (slot < peers && pendingDx_[slot].peer != static_cast<int32_t>(target)) {
+                        if (pendingDx_[slot].peer < 0 && free == peers) free = slot;
+                        ++slot;
+                    }
+                    if (slot == peers) slot = free;
+                    if (slot == peers) {
+                        RetireDxPut();
+                        slot = 0;
+                    }
+                }
+                auto& window = pendingDx_[slot];
+                if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window);
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);
@@ -64,14 +98,16 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
                                                    [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
-                pendingDxPeer_ = target;
 #ifdef DEEPEP_MEGAMOE_TIMER
-                pendingDxExpert_ = expert;
-                pendingDxRow_ = row + gFirst;
-                pendingDxRows_ = span;
-                pendingDxColumn_ = traceColumn;
-                pendingDxColumns_ = traceWidth;
+                if (window.rows == 0) {
+                    window.expert = expert;
+                    window.row = row + gFirst;
+                    window.column = traceColumn;
+                    window.width = traceWidth;
+                }
 #endif
+                window.peer = static_cast<int32_t>(target);
+                window.rows += span;
             } else
 #endif
             {

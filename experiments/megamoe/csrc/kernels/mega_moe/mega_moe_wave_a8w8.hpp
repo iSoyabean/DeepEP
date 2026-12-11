@@ -447,6 +447,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         const uint32_t wqeAddr = (tail + wqeBytes - 1) / wqeBytes * wqeBytes;
         LocalTensor<uint8_t> wqe(TPosition::VECCALC, wqeAddr, MAX_DISPATCH_BUFFER_COUNT * wqeBytes);
         tokenDispatchScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+        if (MegaMoeTransport::UseW8A8SmallHiddenTuning(params_.tilingData->udmaStages) &&
+            wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
+            waveCombineScratch_.wqeScratch = tokenDispatchScratch_.wqeScratch;
+        }
     }
 #endif
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
@@ -827,7 +831,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         // Retain the full-Wave peer and owner mapping while advancing each
         // owner's part in bounded turns. Shorter Dispatch turns balance the
         // two-group Combine limit without moving more work to the drain.
-        constexpr uint32_t dispatchRows = 16;
+        uint32_t dispatchRows = 16;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // A 16-row turn would prevent a steady segment from filling the transport window.
+        if (MegaMoeTransport::UseSmallRecordDispatchWindow(*params_.tilingData)) {
+            dispatchRows = MegaMoeTransport::kDispatchSmallRecordRows;
+        }
+#endif
         const uint32_t stepRows = (sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {

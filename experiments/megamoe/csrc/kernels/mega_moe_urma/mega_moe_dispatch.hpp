@@ -55,4 +55,40 @@ __aicore__ inline void GetIndexedRows(__gm__ uint8_t* destination, __gm__ uint8_
     }
 }
 
+
+// The two planes consume the same source index and share the peer/QP and completion.
+// Scratch holds at most 32 WQEs, with no unsubmitted state crossing a call.
+template <bool WaitForCompletion = true, class SourceRow>
+__aicore__ inline void GetIndexedMxRows(__gm__ uint8_t* dataDst, __gm__ uint8_t* scaleDst,
+                                       __gm__ uint8_t* dataSrc, __gm__ uint8_t* scaleSrc, uint32_t rows,
+                                       uint32_t dataBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
+                                       uint32_t event, SourceRow sourceRow)
+{
+    constexpr uint32_t rowsPerSubmit = 16;
+    const uint32_t scaleBytes = dataBytes / 32U;
+    for (uint32_t first = 0; first < rows; first += rowsPerSubmit) {
+        const uint32_t left = rows - first;
+        const uint32_t count = left < rowsPerSubmit ? left : rowsPerSubmit;
+        aclshmemx_submit_state_t state{};
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t row = first + i;
+            const uint64_t token = sourceRow(row);
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dataDst + uint64_t(row) * dataBytes,
+                dataSrc + token * dataBytes, scratch, dataBytes, peer, qp, event, aclshmemx_defer_t(state));
+            auto* dst = scaleDst + uint64_t(row) * scaleBytes;
+            auto* src = scaleSrc + token * scaleBytes;
+            if (i + 1U == count) {
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, scaleBytes, peer, qp, event,
+                                                  aclshmemx_submit_t(state));
+            } else {
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, scaleBytes, peer, qp, event,
+                                                  aclshmemx_defer_t(state));
+            }
+        }
+    }
+    if constexpr (WaitForCompletion) {
+        if (rows) aclshmemx_udma_qp_quiet(peer, qp);
+    }
+}
+
 }  // namespace MegaMoeUrma

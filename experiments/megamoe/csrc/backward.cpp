@@ -10,6 +10,7 @@
 #include "shmem.h"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "w8a8_dispatch_qp_plan.hpp"
+#include "w8a8_udma_policy.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
@@ -476,7 +477,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
     }
     a.peers = address(peers_);
-    a.udmaStages = udma_stages;
+    a.udmaStages = W8A8TrainingTransport(udma_stages, a.hidden, a.world, a.ranksPerNode, dispatch_bf16);
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {
