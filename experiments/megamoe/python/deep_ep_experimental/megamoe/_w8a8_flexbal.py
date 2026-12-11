@@ -46,6 +46,60 @@ def _shared_dgrad_from_blocks(first, second):
     )
 
 
+class _PreparedSharedWeights:
+    """Explicit snapshot owned by the result of prepare_w8a8_weights."""
+
+    def __init__(self, weights, forward, dgrad, stream):
+        self.weights = weights
+        self.versions = tuple(t._version for t in weights)
+        self.forward = forward
+        self.dgrad = dgrad
+        self.stream = stream
+        self.ready = stream.record_event()
+
+    def validate(self, w1, w2):
+        if any(expected is not actual or version != actual._version
+               for expected, actual, version in zip(self.weights, (w1, w2), self.versions)):
+            raise ValueError("Shared weights changed after prepare_w8a8_weights")
+
+
+class _PreparedWeightsWithShared(tuple):
+    def __new__(cls, routed, shared):
+        result = super().__new__(cls, routed)
+        result.shared = shared
+        return result
+
+
+def _prepare_shared_planes(w1, w2):
+    native = getattr(_extension(), "quantize_shared_w8a8_2d", None)
+    if native is not None:
+        forward, first, second = native(w1, w2)
+        return tuple(forward), (tuple(first), tuple(second))
+    blocks = tuple(_block_quant(value[0]) for value in (w1, w2))
+    forward = tuple(operand for q, scale, _ in blocks
+                    for operand in (q, scale.view(torch.uint8).flatten(1)))
+    return forward, blocks
+
+
+@torch.no_grad()
+def prepare_shared_weights(routed, shared, device):
+    if not isinstance(shared, (tuple, list)) or len(shared) != 2:
+        raise ValueError("shared_weights must contain (shared W1, shared W2)")
+    w1, w2 = shared
+    if (any(not isinstance(t, torch.Tensor) or t.device != device or t.dtype != torch.bfloat16
+            or t.ndim != 3 or t.shape[0] != 1 or not t.is_contiguous() or t.is_inference()
+            for t in shared)
+            or w1.shape[1] != 2 * w2.shape[2] or w1.shape[2] != w2.shape[1]
+            or not w2.shape[1] or not w2.shape[2] or w2.shape[1] % 64 or w2.shape[2] % 64):
+        raise ValueError("shared_weights must be local versioned BF16 [1, 2F, H] and [1, H, F] with H/F aligned to 64")
+    stream = torch.npu.current_stream(device)
+    w1.record_stream(stream)
+    w2.record_stream(stream)
+    forward, blocks = _prepare_shared_planes(w1, w2)
+    snapshot = _PreparedSharedWeights((w1, w2), forward, _shared_dgrad_from_blocks(*blocks), stream)
+    return _PreparedWeightsWithShared(routed, snapshot)
+
+
 def _shared_w1_transposed(w1, operand=None):
     gate, up = w1[0].chunk(2)
     return (operand or _shared_operand)(torch.cat((gate.T, up.T)))
@@ -182,20 +236,21 @@ def _execution_weights(owner, q1, q2, placement, allocations, *, owner_push=Fals
         allocations.remember((first[0], replica[1]))
     else:
         allocations.remember((*first, *second, *replica[1:]))
-    placement.mapping.record_stream(caller)
     return first, second, replica
 
 
 def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, placement=None, prepared=None):
     allocations = _extension()._StreamAllocations()
     pending = getattr(placement, "forward_weights", None)
+    rank_launch = getattr(placement, "rank_launch", ())
     if prepared is not None:
         caller = torch.npu.current_stream(x.device)
         for operand in prepared:
-            if caller != operand.stream:
-                caller.wait_event(operand.ready)
-            for value in operand.forward_pair:
-                value.record_stream(caller)
+            if not rank_launch:
+                if caller != operand.stream:
+                    caller.wait_event(operand.ready)
+                for value in operand.forward_pair:
+                    value.record_stream(caller)
         q1, q2 = (operand.forward_pair for operand in prepared)
     elif pending is not None:
         q1, q2, ready = pending
@@ -237,6 +292,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         owner._udma_stages,
         replica[0] if replica else None,
         home,
+        *rank_launch,
     )
     return state, q1, allocations
 
@@ -271,8 +327,9 @@ class W8A8Function(torch.autograd.Function):
             owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
             placement, prepared
         )
-        shared_dgrad = ()
-        ctx.shared_dgrad_ready = None
+        prepared_shared = getattr(placement, "prepared_shared", None)
+        shared_dgrad = prepared_shared.dgrad if prepared_shared is not None else ()
+        ctx.shared_dgrad_ready = prepared_shared.ready if prepared_shared is not None else None
         blocks = getattr(placement, "shared_blocks", None)
         if blocks is not None:
             placement.shared_blocks = None
@@ -519,6 +576,9 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
     if w1 is None:
         return ()
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
+    prepared_shared = getattr(placement, "prepared_shared", None)
+    if prepared_shared is not None:
+        return state + prepared_shared.forward
     if owner.shared_precision == "mxfp8":
         prepared = getattr(placement, "shared_weight_planes", None)
         if prepared is None:
@@ -560,8 +620,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
         shared = validate_shared(buffer, sw1, sw2, match)
+        prepared_shared = getattr(prepared, "shared", None)
+        if prepared_shared is not None:
+            if (not shared or not buffer.flexbal or not buffer.fuse_shared_and_redispatch
+                    or buffer.shared_precision != "mxfp8" or buffer._shared_weight_quant != "2d"):
+                raise ValueError("Prepared shared weights require fused FlexBal with native 2D MXFP8 shared weights")
+            prepared_shared.validate(sw1, sw2)
         inputs = (x, ids, p, w1, w2, *shared)
         input_storage = {t.untyped_storage().data_ptr() for t in inputs}
+        if prepared_shared is not None:
+            input_storage.update(t.untyped_storage().data_ptr() for t in prepared_shared.forward + prepared_shared.dgrad)
         y_storage = y.untyped_storage().data_ptr()
         if y.requires_grad or y_storage in input_storage:
             raise ValueError("y must be separate storage without an existing autograd history")
@@ -587,6 +655,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             saved_inputs = (*inputs, y)
             if prepared is not None:
                 saved_inputs += tuple(t for operand in prepared for t in (*operand.forward_pair, *operand.dgrad_pair))
+            if prepared_shared is not None:
+                saved_inputs += prepared_shared.forward + prepared_shared.dgrad
             if stats is not None:
                 saved_inputs += (stats,)
             destinations = _validate_weight_grad_out(
@@ -607,12 +677,19 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             timer_capture = getattr(buffer, "_timer_capture", None)
             physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
             # Registered weights must be visible before the Planner rendezvous.
-            if prepared is not None and buffer._symmetric_weight_range is not None:
-                if buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)):
-                    for weight in prepared:
-                        if caller != weight.stream:
-                            caller.wait_event(weight.ready)
-            prepare_shared = bool(shared) and buffer.shared_forward is None and buffer.shared_precision == "mxfp8"
+            symmetric = (prepared is not None and buffer._symmetric_weight_range is not None
+                         and buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)))
+            if symmetric:
+                for weight in prepared:
+                    if caller != weight.stream:
+                        caller.wait_event(weight.ready)
+            defer_plan = (symmetric and buffer.fuse_shared_and_redispatch
+                          and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
+                          and not buffer.dispatch_bf16)
+            if prepared_shared is not None and caller != prepared_shared.stream:
+                caller.wait_event(prepared_shared.ready)
+            prepare_shared = (prepared_shared is None and bool(shared) and buffer.shared_forward is None
+                              and buffer.shared_precision == "mxfp8")
             cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
                             and not buffer._w8a8_standalone)
             reuse_shared_dgrad = (prepare_shared and gradients and buffer.shared_backward is None
@@ -626,8 +703,9 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     _, _, shared_planes, _, weights_ready = cached
             enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
             before_plan = caller.record_event() if enqueue_weights else None
-            buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
-                                      buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+            if not defer_plan:
+                buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                          buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
             if enqueue_weights:
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
@@ -641,9 +719,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                         sw1.record_stream(stream)
                         sw2.record_stream(stream)
                         if reuse_shared_dgrad:
-                            shared_blocks = tuple(_block_quant(value[0]) for value in (sw1, sw2))
-                            shared_planes = tuple(operand for q, scale, _ in shared_blocks
-                                                  for operand in (q, scale.view(torch.uint8).flatten(1)))
+                            shared_planes, shared_blocks = _prepare_shared_planes(sw1, sw2)
                         else:
                             shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
@@ -652,6 +728,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                        buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             placement.forward_weights = forward_weights
             placement.shared_blocks = shared_blocks
+            placement.prepared_shared = prepared_shared
+            if defer_plan:
+                placement.rank_launch = (buffer._balance, (ids, mapping, workspace),
+                                         buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             if shared_planes is not None:
                 placement.shared_weight_planes = (shared_planes, weights_ready)
             if timer_capture is not None:

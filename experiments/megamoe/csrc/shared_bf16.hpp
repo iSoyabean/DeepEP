@@ -59,9 +59,32 @@ struct SharedBF16Launch {
             inputs.RecordIfForeign(tensor);
             return reinterpret_cast<uint64_t>(tensor.data_ptr());
         };
-        auto temp = [&](at::IntArrayRef shape) {
-            return reinterpret_cast<uint64_t>(scratch.emplace_back(torch::empty(shape, like.options())).data_ptr());
+        // Routed MXFP8 forward only needs output, two quantized scratch
+        // pairs, and wave flags. Their addresses stay local to this launch.
+        const int64_t waveLines = blocks > 0
+            ? static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks + CeilDiv(m, int64_t{256}) : 0;
+        const auto bytesFor = [](int64_t bytes) { return AlignUp(bytes, int64_t{512}); };
+        const bool useArena = useRoutedQuantizedX && blocks > 0;
+        uint64_t next = 0;
+        if (useArena) {
+            const auto bytes = bytesFor(2 * m * h) + bytesFor(m * h) + bytesFor(m * h / 32) +
+                               bytesFor(m * f) + bytesFor(m * f / 32) +
+                               bytesFor(waveLines * MegaMoeImpl::INT_CACHELINE * int64_t{4});
+            next = reinterpret_cast<uint64_t>(
+                scratch.emplace_back(torch::empty({bytes}, like.options().dtype(torch::kUInt8))).data_ptr());
+        }
+        auto allocate = [&](at::IntArrayRef shape, torch::ScalarType dtype) {
+            if (useArena) {
+                const auto start = next;
+                int64_t bytes = c10::elementSize(dtype);
+                for (const auto length : shape) bytes *= length;
+                next += bytesFor(bytes);
+                return start;
+            }
+            return reinterpret_cast<uint64_t>(
+                scratch.emplace_back(torch::empty(shape, like.options().dtype(dtype))).data_ptr());
         };
+        auto temp = [&](at::IntArrayRef shape) { return allocate(shape, like.scalar_type()); };
         args.m = m;
         args.h = h;
         args.f = f;
@@ -100,11 +123,7 @@ struct SharedBF16Launch {
                 return {reinterpret_cast<uint64_t>(q.data_ptr()), reinterpret_cast<uint64_t>(scale.data_ptr())};
             };
             auto quantBuffer = [&](int64_t elements) -> MegaMoeImpl::SharedMXPair {
-                auto bytes = [&](int64_t n) {
-                    return reinterpret_cast<uint64_t>(
-                        scratch.emplace_back(torch::empty({n}, like.options().dtype(torch::kUInt8))).data_ptr());
-                };
-                return {bytes(elements), bytes(elements / 32)};
+                return {allocate({elements}, torch::kUInt8), allocate({elements / 32}, torch::kUInt8)};
             };
             if (!backward || recompute) {
                 args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
@@ -129,9 +148,7 @@ struct SharedBF16Launch {
         if (!backward && blocks > 0) {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
             const int64_t flags = static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks;
-            args.waveFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::empty({flags + (m + rows - 1) / rows, MegaMoeImpl::INT_CACHELINE},
-                                                  like.options().dtype(torch::kInt32))).data_ptr());
+            args.waveFlags = allocate({flags + (m + rows - 1) / rows, MegaMoeImpl::INT_CACHELINE}, torch::kInt32);
         } else if (backward && blocks > 0) {
             const int64_t rows = mx ? 256U : MegaMoeImpl::kBf16SharedDownRows;
             const int64_t groups = (m + rows - 1) / rows;

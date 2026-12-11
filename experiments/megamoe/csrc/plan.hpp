@@ -27,6 +27,11 @@ struct TrainingSavedStateLayout;
 
 namespace deepep::megamoe {
 
+namespace bf16 {
+class BalancePlan;
+}
+
+
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
 void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
@@ -44,6 +49,9 @@ struct W8A8ForwardState {
 };
 
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
+std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+QuantizeSharedW8A8(const torch::Tensor& gateUp, const torch::Tensor& down);
+
 class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
@@ -80,7 +88,8 @@ public:
                                       double limit, bool save_gate_up, bool save_dispatched_x, bool capture_timer,
                                       bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
-                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home);
+                                      c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home, bf16::BalancePlan* planner,
+                    const std::vector<torch::Tensor>& plannerInputs, bool proportional, bool fixedOwner);
 
     int64_t workspace_bytes() const
     {
