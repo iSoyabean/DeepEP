@@ -18,7 +18,7 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
-from ._rank_plan import RANK_PLANNERS
+from ._rank_plan import RANK_PLANNERS, copy_diagnostic_tensor
 from .balancing_plan import FixedOwnerPlan, proportional_rank_plan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
 from .validation import collective_check
 
@@ -271,7 +271,7 @@ class BalancedBF16Buffer:
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.redispatch_x = redispatch_x
         self.dispatch_rebuilder = None
-        self.last_counts = None
+        self._last_counts = None
         self.last_plan = None
         self._sequence = 0
         self._planner_stream = None
@@ -307,6 +307,12 @@ class BalancedBF16Buffer:
     @property
     def forward_schedule(self):
         return int(api._extension().bf16_forward_schedule)
+
+    @property
+    def last_counts(self):
+        """Return a diagnostic copy of the last call's per-slot receive counts."""
+        last = self._last_counts
+        return None if last is None else copy_diagnostic_tensor(*last)
 
     def _validate_inputs(self, bs, *, device_validation=False):
         import torch
@@ -387,14 +393,33 @@ class BalancedBF16Buffer:
         collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
         return result
 
-    def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False):
+    def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False, producer=None):
         from ._rank_plan import DeviceRankPlan
+
         physical, mapping, work = outputs
         prefix = self.planner == "moonep_rank_prefix_proportional"
         proportional = prefix or self.planner == "moonep_rank_proportional"
-        self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
-                                proportional, signature, probabilities, rank_prefix=prefix)
-        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
+        self._balance.rank_plan(
+            self.topk_idx[:bs],
+            physical,
+            mapping,
+            work,
+            self.max_recv_tokens,
+            proportional,
+            signature,
+            probabilities,
+            rank_prefix=prefix,
+        )
+        return DeviceRankPlan(
+            physical,
+            mapping,
+            work,
+            self.home_experts,
+            self.max_recv_tokens,
+            proportional,
+            defer_status,
+            producer=producer,
+        )
 
     def make_plan(self, bs=None):
         """Collect current route counts and build a frozen, deterministic plan.
@@ -458,7 +483,7 @@ class BalancedBF16Buffer:
         self._buffer.destroy()
         self._balance.close()
         self.x = self.topk_idx = self.topk_weights = None
-        self.last_plan = self.last_counts = self.dispatch_rebuilder = None
+        self.last_plan = self._last_counts = self.dispatch_rebuilder = None
         self._shared_exec_weights = None
 
 
@@ -568,12 +593,15 @@ def balanced_bf16_mega_moe(
             if defer_status:
                 owner._planner_stream.wait_stream(caller)
                 with torch.npu.stream(owner._planner_stream):
-                    placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
+                    placement = owner._rank_plan(
+                        bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True,
+                        producer=owner._planner_stream,
+                    )
                 caller.wait_stream(owner._planner_stream)
                 # The main kernel checks admission and selects the replica descriptor on device.
                 has_replicas = True
             else:
-                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs])
+                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], producer=caller)
                 has_replicas = not placement.is_identity
             if not has_replicas:
                 execution = (*execution[:2], None, None)

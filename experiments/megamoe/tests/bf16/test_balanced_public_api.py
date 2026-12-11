@@ -18,7 +18,7 @@ api = importlib.import_module("deep_ep_experimental.megamoe.api")
 balance = importlib.import_module("deep_ep_experimental.megamoe.balancing")
 autograd = importlib.import_module("deep_ep_experimental.megamoe._balanced_autograd")
 bf16 = importlib.import_module("deep_ep_experimental.megamoe._bf16")
-from deep_ep._store import StoreGroup
+StoreGroup = importlib.import_module("deep_ep._store").StoreGroup
 
 
 @pytest.fixture
@@ -67,6 +67,7 @@ def owner(monkeypatch):
 
         def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer,
                      *tile_args, shared=(), source_replay=False):
+            assert torch.equal(counts, torch.ones_like(counts))
             if shared:
                 assert source_replay and dispatch is shared[0]
                 assert torch.all(shared[3] == dispatch[0, 0])
@@ -285,19 +286,19 @@ def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitt
 
     call = balance._BalancedCall(
         b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
-        direct_home=True, online_plan=SimpleNamespace(status_words=status, check_status=check_status),
+        direct_home=True, online_plan=SimpleNamespace(_status_words=status, _check_status=check_status),
     )
     args = (b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p,
             w1, w2, torch.empty_like(x), (sw1, sw2))
     previous = torch.tensor([3])
-    b.last_counts = previous
+    b._last_counts = (previous, None)
     if admitted:
         autograd.forward_call(*args)
         assert b.last_counts.numel() == 3
     else:
         with pytest.raises(ValueError, match="planner rejected"):
             autograd.forward_call(*args)
-        assert b.last_counts is previous
+        assert torch.equal(b.last_counts, previous)
     assert events == ["launch", "read planner status"]
 
 
@@ -455,6 +456,76 @@ def test_rebuild_uses_microbatch_physical_ids(owner):
     assert [batch for batch, _ in seen] == [1, 0]
     for i, ids in seen:
         assert torch.equal(ids, pending[i][1])
+
+
+@pytest.mark.parametrize("online", [False, True], ids=["fixed", "online"])
+@pytest.mark.parametrize("via_data", [False, True], ids=["inplace", "data"])
+def test_plan_diagnostics_cannot_change_saved_backward(owner, monkeypatch, online, via_data):
+    b, _, _, _ = owner
+    b._buffer.save_dispatched_x = False
+    seen, queued = [], []
+
+    def native_plan_outputs(ids):
+        mapping = torch.from_numpy(fixed.physical_to_logical.copy())
+        status = (mapping[:, b.home_experts :] >= 0).any(dim=1).int()
+        return balance.remap_routes_device(ids, fixed, b.rank), mapping, status
+
+    if online:
+        extension = api._extension()
+        extension.bf16_forward_schedule = 0
+        monkeypatch.setattr(api, "_extension", lambda: extension)
+        b.planner = "moonep_rank"
+        b._balance.rank_outputs = native_plan_outputs
+        b._balance.rank_plan = lambda *args, **kwargs: None
+        b._balance.rank_control = lambda *args: torch.zeros((), dtype=torch.int32)
+
+    def overwrite(tensor):
+        target = tensor.data if via_data else tensor
+        target.fill_(-7)
+
+    for batch in range(2):
+        x, p, w1, w2 = inputs(b, value=batch + 1)
+        b.topk_idx = (b.topk_idx + batch) % b.num_experts
+        counts = torch.bincount(b.topk_idx.flatten(), minlength=b.num_experts)
+        fixed = balance.plan_expert_balance(
+            counts.repeat(b.world_size, 1).numpy(),
+            home_experts=b.home_experts,
+            replica_slots=b.replica_slots,
+            max_recv_tokens=b.max_recv_tokens,
+            tile_rows=b.tile_rows,
+            min_transfer_rows=b.min_transfer_rows,
+        )
+        physical = balance.remap_routes_device(b.topk_idx, fixed, b.rank)
+
+        def rebuild(ids, batch=batch):
+            seen.append((batch, ids.clone()))
+            return torch.zeros(1, dtype=torch.uint8)
+
+        b.dispatch_rebuilder = rebuild
+        y = call(b, w1, w2, plan=None if online else fixed)
+        queued.append((y, x, p, w1, w2, physical))
+        diagnostics = b.last_plan
+        if online:
+            values = (diagnostics.physical_ids, diagnostics.mapping, diagnostics.status_words, diagnostics._work)
+            expected = [value.clone() for value in values]
+            for value in values:
+                overwrite(value)
+            copies = (diagnostics.physical_ids, diagnostics.mapping, diagnostics.status_words, diagnostics._work)
+            for value, original in zip(copies, expected, strict=True):
+                assert torch.equal(value, original)
+        else:
+            assert diagnostics is fixed
+            assert not diagnostics.physical_to_logical.flags.writeable
+        counts = b.last_counts.clone()
+        overwrite(b.last_counts)
+        assert torch.equal(b.last_counts, counts)
+
+    for y, x, p, w1, w2, _ in reversed(queued):
+        y.sum().backward()
+        assert all(tensor.grad is not None for tensor in (x, p, w1, w2))
+    assert [batch for batch, _ in seen] == [1, 0]
+    for batch, ids in seen:
+        assert torch.equal(ids, queued[batch][-1])
 
 
 def test_fused_replay_owns_shared_inputs_per_microbatch(owner):

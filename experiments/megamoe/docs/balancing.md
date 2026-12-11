@@ -342,7 +342,7 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 
 `planner="moonep_rank"` 适用于 EP8，要求每卡候选副本槽数等于 Home 专家数。通过原有 BF16 调用入口使用，每个 microbatch 在 AIV 上根据本次 TopK 做直方图、跨卡计数汇总、MoonEP 分配和稳定物理路由映射。Home 峰值不超过平均值的 1.15 倍且容量足够时直通。执行缓冲及路由映射随 microbatch 保存，反向沿前向的物理映射重建并对 Owner 求和。前向先校验输入和调用顺序，在权重发布前统一确认执行准备。Gloo 用单轮定长张量传成功状态，发生错误时再交换诊断。
 
-在线执行后可读 `buffer.last_plan.physical_ids` 和 `buffer.last_plan.mapping`（设备张量）。显式读取 `buffer.last_plan.snapshot` 才将计数、配额和副本表同步到主机。传入显式 `FixedOwnerPlan` 时沿用已有的校验逻辑。
+在线执行后可读取 `buffer.last_plan.physical_ids`、`buffer.last_plan.mapping` 和 `buffer.last_plan.status_words`。这些设备张量和 `buffer.last_counts` 都在读取时返回独立副本。跨流读取或显式调用 `buffer.last_plan.check_status()` 时，当前流先等待生产流。显式读取 `buffer.last_plan.snapshot` 才同步计数、配额和副本表到主机。传入显式 `FixedOwnerPlan` 时，`buffer.last_plan` 返回已验证的不可变计划。
 
 设备实现源自 [Ascend/MoonEP rank planner d8495c4](https://gitcode.com/Ascend/MoonEP/blob/d8495c4745ba6310b40eddbdb9e3e9ef7b2c2b5d/npu_patch/native/kernels/planning.cpp)，适配了 DeepEP 的对称窗口、1.15 倍直通和物理专家槽输出。
 

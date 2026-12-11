@@ -63,7 +63,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         if owner.physical_slots > owner.home_experts and execution_w1 is not w1 and execution_w1.shape[0] == owner.replica_slots:
             options["compact_replica_weights"] = True
     if call.online_plan is not None:
-        options["planner_status"] = call.online_plan.status_words
+        options["planner_status"] = call.online_plan._status_words
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False,
@@ -74,8 +74,8 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         # Report admission failure before publishing counts or attaching an autograd
         # node to out. The routed launch already has its unanimous device guard.
         with torch.npu.stream(owner._planner_stream):
-            call.online_plan.check_status()
-    owner.last_counts = result.counts.detach()
+            call.online_plan._check_status()
+    owner._last_counts = (result.counts.detach(), caller)
     result.saved_state.gmm1_save_type = call.save_type
     # Native forward sees a descriptor containing raw pointers. Retain its
     # indirect allocations until the actual consumer stream is finished.
