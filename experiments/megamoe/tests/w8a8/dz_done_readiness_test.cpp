@@ -18,9 +18,10 @@ bool ReachAll(ProducerReadyLines lines, const Flags& observed)
     return true;
 }
 
-bool Dw2Ready(uint32_t expert, bool aggregate, uint32_t workers, const Flags& dy, const Flags& dz)
+bool Dw2Ready(uint32_t expert, bool aggregate, int64_t launchedBlocks, const Flags& dy, const Flags& dz)
 {
-    return ReachAll({workers, 1}, dy) && ReachAll(Dw2DzDoneLines(expert, aggregate, 2 * workers), dz);
+    const auto dyLines = Dw2DyReadyLines(launchedBlocks);
+    return ReachAll(dyLines, dy) && ReachAll(Dw2DzDoneLines(expert, aggregate, 2 * dyLines.count), dz);
 }
 
 bool ContinueBorrow(uint32_t expert, bool aggregate, uint32_t workers, const Flags& dy, const Flags& dz,
@@ -37,6 +38,9 @@ bool ContinueBorrow(uint32_t expert, bool aggregate, uint32_t workers, const Fla
 
 void Check(uint32_t workers, bool fastPath, uint32_t stripes)
 {
+    const int64_t launchedBlocks = workers;
+    const auto dyLines = Dw2DyReadyLines(launchedBlocks);
+    assert(dyLines.count == workers && dyLines.required == 1);
     const auto vectors = 2 * workers;
     const auto aggregate = AggregatesDzDone(fastPath, stripes);
     const auto lines = DzDoneLines(aggregate, vectors);
@@ -50,7 +54,7 @@ void Check(uint32_t workers, bool fastPath, uint32_t stripes)
     const uint32_t finalDzLine = aggregate ? 0U : vectors - 1;
     for (uint32_t i = 0; i < lines.count; ++i) dz[i] = lines.required;
     dz[finalDzLine] = lines.required - 1;
-    assert(!Dw2Ready(0, aggregate, workers, dy, dz));
+    assert(!Dw2Ready(0, aggregate, launchedBlocks, dy, dz));
     uint32_t cursor = 0;
     assert(!ContinueBorrow(0, aggregate, workers, dy, dz, cursor));
     assert(cursor == workers + finalDzLine);
@@ -58,17 +62,17 @@ void Check(uint32_t workers, bool fastPath, uint32_t stripes)
     assert(!ContinueBorrow(0, aggregate, workers, dy, dz, cursor));
     assert(cursor == workers + finalDzLine);
     assert(ReachAll(Dw2DzDoneLines(8, aggregate, vectors), dz));
-    assert(Dw2Ready(8, aggregate, workers, dy, dz));
+    assert(Dw2Ready(8, aggregate, launchedBlocks, dy, dz));
 
     dz[finalDzLine] = lines.required;
-    assert(Dw2Ready(0, aggregate, workers, dy, dz));
+    assert(Dw2Ready(0, aggregate, launchedBlocks, dy, dz));
     assert(ContinueBorrow(0, aggregate, workers, dy, dz, cursor));
     assert(cursor == workers + lines.count);
 
     dy[workers - 1] = 0;
     for (uint32_t expert : {0U, 1U, 8U, 31U, 63U}) {
         cursor = 0;
-        assert(!Dw2Ready(expert, aggregate, workers, dy, dz));
+        assert(!Dw2Ready(expert, aggregate, launchedBlocks, dy, dz));
         assert(!ContinueBorrow(expert, aggregate, workers, dy, dz, cursor));
         assert(cursor == workers - 1);
     }

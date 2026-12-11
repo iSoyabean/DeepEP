@@ -28,6 +28,12 @@ MEGAMOE_DZ_READY_HD constexpr ProducerReadyLines DzDoneLines(bool aggregated, ui
     return aggregated ? ProducerReadyLines{1, static_cast<int32_t>(vectorWorkers)} : ProducerReadyLines{vectorWorkers, 1};
 }
 
+MEGAMOE_DZ_READY_HD constexpr ProducerReadyLines Dw2DyReadyLines(int64_t launchedBlocks)
+{
+    // GetBlockNum widens the uint32_t launch dimension to int64_t.
+    return {static_cast<uint32_t>(launchedBlocks), 1};
+}
+
 MEGAMOE_DZ_READY_HD constexpr bool WaitDzAtCube(uint32_t expert)
 {
     return expert == 0;

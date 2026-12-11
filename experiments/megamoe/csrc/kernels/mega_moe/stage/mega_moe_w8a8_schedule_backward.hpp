@@ -1038,7 +1038,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             }
         }
     };
-    waitProducers(D_WGRAD_READY, {GetBlockNum(), 1});
+    waitProducers(D_WGRAD_READY, Dw2DyReadyLines(GetBlockNum()));
     waitProducers(DZ_DONE, Dw2DzDoneLines(e, AggregatesDzDone(), VCores()));
 }
 
