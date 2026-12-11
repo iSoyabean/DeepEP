@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from deep_ep_experimental.megamoe import _w8a8_flexbal as flexbal
-from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, explicit_snapshot
+from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, explicit_snapshot, load_execution_plan
 from deep_ep_experimental.megamoe._rank_plan import (
     EXPLICIT_IDS, DeviceRankPlan, Invocation, PlanDiagnostics, PlanSpec, _PlanDiagnosticView,
 )
@@ -48,6 +48,47 @@ def test_identical_quota_keeps_different_ordered_routes():
         first.physical_ids.flags.writeable = True
     with pytest.raises(FrozenInstanceError):
         first.digest = second.digest
+
+
+@pytest.mark.parametrize(("world", "home"), [(16, 8), (32, 8), (64, 6), (128, 3)])
+def test_large_explicit_plan_retains_zero_home_and_ordered_remote_assignments(tmp_path, world, home):
+    tokens, topk, capacity = 256, 8, 4096
+    experts, slots = world * home, 2 * home
+    sources = np.arange(world, dtype=np.int32)[:, None, None]
+    rows = np.arange(tokens, dtype=np.int32)[None, :, None]
+    choices = np.arange(topk, dtype=np.int32)[None, None, :]
+    logical = (37 * sources + 13 * rows + 11 * choices) % experts
+    physical = logical // home * slots + logical % home
+    mapping = np.full((world, slots), -1, dtype=np.int32)
+    mapping[:, :home] = np.arange(experts, dtype=np.int32).reshape(world, home)
+    helpers = (8, world - 1)
+    mapping[list(helpers), home] = 0
+    assignment = np.flatnonzero(logical.ravel() == 0)
+    physical.ravel()[assignment[::2]] = helpers[0] * slots + home
+    physical.ravel()[assignment[1::2]] = helpers[1] * slots + home
+    execution = np.bincount(physical.ravel(), minlength=world * slots).reshape(world, slots)
+    quota = np.zeros((world, experts, world), dtype=np.int32)
+    np.add.at(quota, (sources, logical, physical // slots), 1)
+    spec = PlanSpec(tuple(17 + 2 * rank for rank in range(world)), 8, home, home,
+                    topk, tokens, capacity, EXPLICIT_IDS)
+    metadata = dict(source_quota=quota, execution_counts=execution, group_ranks=np.array(spec.group_ranks))
+    archive = tmp_path / "plan.npz"
+    np.savez_compressed(archive, physical_ids=physical, mapping=mapping, **metadata)
+    first = load_execution_plan(archive, spec, logical)
+    assert first.contributors[0] == tuple((rank, home) for rank in helpers)
+    assert first.execution_counts[0, 0] == 0
+    np.testing.assert_array_equal(first.source_counts, quota.sum(axis=2))
+    np.testing.assert_array_equal(first.receive_counts, quota.sum(axis=(0, 1)))
+    np.testing.assert_array_equal(first.physical_to_logical.ravel()[first.physical_ids], logical)
+
+    # The two assignments resolve to the same logical expert and keep quotas.
+    a, b = assignment[:2]
+    assert a // (tokens * topk) == b // (tokens * topk)
+    swapped = physical.copy()
+    swapped.ravel()[[a, b]] = physical.ravel()[[b, a]]
+    second = explicit_snapshot(spec, logical, swapped, mapping, metadata=metadata)
+    assert second.digest != first.digest and second.logical_digest == first.logical_digest
+    np.testing.assert_array_equal(second.execution_counts, first.execution_counts)
 
 
 @pytest.mark.parametrize("error", ("bad_order", "wrong_counts", "unused_guest", "over_capacity", "wrong_dtype"))
