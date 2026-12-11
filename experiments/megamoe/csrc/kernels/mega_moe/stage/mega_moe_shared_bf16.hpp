@@ -276,7 +276,11 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                     if constexpr (Backward) Reg::Div(sig, one, t, mask);
                     Reg::Div(silu, gf, t, mask);
                 } else {
-                    if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
+                    if constexpr (QuantizeDz) {
+                        Reg::Div(sig, one, t, mask);
+                    } else if constexpr (Backward) {
+                        Reg::Div<float, &kDivMode>(sig, one, t, mask);
+                    }
                     Reg::Div<float, &kDivMode>(silu, gf, t, mask);
                 }
                 Reg::Mul(t, silu, uf, mask);
@@ -295,6 +299,12 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                         Reg::Mul(gradG, t, sig, mask);
                         Reg::Mul(gradG, gradG, uf, mask);
                         Reg::Mul(gradG, gradG, dh, mask);
+                    } else if constexpr (QuantizeDz) {
+                        // Match the plain CANN SwiGluGrad FP32 product order before the BF16 cast.
+                        Reg::Mul(gradU, sig, dh, mask);
+                        Reg::Mul(gradG, t, gradU, mask);
+                        Reg::Mul(gradG, gradG, uf, mask);
+                        Reg::Mul(gradU, gradU, gf, mask);
                     } else {
                         Reg::Mul(gradU, dh, silu, mask);
                         Reg::Mul(gradG, dh, uf, mask);
@@ -435,7 +445,7 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
                     Reg::Div(sig, one, t, mask);
                     Reg::Div(silu, gf, t, mask);
                 } else {
-                    Reg::Div<float, &kDivMode>(sig, one, t, mask);
+                    Reg::Div(sig, one, t, mask);
                     Reg::Div<float, &kDivMode>(silu, gf, t, mask);
                 }
                 Reg::Mul(t, silu, uf, mask);
@@ -453,10 +463,11 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
                     Reg::Mul(gradG, gradG, uf, mask);
                     Reg::Mul(gradG, gradG, dh, mask);
                 } else {
-                    Reg::Mul(gradU, dh, silu, mask);
-                    Reg::Mul(gradG, dh, uf, mask);
-                    Reg::Mul(gradG, gradG, sig, mask);
-                    Reg::Mul(gradG, gradG, t, mask);
+                    // Match the plain CANN SwiGluGrad FP32 product order before the BF16 cast.
+                    Reg::Mul(gradU, sig, dh, mask);
+                    Reg::Mul(gradG, t, gradU, mask);
+                    Reg::Mul(gradG, gradG, uf, mask);
+                    Reg::Mul(gradU, gradU, gf, mask);
                 }
                 Reg::MaskReg active;
                 Reg::Duplicate(zero, 0.0f, mask);
