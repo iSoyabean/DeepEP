@@ -6,12 +6,13 @@
 - The prepared MXFP8 shared-weight API accepts the framework's forward and dgrad planes. Shared backward workspace accounting uses the configured shared width and counts, including when the BF16 weight addresses are absent.
 - In peerwise backward (B0), an Owner acquires each contributing helper's phase-0 publication before reading activity for that generation. This includes helpers without a token or weight edge into that Owner.
 - D1 freezes ordered physical assignments for testing and keeps per-call routes, offsets and mapping alive through backward. D2 can use a separate weight rendezvous for an explicit replay. Production online calls still use MoonEP. Reading a plan's public diagnostics returns an isolated tensor snapshot on demand.
+- Wide FlexBal backward publishes one table of padded expert offsets per rank. The [Pangu200B Full E256 P90 qualification](w8a8-pangu200b-ep8.md) covers the original single-change device result and its separate precision runner.
 
 FlexBal uses the existing EP and shape guards. The explicit plan checks the ordered EP group, fixed homes, valid active guests, per-rank capacity, and actual logical-to-physical assignments before launch. CPU checks cover EP2/4 and EP16/32/64/128, including non-eight-aligned local expert counts, zero homes, rank IDs above 63 and across eight-rank groups. The tested device configuration is eight ranks on one Ascend 950 node. Larger EP and other queue/topology combinations still need multi-node device qualification.
 
 ## Historical EP8 device results
 
-The matched comparison used node 56, 28 AIC, 4096 tokens/rank, H7168, F2560, TopK8, eight home experts, public 2D fused MXFP8 shared weights, registered routed weights, native BF16 dW, and all five UDMA stages. Both wheels used CANN 9.2.1 with `TIMER=OFF`. The tested source was `08c61b1` with test-only oracle `00829cd`, against `628cfa29`. The PR retains the original target's non-FlexBal dZ wait protocol. On the measured FlexBal path, the tested source's alternate dZ wait was disabled by the balance map. The PR build has separate source provenance and has not run the device comparison.
+The matched comparison used node 56, 28 AIC, 4096 tokens/rank, H7168, F2560, TopK8, eight home experts, public 2D fused MXFP8 shared weights, registered routed weights, native BF16 dW, and all five UDMA stages. Both wheels used CANN 9.2.1 with `TIMER=OFF`. The tested source was `08c61b1` with test-only oracle `00829cd`, against `628cfa29`. On the measured FlexBal path, the tested source's alternate dZ wait was disabled by the balance map. The original PR retained the target's non-FlexBal dZ wait protocol. The current integrated PR has separate source provenance and requires its own device qualification.
 
 | Routes | Full F+B Event P50, ms | Full F+B Event P95, ms | Forward kernel P50, ms | Backward kernel P50, ms |
 | --- | ---: | ---: | ---: | ---: |
