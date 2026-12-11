@@ -36,9 +36,11 @@ static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
         if (MegaMoeTransport::UseSmallRecordDispatchWindow(t)) {
-            const int64_t mxWire = MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
+            const int64_t recordBytes = t.bf16Dispatch
+                ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
+                : MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
             dispatchScratch = std::max(dispatchScratch,
-                int64_t{t.aicNum} * MegaMoeTransport::kDispatchSmallRecordRows * mxWire);
+                int64_t{t.aicNum} * MegaMoeTransport::kDispatchSmallRecordRows * recordBytes);
         }
     }
 #endif
@@ -396,8 +398,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
-    tiling.udmaStages = W8A8TrainingTransport(udma_stages, tiling.h, tiling.epWorldSize,
-                                              tiling.dispatchRanksPerNode, tiling.bf16Dispatch);
+    tiling.udmaStages = W8A8TrainingTransport(udma_stages, tiling.h);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();

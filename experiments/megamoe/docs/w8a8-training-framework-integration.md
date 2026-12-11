@@ -17,7 +17,7 @@
 
 `backward_redispatch` 选择重传所用的 `"udma"` 或 `"mte"`。开启重传由 `save_dispatched_x=False` 控制。发布 UDMA 构建的五段训练通信默认走 UDMA。
 
-对于每节点 8 rank 的 W8A8 EP16 和 EP32，走 MXFP8 Dispatch 时，发布包默认仅在 `hidden_size < 4096` 启用小 hidden UDMA 调优。可在每个训练 rank 的启动环境中设置 `DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA=0` 关闭，或设为 `1` 跳过 hidden 门槛。省略该变量或设为 `auto` 使用自动规则。五段传输各自的 UDMA/MTE 选择继续由接口参数决定。
+W8A8 训练的小 hidden UDMA 调优默认在 `hidden_size <= 4096` 生效。可在每个训练 rank 的启动环境中设置 `DEEPEP_MEGAMOE_W8A8_SMALL_H_UDMA=0` 关闭，或设为 `1` 强制开启。省略该变量或设为 `auto` 使用自动规则。五段传输按接口参数选用 UDMA 或 MTE。MXFP8 数据与 scale 的联合提交用于有这两个分离数据平面的传输路径。
 
 `gmm1_save_type="mxfp8"`（W8A8 默认）保存路由 Gate/Up，`"none"` 在反向重算路由 GMM1。`save_shared_gate_up=True`（默认）独立地将共享 Gate/Up 保存为 BF16。改成 `False` 后，共享反向从本地 X 和共享 W1 重算。这两项都可以和算子内 X 重传一起用。
 

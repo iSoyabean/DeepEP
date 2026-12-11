@@ -435,21 +435,24 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // EVENT_ID0..EVENT_ID(bufferCount-1) 形成软流水；
     // Host 与 Device 使用相同的 slotBytes；BF16 槽还包含专家端 H 向量化的工作区。
 #ifdef DEEPEP_MEGAMOE_UDMA
-    // Reserve the tail of the route-index allocation for a same-peer GET batch.
+    // Reserve the tail of the route-index allocation for same-peer UDMA batches.
     // Keep the payload slots at their original addresses and reserve whole index pages.
     constexpr uint32_t indexPageItems = 256;
     constexpr uint32_t wqeBytes = 64;
     constexpr uint32_t wqeRegionBytes = 512;
     static_assert(MAX_DISPATCH_BUFFER_COUNT * wqeBytes + wqeBytes - 1 <= wqeRegionBytes);
-    if (params_.workspaceInfo.dispatchStaging && routeItemsPerBatch >= 2 * indexPageItems) {
+    const auto stages = params_.tilingData->udmaStages;
+    const bool tuneCombine = MegaMoeTransport::UseW8A8SmallHiddenTuning(stages) &&
+                             (stages & MegaMoeTransport::ForwardCombine);
+    if ((params_.workspaceInfo.dispatchStaging || tuneCombine) && routeItemsPerBatch >= 2 * indexPageItems) {
         tokenDispatchConfig_.bufferConfig.routeItemsPerBatch -= indexPageItems;
         const uint32_t tail = validTopkIndexTensorAddr + validTopkIndexTensorSize - wqeRegionBytes;
         const uint32_t wqeAddr = (tail + wqeBytes - 1) / wqeBytes * wqeBytes;
         LocalTensor<uint8_t> wqe(TPosition::VECCALC, wqeAddr, MAX_DISPATCH_BUFFER_COUNT * wqeBytes);
-        tokenDispatchScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
-        if (MegaMoeTransport::UseW8A8SmallHiddenTuning(params_.tilingData->udmaStages) &&
-            wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
-            waveCombineScratch_.wqeScratch = tokenDispatchScratch_.wqeScratch;
+        auto* wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+        if (params_.workspaceInfo.dispatchStaging) tokenDispatchScratch_.wqeScratch = wqeScratch;
+        if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
+            waveCombineScratch_.wqeScratch = wqeScratch;
         }
     }
 #endif

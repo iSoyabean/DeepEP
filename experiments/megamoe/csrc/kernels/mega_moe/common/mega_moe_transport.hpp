@@ -46,7 +46,7 @@ __aicore__
 #endif
 bool UseSmallRecordDispatchWindow(const T& t)
 {
-    return t.topkWeightsPrefetch && !t.bf16Dispatch && (t.udmaStages & ForwardDispatch) &&
+    return t.topkWeightsPrefetch && (t.udmaStages & ForwardDispatch) &&
            UseW8A8SmallHiddenTuning(t.udmaStages);
 }
 }  // namespace MegaMoeTransport
