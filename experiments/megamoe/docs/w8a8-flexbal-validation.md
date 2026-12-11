@@ -51,7 +51,7 @@ common=(--seq 4096 --hidden 7168 --ffn 2560 --topk 8 --expert-per-rank 8
 case=skew
 capacity=71168  # equal: 32768; dual: 51200
 fixture=(--routes "p1-routes/$case.npz" --max-recv-tokens "$capacity")
-out="p1-results/$case"
+out="p1-results/${ARM:?set ARM to baseline or candidate}/$case"
 python -m torch.distributed.run --standalone --nproc-per-node=8 "$runner" \
   "${common[@]}" "${fixture[@]}" --reverse-check --skip performance --output "$out/precision"
 python -m torch.distributed.run --standalone --nproc-per-node=8 "$runner" \
@@ -66,4 +66,4 @@ The fused clipped reference uses CANN `cann_ops_nn`. Check `report.json` for per
 PYTHONPATH=experiments/megamoe/python:. python -m pytest -q experiments/megamoe/tests
 ```
 
-The runner's optional `--plan-mode replay --execution-plan plan.npz` uses explicit validated assignments after online control. Add `--replay-control independent` to test the independent rendezvous. These test-only controls preserve ordered assignments and compare independently from the online timing runs.
+The runner's optional `--plan-mode replay --execution-plan plan.npz` uses explicit validated assignments after online control. The archive requires `physical_ids[EP, tokens, TopK]` and `mapping[EP, 2 * home]` int32 arrays. Mapping rows keep the home experts first, followed by active guest expert IDs or `-1` for unused slots. Add `--replay-control independent` to test the independent rendezvous. These test-only controls preserve ordered assignments and compare independently from the online timing runs.
