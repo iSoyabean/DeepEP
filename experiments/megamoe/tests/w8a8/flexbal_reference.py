@@ -7,7 +7,6 @@ import torch
 import torch.distributed as dist
 
 from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids
-from deep_ep_experimental.megamoe._execution_plan import ExplicitSnapshot, ordered_i32_digest
 
 
 _CHUNK_ELEMENTS = 1 << 20
@@ -15,7 +14,9 @@ _CHUNK_ELEMENTS = 1 << 20
 
 def ordered_physical_ids(logical_ids, plan):
     logical = logical_ids.reshape(plan.world_size, -1, logical_ids.shape[-1]).numpy()
-    if isinstance(plan, ExplicitSnapshot):
+    if hasattr(plan, "physical_ids"):
+        from deep_ep_experimental.megamoe._execution_plan import ordered_i32_digest
+
         mapped = plan.physical_ids
         if (ordered_i32_digest(logical) != plan.logical_digest
                 or not np.array_equal(plan.physical_to_logical.ravel()[mapped], logical)):

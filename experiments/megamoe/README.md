@@ -541,6 +541,8 @@ python -m deep_ep_experimental.megamoe.timer.bf16 timer --ranks 0-7 --include-wa
 
 ## W8A8 FlexBal on Ascend 950
 
+See [W8A8 FlexBal validation and reproduction](docs/w8a8-flexbal-validation.md) for registered weights, the three EP8 route cases, and the CPU and device validation boundaries.
+
 Use `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True, max_recv_tokens=...)` on EP groups from 2 to 128. Set `ranks_per_node` to the actual node-local rank count and use the same node-major rank order as W8A8. FlexBal reserves one replica slot per home expert, supports at most 32 home experts per rank, and requires H and F to be multiples of 256. Local BF16 master weights can use the canonical or Megatron routed layout. The planner, owner weight publication and replica pulls run for each call. The W8A8 Wave consumes E4M3 weights with their E8M0 scales. Backward returns routed parameter gradients to their homes and leaves the shared expert local. Owner reduction follows the requested weight-gradient dtype, with FP32 as the default. Megatron callers receive the gradients in their input layout after reduction. `last_plan.snapshot` materializes the placement, source quotas and physical counts for diagnostics. Public receive counts use logical owner order. `flexbal_proportional=True` enables proportional source quotas.
 
 Home and native shared MXFP8 weight preparation can overlap routing. In backward, owner AIVs sum ready tiles across expert slots and projections and release the remaining tiles after the dX/dP handshake. The FP32 accumulation order within each tile is fixed.

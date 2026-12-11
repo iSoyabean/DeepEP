@@ -29,6 +29,8 @@ def arguments():
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
+    parser.add_argument("--public-2d-vmm", action="store_true",
+                        help="Use public shared MXFP8 2D quantization and register both routed weight orientations")
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
     parser.add_argument("--plan-mode", choices=("online", "shadow", "replay"), default="online",
                         help="Use MoonEP, validate an archive alongside MoonEP, or execute the archive after online control")
@@ -110,6 +112,9 @@ def arguments():
         if args.framework_rebuild or args.shared_expert == "separate":
             parser.error("Full fusion requires native shared and native redispatch")
         args.shared_expert, args.shared_backward, args.save_dispatched_x = "fused", "fused", False
+    if args.public_2d_vmm and (not args.flexbal or args.flexbal_owner_push or not args.fuse_shared_and_redispatch
+                               or args.weight_quant != "2d" or args.shared_precision != "mxfp8"):
+        parser.error("--public-2d-vmm requires receiver-pull FlexBal with fused MXFP8 shared/redispatch and 2D weights")
     if args.kernel_benchmark and args.microbatches:
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
@@ -138,8 +143,6 @@ def main():
     import torch
     import torch.distributed as dist
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
-    from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, load_execution_plan
-    from deep_ep_experimental.megamoe._rank_plan import EXPLICIT_IDS, PlanSpec, group_ranks
     from deep_ep_experimental.megamoe.validation import collective_check
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
@@ -203,6 +206,9 @@ def main():
                 if precision:
                     inputs["ids"] = route_batches[0].flatten(0, 1)
             if args.execution_plan:
+                from deep_ep_experimental.megamoe._execution_plan import ReplayBinding, load_execution_plan
+                from deep_ep_experimental.megamoe._rank_plan import EXPLICIT_IDS, PlanSpec, group_ranks
+
                 if len(args.execution_plan) not in (1, len(route_batches)):
                     raise ValueError("Supply one execution plan or one per logical route batch")
                 ordered_ranks = group_ranks(group)
@@ -216,7 +222,7 @@ def main():
                 bindings = tuple(ReplayBinding.prepare(args.plan_mode, report_group, snapshot, local, rank, stream,
                                                        control=args.replay_control)
                                  for snapshot, local in zip(snapshots, local_routes))
-        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+        except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
             plan_error = str(error)
         collective_check(report_group, "FlexBal plan files", plan_error,
                          (args.plan_mode, args.replay_control, tuple(binding.body.snapshot.digest for binding in bindings)))
@@ -232,23 +238,9 @@ def main():
             tensor.requires_grad_()
         shared_blocks = None
         reference_weight_quant = weight_quantizer(args.weight_quant)
-        start = torch.npu.Event(enable_timing=True)
-        end = torch.npu.Event(enable_timing=True)
-        start.record()
-        prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
-        if args.weight_quant == "2d" and shared_weights and args.shared_precision == "mxfp8":
-            shared_blocks = BlockWeights()
-            with torch.no_grad():
-                shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
-                shared_blocks.prepare(shared_weights[1])
-            shared_blocks.install(weight_hooks)
-
-        end.record()
-        end.synchronize()
-        prepare_ms = start.elapsed_time(end)
-
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
         operator_shared = args.shared_expert == "fused" or external_forward
+        buffer_options = {"shared_weight_quant": "2d", "symmetric_weight_layers": 1} if args.public_2d_vmm else {}
         op = SymmBuffer(
             group,
             world * args.expert_per_rank,
@@ -277,7 +269,31 @@ def main():
             backward_dispatch=args.backward_dispatch,
             backward_combine=args.backward_combine,
             backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
+            **buffer_options,
         )
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record()
+        registration = {"sym_buffer": op, "symmetric_layer": 0} if args.public_2d_vmm else {}
+        prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant, **registration)
+        if not args.public_2d_vmm and args.weight_quant == "2d" and shared_weights and args.shared_precision == "mxfp8":
+            shared_blocks = BlockWeights()
+            with torch.no_grad():
+                shared_blocks.prepare(shared_weights[0], shared_gate_up=True)
+                shared_blocks.prepare(shared_weights[1])
+            shared_blocks.install(weight_hooks)
+        end.record()
+        end.synchronize()
+        prepare_ms = start.elapsed_time(end)
+        registered = False
+        if args.public_2d_vmm:
+            registered = all(
+                len(op._symmetric_weight_addresses(tuple(plane for weight in prepared_weights
+                                                         for plane in getattr(weight, name)))) == 4
+                for name in ("forward_pair", "dgrad_pair")
+            )
+            collective_check(report_group, "registered weight planes", None if registered else "Unregistered MXFP8 planes")
+
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
             replay_stream = torch.npu.Stream()
@@ -414,6 +430,8 @@ def main():
             if shared_weights and not operator_shared:
                 caller = torch.npu.current_stream()
                 shared_stream.wait_stream(caller)
+            if bindings:
+                grad_options = dict(grad_options, _execution_plan=bindings[microbatch])
             fp8_fp4_mega_moe(
                 y,
                 w1,
@@ -423,7 +441,6 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
-                _execution_plan=bindings[microbatch] if bindings else None,
                 **grad_options,
             )
             if shared_weights and not operator_shared:
@@ -485,7 +502,6 @@ def main():
 
         def check_microbatch(values, placement, check, batch):
             import numpy as np
-            from deep_ep_experimental.megamoe._execution_plan import ordered_i32_digest
             from experiments.megamoe.tests.w8a8.flexbal_reference import ordered_physical_ids
 
             home_start = rank * args.expert_per_rank
@@ -501,11 +517,14 @@ def main():
                 check["identity_execution"] = placement.is_identity
                 physical_ids = ordered_physical_ids(inputs["ids"], snapshot)
                 np.testing.assert_array_equal(physical_ids[rank], placement.physical_ids.cpu().numpy())
-                logical_ids = inputs["ids"].reshape(world, args.seq, args.topk).numpy()
-                check["row_order_version"] = placement.body.spec.row_order_version
-                check["execution_plan_hash"] = ordered_i32_digest(
-                    logical_ids, physical_ids, snapshot.physical_to_logical, snapshot.execution_counts,
-                )
+                if hasattr(placement, "body"):
+                    from deep_ep_experimental.megamoe._execution_plan import ordered_i32_digest
+
+                    logical_ids = inputs["ids"].reshape(world, args.seq, args.topk).numpy()
+                    check["row_order_version"] = placement.body.spec.row_order_version
+                    check["execution_plan_hash"] = ordered_i32_digest(
+                        logical_ids, physical_ids, snapshot.physical_to_logical, snapshot.execution_counts,
+                    )
                 if bindings:
                     imported = bindings[batch].body.snapshot
                     check["archive_plan_hash"] = imported.archive_digest
@@ -699,6 +718,19 @@ def main():
                     step, args.warmup, args.loops, args.output / f"rank_{rank}_profiler.json"
                 )
             report["kernel_alignment"] = "native_launch_after_rank_barrier"
+        if args.public_2d_vmm:
+            placement = op.last_plan
+            mapping = placement.body.mapping if hasattr(placement, "body") else placement.mapping
+            report["plan_digest"] = placement.snapshot.digest
+            report["ordered_logical_ids_sha256"] = digest(op.topk_idx)
+            report["ordered_physical_ids_sha256"] = digest(placement.physical_ids)
+            report["ordered_mapping_sha256"] = digest(mapping)
+            report["physical_slot_counts"] = placement.snapshot.execution_counts[rank].tolist()
+            report["replica_copies"] = placement.snapshot.copies.tolist()
+            report["registered_weight_setup"] = (registered and op._mx_publication[0] == 0
+                                                  and op._mx_replica_scratch is None)
+            report["public_shared_2d"] = (op._shared_weight_quant == "2d" and op._w8a8_standalone
+                                          and not op._mx_shared_weight_planes)
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(
@@ -706,6 +738,8 @@ def main():
             and r.get("timer_exact", True)
             and r.get("entry_exact", True)
             and r.get("reverse_microbatches_passed", True)
+            and r.get("registered_weight_setup", True)
+            and r.get("public_shared_2d", True)
             for r in reports
         )
         if rank == 0:
