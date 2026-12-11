@@ -453,7 +453,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 for (const auto& in : *group) no_overlap(out, in);
             }
             for (size_t j = 0; j < shared.size(); ++j) {
-                const bool metadata = a.shared.mxDy.data && (j == 1 || j == 2);
+                const bool metadata = (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput) &&
+                                      (j == 1 || j == 2);
                 if (j != 4 && j != 5 && !metadata) no_overlap(out, shared[j]);
             }
         }
