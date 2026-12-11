@@ -312,14 +312,14 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
 std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>>
 QuantizeSharedW8A8(const torch::Tensor& gateUp, const torch::Tensor& down)
 {
-    // Match torch_npu.npu_dynamic_block_mx_quant, with the E4M3 schema
-    // default. Reuse the same operation for both forward and dgrad scales.
+    // The dispatcher schema defaults to packed FP4. Match the explicit E4M3
+    // dtype of the Python reference for both forward and dgrad scales.
     static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("npu::npu_dynamic_block_mx_quant", "");
     auto quantize = [&](const torch::Tensor& weight) {
         CheckTensor(weight, 3, "shared weight");
         TORCH_CHECK(weight.size(0) == 1 && weight.scalar_type() == torch::kBFloat16,
                     "expected a single BF16 shared expert");
-        c10::Stack stack{weight[0], std::string("rint"), *op.schema().arguments()[2].default_value(),
+        c10::Stack stack{weight[0], std::string("rint"), static_cast<int64_t>(at::kFloat8_e4m3fn),
                          int64_t{0}, 0.0};
         op.callBoxed(&stack);
         TORCH_CHECK(stack.size() == 3, "invalid shared quantization result");
