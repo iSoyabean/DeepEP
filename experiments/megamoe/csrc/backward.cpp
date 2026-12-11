@@ -452,7 +452,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 for (const auto& in : *group) no_overlap(out, in);
             }
             for (size_t j = 0; j < shared.size(); ++j) {
-                if (j != 4 && j != 5) no_overlap(out, shared[j]);
+                const bool metadata = a.shared.mxDy.data && (j == 1 || j == 2);
+                if (j != 4 && j != 5 && !metadata) no_overlap(out, shared[j]);
             }
         }
     }
@@ -574,7 +575,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.bt, padded * f);
     reserveScratch(a.sbt, padded * f / 32);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
-    const bool has_replay_flags = a.shared.w1 || (recompute && source_replay);
+    const bool has_replay_flags = a.shared.f || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     const bool routedSharedDy = a.shared.useRoutedQuantizedInput;

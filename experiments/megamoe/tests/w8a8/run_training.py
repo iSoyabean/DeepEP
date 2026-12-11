@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 def arguments():
@@ -189,9 +190,11 @@ def main():
     from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
-    from experiments.megamoe.tests.w8a8.training_reference import SharedMXLinear, run_reference
+    from experiments.megamoe.tests.w8a8.training_reference import (
+        SharedMXLinear, run_reference, run_shared_mx_reference, weight_quantizer,
+    )
     from experiments.megamoe.tests.w8a8.grouped_timing import BranchTimers, aligned_native_launches, grouped_samples
-    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, block_quant
+    from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -227,7 +230,8 @@ def main():
         leaves = (x, p, w1, w2, *shared_weights)
         for tensor in leaves:
             tensor.requires_grad_()
-        shared_blocks = reference_weight_quant = None
+        shared_blocks = None
+        reference_weight_quant = weight_quantizer(args.weight_quant)
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
         start.record()
@@ -240,9 +244,12 @@ def main():
                     shared_blocks.prepare(shared_weights[1])
                 shared_blocks.install(weight_hooks)
 
-            # Independently quantize the original BF16 view, including W.T, for the oracle.
-            def reference_weight_quant(weight):
-                return block_quant(weight)[:2]
+        elif shared_weights and args.shared_precision == "mxfp8":
+            from deep_ep_experimental.megamoe import _w8a8
+
+            # Preserve the explicit 1D profiling and precision control on newer wheels.
+            if hasattr(_w8a8, "_shared_weight_operand"):
+                weight_hooks.enter_context(patch.object(_w8a8, "_shared_weight_operand", _w8a8._shared_operand))
 
         end.record()
         end.synchronize()
@@ -317,23 +324,22 @@ def main():
         op.prepare(args.seq)
 
         grad_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
-        grad_destinations = ()
-        weight_options = {"weight_grad_dtype": grad_dtype}
-        if args.weight_grad_out:
-            fused_shared = operator_shared and args.shared_backward == "fused"
-            weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)
-            slab = torch.empty(sum(w.numel() for w in weights), dtype=grad_dtype, device=x.device)
-            grad_destinations = tuple(
-                dest.view(w.shape) for dest, w in zip(slab.split([w.numel() for w in weights]), weights, strict=True)
-            )
-            weight_options["weight_grad_out"] = grad_destinations
+        fused_shared = operator_shared and args.shared_backward == "fused"
 
-        def get_gradients(output, params, grad):
-            if not grad_destinations:
+        def make_grad_destinations():
+            weights = (w1, w2, *shared_weights) if fused_shared else (w1, w2)
+            sizes = [w.numel() for w in weights]
+            slab = torch.empty(sum(sizes), dtype=grad_dtype, device=x.device)
+            return tuple(dest.view(w.shape) for dest, w in zip(slab.split(sizes), weights, strict=True))
+
+        grad_destinations = make_grad_destinations() if args.weight_grad_out else ()
+
+        def get_gradients(output, params, grad, destinations=grad_destinations):
+            if not destinations:
                 return torch.autograd.grad(output, params, grad)
-            skip = 2 + len(grad_destinations)
+            skip = 2 + len(destinations)
             dx, dp, *remaining = torch.autograd.grad(output, (*params[:2], *params[skip:]), grad)
-            return dx, dp, *grad_destinations, *remaining
+            return dx, dp, *destinations, *remaining
 
         def local_mlp(local_x, local_w1, local_w2, *, reference=False):
             import torch.nn.functional as F
@@ -360,7 +366,7 @@ def main():
                 ctx.caller.wait_stream(ctx.shared_stream)
                 return grad, None, None, None
 
-        def forward(with_counts=False):
+        def forward(with_counts=False, *, destinations=grad_destinations):
             y = torch.empty_like(x)
             counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=x.device) if with_counts else None
             if args.framework_rebuild:
@@ -396,7 +402,8 @@ def main():
                 cumulative_local_expert_recv_stats=counts,
                 activation_clamp=args.swiglu_limit,
                 prepared_weights=prepared_weights,
-                **weight_options,
+                weight_grad_dtype=grad_dtype,
+                weight_grad_out=destinations or None,
             )
             if shared_weights and not operator_shared:
                 with torch.npu.stream(shared_stream), branch.on_stream("framework_shared_forward", shared_stream):
@@ -421,9 +428,9 @@ def main():
 
         names = ("y", "dx", "dtopk_weights", "dw1", "dw2") + (("shared_dw1", "shared_dw2") if shared_weights else ())
 
-        def step(with_counts=False):
-            y, counts = forward(with_counts)
-            result = dict(zip(names, (y, *get_gradients(y, leaves, dy)), strict=True))
+        def step(with_counts=False, *, destinations=grad_destinations):
+            y, counts = forward(with_counts, destinations=destinations)
+            result = dict(zip(names, (y, *get_gradients(y, leaves, dy, destinations)), strict=True))
             if with_counts:
                 result["counts"] = counts
             return result
@@ -439,9 +446,10 @@ def main():
         report["weight_quant_ms"] = {"prepare_both_directions": [prepare_ms]}
 
         def comparable(name, value, expected):
-            # The reference wgrad GEMM writes BF16. Preserve the raw dW hash for FP32 A/B.
-            if "dw" in name and value.dtype == torch.float32 and expected.dtype == torch.bfloat16:
-                return value.to(expected.dtype)
+            # The older BF16 shared projection reference writes BF16 wgrad.
+            if (args.shared_precision == "bf16" and name.startswith("shared_dw")
+                    and value.dtype == torch.float32 and expected.dtype == torch.bfloat16):
+                return value.bfloat16()
             return value
 
         def matches(name, value, expected, raw_hash=None):
@@ -459,6 +467,7 @@ def main():
                 args.swiglu_limit,
                 x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
                 weight_quant=reference_weight_quant,
+                weight_grad_dtype=grad_dtype,
             )
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
             reference["counts"] = partial["counts"].int()
@@ -466,6 +475,12 @@ def main():
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
                         local_x, *shared_weights, local_dy, activate
+                    )
+                elif fused_shared:
+                    sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
+                        local_x, *shared_weights, local_dy, args.swiglu_limit,
+                        weight_quant=reference_weight_quant, weight_grad_dtype=grad_dtype,
+                        forward_activation=activate if external_forward else None,
                     )
                 else:
                     sy = local_mlp(local_x, *shared_weights, reference=True)
@@ -477,10 +492,15 @@ def main():
             return reference
 
         if precision:
+            # Native destinations preserve dW dtype through autograd in precision runs.
+            validation_destinations = grad_destinations or make_grad_destinations()
             reference = make_reference(inputs, x, dy)
-            values = step(with_counts=True)
+            values = step(with_counts=True, destinations=validation_destinations)
             report["output_sha256"] = {name: digest(value) for name, value in values.items()}
             report["weight_grad_dtypes"] = {name: str(value.dtype) for name, value in values.items() if "dw" in name}
+            report["reference_weight_grad_dtypes"] = {
+                name: str(reference[name].dtype) for name in report["weight_grad_dtypes"]
+            }
             report["bitwise_equal"] = {
                 name: matches(name, value, reference[name], report["output_sha256"][name])
                 for name, value in values.items()
@@ -532,11 +552,12 @@ def main():
                     leaves = (x, p, w1, w2, *shared_weights)
                     op.x, op.topk_weights = x, p
                     expected = reference if microbatch == 0 else make_reference(case, x, dy)
-                    output, counts = forward(with_counts=True)
+                    output, counts = forward(with_counts=True, destinations=validation_destinations)
                     pending.append((microbatch, output, counts, leaves, dy, expected))
                 report['reverse_microbatches'] = []
                 for microbatch, output, counts, case_leaves, grad, expected in reversed(pending):
-                    values = dict(zip(names, (output, *get_gradients(output, case_leaves, grad)), strict=True))
+                    grads = get_gradients(output, case_leaves, grad, validation_destinations)
+                    values = dict(zip(names, (output, *grads), strict=True))
                     values['counts'] = counts
                     checks = {name: matches(name, value, expected[name]) for name, value in values.items()}
                     report['reverse_microbatches'].append(dict(index=microbatch, bitwise_equal=checks,
@@ -544,8 +565,8 @@ def main():
                 report['reverse_microbatches_passed'] = all(all(r['bitwise_equal'].values()) for r in report['reverse_microbatches'])
                 x, p, dy, leaves = original
                 op.x, op.topk_weights = x, p
-                del pending, case, expected, output, counts, case_leaves, grad
-            del values, reference
+                del pending, case, expected, output, counts, case_leaves, grad, grads
+            del values, reference, validation_destinations
         del inputs
         if args.kernel_benchmark:
             from experiments.megamoe.tests.training_kernel_benchmark import device_entry, finish_previous, profile_calls

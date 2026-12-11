@@ -5,7 +5,7 @@
 
 from .api import (
     SymmBuffer, bf16_mega_moe, fp8_fp4_mega_moe, mega_moe,
-    prepare_w8a8_weights, transform_weights_for_mega_moe,
+    prepare_shared_w8a8_weights, prepare_w8a8_weights, transform_weights_for_mega_moe,
 )
 from deep_ep._store import StoreGroup
 
@@ -16,5 +16,6 @@ __all__ = [
     "mega_moe",
     "fp8_fp4_mega_moe",
     "prepare_w8a8_weights",
+    "prepare_shared_w8a8_weights",
     "transform_weights_for_mega_moe",
 ]

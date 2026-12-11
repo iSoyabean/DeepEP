@@ -22,6 +22,7 @@ MEGA_MOE_WAVE_MATH_HD constexpr uint32_t WaveGroups(uint32_t cores, uint64_t gmm
 }
 
 constexpr uint32_t kWaveScratchSlots = 8U;
+constexpr uint32_t kW8A8CombineGroupsPerTurn = 2U;
 
 // Keep a dense layout when it fits. Wave tails can span several expert slices.
 MEGA_MOE_WAVE_MATH_HD constexpr uint64_t WaveScratchRows(uint64_t capacity, uint32_t rowsPerWave)

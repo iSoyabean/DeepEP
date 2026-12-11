@@ -22,7 +22,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
                        n = a.hidden - col < width ? a.hidden - col : width;
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
         const auto outId = outputSlot ? EVENT_ID1 : EVENT_ID0;
-        if (backward && a.shared.w1) {
+        if (backward && a.shared.f) {
             const uint64_t offset = (uint64_t(token) * a.hidden + col) * sizeof(bfloat16_t);
             GlobalTensor<bfloat16_t> gGate, gUp;
             gGate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate + offset));
@@ -76,7 +76,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             SetFlag<HardEvent::V_MTE2>(id);
             if (c + 2U < chunks) loadChunk(c + 2U);
         }
-        if (backward && a.shared.w1) {
+        if (backward && a.shared.f) {
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
             __VEC_SCOPE__

@@ -15,6 +15,7 @@ from ._w8a8 import (
     PreparedW8A8Weight,
     _block_quant,
     _quantize,
+    _shared_forward_inputs as _prepared_shared_forward_inputs,
     _shared_operand,
     _token_operand,
     _validate_rebuilt_dispatch,
@@ -244,7 +245,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
 class W8A8Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, placement=None, sequence=0, prepared=None,
-                weight_grad_dtype=torch.bfloat16, weight_grad_out=()):
+                weight_grad_dtype=torch.bfloat16, weight_grad_out=(), prepared_shared=None):
         ctx.placement, ctx.sequence = placement, sequence
         ctx.weight_grad_dtype = weight_grad_dtype
         ctx.weight_grad_out = weight_grad_out
@@ -263,7 +264,9 @@ class W8A8Function(torch.autograd.Function):
         finish_forward = None
         if sw1 is not None and external_forward is not None:
             finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
-        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner, placement)
+        shared = () if finish_forward is not None else _shared_forward_inputs(
+            x, sw1, sw2, owner, placement, prepared_shared,
+        )
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
@@ -310,6 +313,8 @@ class W8A8Function(torch.autograd.Function):
         allocations.remember(buffers)
         ctx.allocations = allocations
         ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
+        ctx.has_prepared_shared = prepared_shared is not None
+        prepared_shared_planes = (*prepared_shared.forward[:2], *prepared_shared.dgrad) if ctx.has_prepared_shared else ()
         dgrad = (*prepared[0].dgrad_pair, *prepared[1].dgrad_pair) if prepared is not None else ()
         ctx.save_for_backward(
             w1 if prepared is None else None,
@@ -327,6 +332,7 @@ class W8A8Function(torch.autograd.Function):
             *dgrad,
             *(w1_forward if recompute else (state.gate_up,)),
             *shared_dgrad,
+            *prepared_shared_planes,
         )
         ctx.mark_non_differentiable(state.counts)
         ctx.set_materialize_grads(False)  # Backward never reads the counts gradient.
@@ -338,6 +344,9 @@ class W8A8Function(torch.autograd.Function):
     def backward(ctx, dy, _counts=None):
         w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
         shared_dgrad = ()
+        prepared_shared = ()
+        if ctx.has_prepared_shared:
+            saved, prepared_shared = saved[:-6], saved[-6:]
         if ctx.shared_dgrad_ready is not None:
             saved, shared_dgrad = saved[:-4], saved[-4:]
         if w1 is None:
@@ -429,12 +438,18 @@ class W8A8Function(torch.autograd.Function):
                 if ctx.shared_mx:
                     forward_operands = ()
                     if recompute_shared:
-                        weight_operand = (
-                            _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
-                            else _shared_operand
-                        )
-                        forward_operands = (*_shared_operand(source), *weight_operand(sw1))
-                    if shared_dgrad:
+                        if prepared_shared:
+                            forward_w1 = prepared_shared[:2]
+                        else:
+                            weight_operand = (
+                                _shared_block_operand if getattr(owner, "_shared_weight_quant", "1d") == "2d"
+                                else _shared_operand
+                            )
+                            forward_w1 = weight_operand(sw1)
+                        forward_operands = (*_shared_operand(source), *forward_w1)
+                    if prepared_shared:
+                        dgrad_planes = prepared_shared[2:]
+                    elif shared_dgrad:
                         caller.wait_event(ctx.shared_dgrad_ready)
                         dgrad_planes = shared_dgrad
                         for plane in dgrad_planes:
@@ -512,12 +527,14 @@ class W8A8Function(torch.autograd.Function):
             dw1 = dw2 = None
         if shared_destinations:
             dsw1 = dsw2 = None
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None
 
 
-def _shared_forward_inputs(x, w1, w2, owner, placement=None):
+def _shared_forward_inputs(x, w1, w2, owner, placement=None, prepared_shared=None):
     if w1 is None:
         return ()
+    if prepared_shared is not None:
+        return _prepared_shared_forward_inputs(x, w1, w2, owner, prepared_shared)
     state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.shape[-1])))
     if owner.shared_precision == "mxfp8":
         prepared = getattr(placement, "shared_weight_planes", None)
@@ -535,7 +552,7 @@ def _shared_forward_inputs(x, w1, w2, owner, placement=None):
 
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
-        weight_grad_dtype=None, weight_grad_out=None, return_counts=True):
+        weight_grad_dtype=None, weight_grad_out=None, return_counts=True, prepared_shared=None):
     runtime = buffer._runtime
     with buffer._lock:
         runtime.ensure_alive()
@@ -559,8 +576,10 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             for operand, shape in zip(prepared, shapes):
                 if operand.forward_pair[0].shape != shape or operand.forward_pair[0].device != w1.device:
                     raise ValueError("Prepared routed weights must match the local layer shape and device")
-        shared = validate_shared(buffer, sw1, sw2, match)
+        shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
         inputs = (x, ids, p, w1, w2, *shared)
+        if prepared_shared is not None:
+            inputs += (*prepared_shared.forward, *prepared_shared.dgrad)
         input_storage = {t.untyped_storage().data_ptr() for t in inputs}
         y_storage = y.untyped_storage().data_ptr()
         if y.requires_grad or y_storage in input_storage:
@@ -612,7 +631,8 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     for weight in prepared:
                         if caller != weight.stream:
                             caller.wait_event(weight.ready)
-            prepare_shared = bool(shared) and buffer.shared_forward is None and buffer.shared_precision == "mxfp8"
+            prepare_shared = (bool(shared) and prepared_shared is None
+                              and buffer.shared_forward is None and buffer.shared_precision == "mxfp8")
             cache_shared = (prepare_shared and prepared is not None and buffer.fuse_shared_and_redispatch
                             and not buffer._w8a8_standalone)
             reuse_shared_dgrad = (prepare_shared and gradients and buffer.shared_backward is None
@@ -666,12 +686,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if gradients:
             y, counts = W8A8Function.apply(
                 buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, placement, sequence, prepared,
-                weight_grad_dtype, destinations,
+                weight_grad_dtype, destinations, prepared_shared,
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
-            shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, placement)
+            shared_inputs = () if finish is not None else _shared_forward_inputs(
+                x, sw1, sw2, buffer, placement, prepared_shared,
+            )
             counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, placement, prepared)[0].counts
             if finish is not None:
                 sy, _ = finish()
