@@ -21,6 +21,24 @@ The matched comparison used node 56, 28 AIC, 4096 tokens/rank, H7168, F2560, Top
 
 Each bucket had four launch pairs with 30 timed calls per arm and pair. Full F+B takes the maximum of the same-rank F+B duration for each sample. Independent main-kernel timing is reported separately. The skew candidate reached 74.69% forward and 68.13% backward P50 MFU, using 756.9408 TFLOP/s per rank. The dual-role full Event P50 increased by 0.39%. Three reverse-order microbatches across each of the three buckets matched the independent reference and baseline for Y, dX, dP, logical counts, routed dW1/dW2 and shared dW1/dW2, for 576 bitwise matches. FP32 dW is checked in the CPU reference suite and has no result in this three-bucket device comparison.
 
+### Single-variable device checks
+
+These separate skew comparisons on node 56 used public 2D, registered VMM, native BF16 dW and `TIMER=OFF`. Changes are candidate minus control in full F+B Event, in ms. A screen has 30 or 60 calls per arm and supports a keep-or-defer decision for this workload.
+
+| Control → test | Launch pairs / calls per arm | P50 Δ | P95 Δ | Decision |
+| --- | --- | ---: | ---: | --- |
+| Four groups `c2867c1` → three groups `a8b2ec5` | 4 / 120, both orders | +0.646 | +0.638 | Keep four groups. Three groups were slower in all four pairs, with P50 95% interval [+0.319, +0.925] ms. |
+| `c2867c1` → B2 private dW2 range `9aafdd0` | 4 / 120, both orders | +0.104 | +0.114 | Defer. P50 95% interval [−0.118, +0.444] ms ruled out the 0.3 ms improvement threshold. The early main-kernel improvement did not persist. |
+| `c2867c1` → B4a paired BF16 publication `79ee8ce` | 1 / 30, screen | +0.105 | +0.213 | Defer. Strict precision passed and a separate Timer capture verified fewer fences. Full Event did not improve in the screen. |
+| B4a `79ee8ce` → B4b dW2 publication range `83b2a2a` | 2 / 60, screen, both orders | −0.113 | −0.409 | Defer. Ranges were exercised and P1 precision passed. P50 changed by −0.231 and +0.095 ms in the two pairs. |
+| `c2867c1` → F3 replica GMM2 batching `481eeff` | 1 / 30, screen | +0.271 | −0.071 | Defer. Strict skew and equal precision passed. The full Event median regressed in the screen. |
+| `c2867c1` → B5 owner last-round sharing `42ad292` | 1 / 30, screen | −0.121 | +0.130 | Defer. Precision passed and the P50 interval [−0.461, +0.343] ms crossed zero. |
+| `c2867c1` → B5.2 packed BF16 guest partials `678f487` | 1 / 30, screen | +0.127 | −0.072 | Defer. The packed path passed its device poison and strict precision checks. The screen showed no full Event median gain. |
+
+Two launch orders used the same `44563a0` wheel, with 30 calls per mode. D1 and D2 loaded the same explicit skew plan, and online planning produced the same ordered assignments. Online / D1 / D2 full Event P50 was 23.312 / 36.156 / 35.332 ms and 23.106 / 37.174 / 36.307 ms. D2 saved 0.824 and 0.868 ms relative to D1, while adding 12.019 and 13.201 ms relative to normal online execution. Setup was outside these warm measurements and per-call validation remained inside. The extra time appeared outside the native forward interval. Online remains the production default.
+
+The earlier B1 backward weight pulls and resident-cache guard at `f97307f`, and the earlier B4 automatic dY QP parser at `191829e`, were validated on a separate branch using CPU tests and a CANN 9.2.0 build and import without devices. That lineage is outside this PR's device qualification. B4a and B4b in the table refer to BF16 gradient publication.
+
 ## Reproduce
 
 Build each source checkout in its own Python environment on Linux/aarch64. Use the same Torch and torch_npu versions for both arms. The measured setup used Python 3.11.6, Torch `2.10.0+cpu`, torch_npu `2.10.0.post7` and CANN 9.2.1. The repository builder checks compatibility against its minimum CANN version and locks CATLASS and SHMEM through [dependencies.lock.json](../../../dependencies.lock.json). Run the following in each activated environment with the selected CANN environment sourced. The builder installs its wheel into that environment.
