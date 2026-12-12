@@ -549,6 +549,8 @@ Forward replicas use owner publication followed by destination pulls by default.
 
 For framework replay, set `save_dispatched_x=False` and provide `dispatch_rebuilder_factory(physical_ids, local_slots)`. The factory returns a no-argument callable for that forward. Framework shared backward uses the existing `shared_backward` callback. For native shared forward, shared backward and source-X replay together, pass `num_shared_experts=1, fuse_shared_and_redispatch=True` and both shared weights.
 
+See the [Pangu200B EP32 qualification](docs/w8a8-pangu200b-ep32.md) for the scoped device comparison and replay settings.
+
 The following command uses the balanced P1 shape, a fused MXFP8 shared forward, framework shared backward and framework replay. Build with `DEEPEP_MEGAMOE_UDMA=OFF` for MTE. Run on eight local NPUs using the installed wheel.
 
 ```bash
