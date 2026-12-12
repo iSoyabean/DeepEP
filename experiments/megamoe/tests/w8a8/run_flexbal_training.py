@@ -462,6 +462,7 @@ def main():
                 args.swiglu_limit,
                 x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
                 weight_quant=reference_weight_quant,
+                weight_grad_dtype=grad_dtype,
             )
             if placement and not placement.is_identity:
                 owner_gradients(partial, placement.snapshot, rank, report_group)
@@ -525,8 +526,16 @@ def main():
             if args.compare_fixed_dw and placement and not placement.is_identity:
                 from experiments.megamoe.tests.w8a8.flexbal_reference import compare_home_gradients
 
-                fixed = run_reference(inputs, x.device, rank * args.expert_per_rank, args.save_gmm1_output,
-                                      args.swiglu_limit, x_wire="bf16" if args.dispatch_bf16 else "mxfp8", weight_quant=reference_weight_quant)
+                fixed = run_reference(
+                    inputs,
+                    x.device,
+                    rank * args.expert_per_rank,
+                    args.save_gmm1_output,
+                    args.swiglu_limit,
+                    x_wire="bf16" if args.dispatch_bf16 else "mxfp8",
+                    weight_quant=reference_weight_quant,
+                    weight_grad_dtype=grad_dtype,
+                )
                 check["fixed_owner_dw"] = compare_home_gradients(values, fixed, rank * args.expert_per_rank)
                 del fixed
 

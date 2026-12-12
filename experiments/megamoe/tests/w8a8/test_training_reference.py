@@ -48,7 +48,8 @@ def make_inputs(p_dtype):
 @pytest.mark.parametrize("save_mode", ["mxfp8", "none"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("weight_mode", ["1d", "2d"])
-def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight_mode):
+@pytest.mark.parametrize("weight_grad_dtype", [None, torch.bfloat16], ids=["default_fp32", "bf16"])
+def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight_mode, weight_grad_dtype):
     calls = []
     block_calls = []
     inputs = make_inputs(getattr(torch, dtype))
@@ -69,10 +70,11 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight
     monkeypatch.setattr(reference, "block_quant", block_quant)
     monkeypatch.setattr(reference, "mx_matmul", mm)
     weight_quant = reference.weight_quantizer("1d") if weight_mode == "1d" else None
+    grad_options = {} if weight_grad_dtype is None else {"weight_grad_dtype": weight_grad_dtype}
     result = reference.run_reference(
-        inputs, "cpu", 0, save_mode=save_mode, swiglu_limit=0.015, weight_quant=weight_quant
+        inputs, "cpu", 0, save_mode=save_mode, swiglu_limit=0.015, weight_quant=weight_quant, **grad_options
     )
-    assert result["dw1"].dtype == result["dw2"].dtype == torch.float32
+    assert result["dw1"].dtype == result["dw2"].dtype == (weight_grad_dtype or torch.float32)
     assert len(block_calls) == (8 if weight_mode == "2d" else 0)
     assert result["counts"].tolist() == [33, 1, 0]
     assert torch.count_nonzero(result["dw1"][2]) == torch.count_nonzero(result["dw2"][2]) == 0
